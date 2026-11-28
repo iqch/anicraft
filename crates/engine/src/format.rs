@@ -44,12 +44,20 @@ pub fn from_json(text: &str) -> Result<Document, EngineError> {
     Ok(doc)
 }
 
-pub fn load(path: &std::path::Path) -> Result<Document, EngineError> {
+pub(crate) fn load_unresolved(path: &std::path::Path) -> Result<Document, EngineError> {
     let len = crate::vfs::len(path)?;
     if len > MAX_FILE_BYTES {
         return Err(EngineError::Format(format!("file is {len} bytes; the limit is {MAX_FILE_BYTES}")));
     }
     from_json(&crate::vfs::read_to_string(path)?)
+}
+
+/// Every normal file open, including headless/CLI rendering, sees linked symbols.
+/// Resolver file reads use `load_unresolved` so no external source can recurse into itself.
+pub fn load(path: &std::path::Path) -> Result<Document, EngineError> {
+    let mut doc = load_unresolved(path)?;
+    crate::reference_symbols::refresh(&mut doc, Some(path));
+    Ok(doc)
 }
 
 pub fn save(doc: &Document, path: &std::path::Path) -> Result<(), EngineError> {

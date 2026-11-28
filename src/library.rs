@@ -14,7 +14,7 @@ use anicraft_engine::doc::library::MAX_FOLDER_DEPTH;
 use anicraft_engine::doc::{Document, FolderId, LibraryEntry, LibraryItem, SymbolKind};
 use egui::{Align2, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, WidgetType, pos2, vec2};
 use serde_json::json;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// How the list is ordered (folders always come first, by name).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,6 +44,11 @@ impl Sort {
 pub struct LibraryView {
     /// The selected rows (items and folders).
     pub sel: Vec<LibraryEntry>,
+    /// Read-only source rows share the ordinary Library list and inspector.
+    reference_selected: Option<ReferenceRow>,
+    /// Virtual reference folders are open by default; this holds manually collapsed paths.
+    collapsed_references: HashSet<(bool, String, String)>,
+    reference_preview: Option<ReferencePreview>,
     /// Where a Shift-click range starts.
     anchor: Option<LibraryEntry>,
     pub expanded: HashSet<FolderId>,
@@ -91,6 +96,40 @@ impl DropZone {
 struct Preview {
     key: (LibraryItem, StateId),
     texture: Option<egui::TextureHandle>,
+}
+
+/// A virtual Library row refers to a source, never to a mutable host LibraryEntry.
+/// Empty `symbol` identifies a folder; an empty `folder` is the namespace root.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct ReferenceRow {
+    scenes: bool,
+    namespace: String,
+    path: String,
+    folder: String,
+    symbol: Option<String>,
+}
+
+impl ReferenceRow {
+    fn folder_key(&self) -> (bool, String, String) {
+        (self.scenes, self.namespace.clone(), self.folder.clone())
+    }
+    fn kind_key(&self) -> &'static str {
+        if self.scenes { "scenes" } else { "symbols" }
+    }
+    fn label(&self) -> String {
+        match &self.symbol {
+            Some(name) => format!("{}:{name}", self.namespace),
+            None if self.folder.is_empty() => format!("{}:", self.namespace),
+            None => self.folder.rsplit('/').next().unwrap_or(&self.folder).to_owned(),
+        }
+    }
+}
+
+struct ReferencePreview {
+    key: (ReferenceRow, StateId),
+    texture: Option<egui::TextureHandle>,
+    kind: Option<SymbolKind>,
+    frames: Option<usize>,
 }
 
 /// The first item in the Library: its first symbol, else its first bitmap, else sound.
@@ -243,18 +282,23 @@ pub fn consume_keys(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let (rename, delete, place) = ctx.input_mut(|i| (i.consume_key(Modifiers::NONE, Key::F2), i.consume_key(Modifiers::NONE, Key::Delete) || i.consume_key(Modifiers::NONE, Key::Backspace), i.consume_key(Modifiers::NONE, Key::Enter)));
-    if rename && let [one] = app.library.sel.as_slice() {
-        let e = *one;
-        start_rename(app, e);
+    if rename {
+        if let Some(source) = app.library.reference_selected.clone() {
+            edit_source(app, source.scenes, &source.namespace, &source.path);
+        } else if let [one] = app.library.sel.as_slice() {
+            start_rename(app, *one);
+        }
     }
-    if delete {
+    if delete && app.library.reference_selected.is_none() {
         delete_selection(app);
     }
-    // Enter: the keyboard's way to do what dragging onto the stage does (ADR 0053).
+    // Enter places both local and linked symbols through their corresponding engine commands.
     if place {
-        let items = selected_items(app);
-        if !items.is_empty() {
-            place_items(app, &items, None);
+        if let Some(source) = app.library.reference_selected.clone() {
+            place_reference(app, &source, None);
+        } else {
+            let items = selected_items(app);
+            if !items.is_empty() { place_items(app, &items, None); }
         }
     }
 }
@@ -303,6 +347,20 @@ fn place(app: &mut App, item: LibraryItem) {
     place_items(app, &[item], None);
 }
 
+/// Linked instances are placed by the same center-or-pointer convention as local items.
+/// The engine preserves the source binding and never imports source artwork into the host.
+fn place_reference(app: &mut App, source: &ReferenceRow, at: Option<(f32, f32)>) {
+    let Some(name) = source.symbol.as_deref() else { return };
+    let kind = if source.scenes { anicraft_engine::doc::references::ReferenceKind::Scenes } else { anicraft_engine::doc::references::ReferenceKind::Symbols };
+    if !app.s.doc.references.source_enabled(kind, &source.namespace) {
+        app.status_err(tr!("Enable the reference before placing its symbols"));
+        return;
+    }
+    let (x, y) = at.unwrap_or_else(|| view_centre(app));
+    app.run("reference.symbol_place", json!({"kind":source.kind_key(), "namespace":source.namespace, "symbol":name, "folder":source.folder, "x":x, "y":y}));
+    app.library.keys = false;
+}
+
 /// What the Library rows being dragged hold that can be placed (folders left out).
 fn dragged_items(app: &App, ctx: &egui::Context) -> Vec<LibraryItem> {
     egui::DragAndDrop::payload::<Vec<LibraryEntry>>(ctx).map_or_else(Vec::new, |p| {
@@ -317,6 +375,25 @@ fn dragged_items(app: &App, ctx: &egui::Context) -> Vec<LibraryItem> {
 /// layer; letting go places them there, sounds onto the active layer's keyframe at the playhead,
 /// in one undo step. `to_stage` maps a screen point into the edited space.
 pub fn stage_drop(app: &mut App, ui: &egui::Ui, resp: &egui::Response, to_stage: impl Fn(Pos2) -> Pos2, paused: bool) {
+    if let Some(link) = resp.dnd_hover_payload::<ReferenceRow>() {
+        if link.symbol.is_some() {
+            let Some(p) = ui.input(|i| i.pointer.latest_pos()) else { return };
+            if let Some(dropped) = resp.dnd_release_payload::<ReferenceRow>() {
+                if paused {
+                    app.status_ok(tr!("Previewing through the camera: artwork edits are paused. Turn off View › Preview Through Camera to edit."));
+                } else {
+                    let at = to_stage(p);
+                    place_reference(app, &dropped, Some((at.x, at.y)));
+                }
+            } else {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
+                let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("library_ref_drop")));
+                painter.line_segment([p - vec2(7.0, 0.0), p + vec2(7.0, 0.0)], Stroke::new(1.5, T.accent));
+                painter.line_segment([p - vec2(0.0, 7.0), p + vec2(0.0, 7.0)], Stroke::new(1.5, T.accent));
+            }
+            return;
+        }
+    }
     if resp.dnd_hover_payload::<Vec<LibraryEntry>>().is_none() {
         return;
     }
@@ -354,6 +431,17 @@ pub fn stage_drop(app: &mut App, ui: &egui::Ui, resp: &egui::Response, to_stage:
 /// While Library rows are dragged, their names follow the pointer, so it is clear what is being
 /// carried.
 fn drag_ghost(app: &App, ctx: &egui::Context) {
+    if let Some(source) = egui::DragAndDrop::payload::<ReferenceRow>(ctx) {
+        if source.symbol.is_some() {
+            let Some(p) = ctx.input(|i| i.pointer.latest_pos()) else { return };
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("library_ghost")));
+            let galley = painter.layout_no_wrap(source.label(), font(Type::Caption), color(Type::Body));
+            let at = p + vec2(14.0, -galley.size().y - 8.0);
+            painter.rect_filled(Rect::from_min_size(at, galley.size()).expand(4.0), T.rc(), T.accent_dim);
+            painter.galley(at, galley, color(Type::Body));
+            return;
+        }
+    }
     let items = dragged_items(app, ctx);
     let (Some(first), Some(p)) = (items.first(), ctx.input(|i| i.pointer.latest_pos())) else { return };
     let name = app.s.doc.item_name(*first).unwrap_or("").to_string();
@@ -399,41 +487,208 @@ fn move_into(app: &mut App, what: &[LibraryEntry], to: Option<FolderId>) {
 }
 
 pub fn panel(app: &mut App, ui: &mut egui::Ui) {
-    // Rows that are gone (an undo, a deletion) leave the selection.
+    // Local selections must survive ordinary document edits, but not deleted items.
     let doc = &app.s.doc;
     app.library.sel.retain(|e| doc.has_entry(*e));
     if app.library.renaming.as_ref().is_some_and(|(e, _, _)| !doc.has_entry(*e)) {
         app.library.renaming = None;
     }
-    if doc.library_items().next().is_none() && doc.library_tree.folders.is_empty() {
-        let key = |id: &str| app.keymap.primary(id).map(crate::platform::shortcut_label).unwrap_or_default();
-        ui.label(text(Type::Caption, tr!("No symbols, images or sounds yet. Select artwork and press {convert} to make a symbol, or import an image or a sound with {import}.", convert = key("modify.convert_to_symbol"), import = key("file.import"))));
-        if ui.button(tr!("New Folder")).clicked() {
-            new_folder(app);
-        }
+    // A deleted or re-targeted reference invalidates only the virtual selection.
+    if app.library.reference_selected.as_ref().is_some_and(|r| {
+        let refs = if r.scenes { &doc.references.scenes } else { &doc.references.symbol_libraries };
+        !refs.iter().any(|s| s.namespace == r.namespace && s.path == r.path)
+    }) {
+        app.library.reference_selected = None;
+        app.library.reference_preview = None;
+    }
+    // No immutable borrow of the document may cross the mutable toolbar call.
+    // Fetch the document again afterwards, so the list reflects toolbar edits.
+    toolbar(app, ui);
+    let doc = &app.s.doc;
+    let local_empty = doc.library_items().next().is_none() && doc.library_tree.folders.is_empty();
+    let reference_empty = doc.references.symbol_libraries.is_empty() && doc.references.scenes.is_empty();
+    if local_empty && reference_empty {
+        ui.label(text(Type::Caption, tr!("No library items yet. You can import or create them, or connect a reference library.")));
+        if ui.button(tr!("New Folder")).clicked() { new_folder(app); }
         return;
     }
-    toolbar(app, ui);
     drag_ghost(app, ui.ctx());
     ui.add_space(4.0);
     let (uses, unused) = app.library.counts(&app.s);
     let list = rows(&app.s.doc, &app.library, &uses);
-    let total = app.s.doc.library_items().count();
+    let local_count = app.s.doc.library_items().count();
+    let reference_count = app.s.doc.references.symbol_libraries.iter().chain(&app.s.doc.references.scenes)
+        .map(|r| if r.symbol_entries.is_empty() { r.symbols.len() } else { r.symbol_entries.len() }).sum::<usize>();
+    let total = local_count + reference_count;
     let summary = if app.library.filter.trim().is_empty() {
         trn!("{n} item", "{n} items", total)
     } else {
-        tr!("{shown} of {total}", shown = list.iter().filter(|r| matches!(r.entry, LibraryEntry::Item(_))).count(), total = total)
+        tr!("{shown} local and {refs} linked items", shown = list.iter().filter(|r| matches!(r.entry, LibraryEntry::Item(_))).count(), refs = reference_count)
     };
     ui.horizontal(|ui| {
         ui.label(text(Type::Caption, summary));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.label(text(Type::Caption, tr!("Uses"))));
     });
-    list_ui(app, ui, &list, &unused);
+    list_ui(app, ui, &list, &unused, &uses);
     ui.add_space(4.0);
     actions_row(app, ui);
     ui.add_space(6.0);
     preview(app, ui);
     properties(app, ui);
+}
+
+/// A cached catalog is sufficient to draw reference folders even when the source file is missing.
+#[derive(Default)]
+struct SourceFolder {
+    folders: BTreeMap<String, SourceFolder>,
+    symbols: Vec<String>,
+}
+
+impl SourceFolder {
+    fn folder_mut(&mut self, path: &str) -> &mut Self {
+        let mut node = self;
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            node = node.folders.entry(part.to_owned()).or_default();
+        }
+        node
+    }
+
+    fn has_match(&self, query: &str, namespace: &str) -> bool {
+        self.symbols.iter().any(|s| format!("{namespace}:{s}").to_lowercase().contains(query))
+            || self.folders.iter().any(|(name, child)| name.to_lowercase().contains(query) || child.has_match(query, namespace))
+    }
+}
+
+fn edit_source(app: &mut App, scenes: bool, namespace: &str, path: &str) {
+    app.references_editor.open_reference(scenes, namespace, path);
+}
+
+fn source_menu(app: &mut App, ui: &mut egui::Ui, source: &ReferenceRow) {
+    if source.symbol.is_some() && ui.button(tr!("Place on Stage")).clicked() {
+        place_reference(app, source, None);
+        ui.close();
+    }
+    if source.symbol.is_some() { ui.separator(); }
+    if ui.button(tr!("Edit Reference…")).clicked() {
+        edit_source(app, source.scenes, &source.namespace, &source.path);
+        ui.close();
+    }
+}
+
+/// Paint a virtual row using the very same row geometry, selection colours, and interactions
+/// as the host Library; only editing actions are restricted for read-only sources.
+fn source_row_ui(app: &mut App, ui: &mut egui::Ui, source: &ReferenceRow, depth: usize, uses: Option<usize>) {
+    let selected = app.library.reference_selected.as_ref() == Some(source);
+    let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), TARGET), Sense::click_and_drag());
+    let painter = ui.painter();
+    if selected || resp.hovered() {
+        painter.rect_filled(r, T.rc(), if selected { T.accent_dim } else { T.hover });
+    }
+    if selected { painter.rect_filled(Rect::from_min_size(r.left_top(), vec2(3.0, r.height())), 0.0, T.accent); }
+    let indent = 6.0 + depth as f32 * 14.0;
+    let chevron = Rect::from_center_size(pos2(r.left() + indent + 6.0, r.center().y), vec2(12.0, 12.0));
+    let icon = Rect::from_center_size(pos2(r.left() + indent + 22.0, r.center().y), vec2(14.0, 14.0));
+    let is_folder = source.symbol.is_none();
+    if is_folder {
+        let open = !app.library.collapsed_references.contains(&source.folder_key());
+        icons::paint(painter, chevron, if open { Icon::ChevronDown } else { Icon::ChevronRight }, T.icon);
+        icons::paint(painter, icon.expand(1.0), if open { Icon::FolderOpen } else { Icon::Folder }, color(Type::Body));
+    } else {
+        painter.rect_stroke(icon, 2.0, Stroke::new(1.5, T.kind_graphic), StrokeKind::Inside);
+        painter.circle_filled(icon.center(), 2.5, T.kind_graphic);
+    }
+    let label = source.label();
+    let name_rect = Rect::from_min_max(pos2(icon.right() + 8.0, r.top()), pos2(r.right() - 40.0, r.bottom()));
+    let font_id = font(Type::Body);
+    let kind = if source.scenes { anicraft_engine::doc::references::ReferenceKind::Scenes } else { anicraft_engine::doc::references::ReferenceKind::Symbols };
+    let ink = if app.s.doc.references.source_enabled(kind, &source.namespace) { color(Type::Body) } else { T.text_faint };
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&label, 0.0, egui::TextFormat { font_id, color: ink, italics: is_folder, ..Default::default() });
+    let galley = painter.layout_job(job);
+    painter.with_clip_rect(name_rect.intersect(ui.clip_rect())).galley(pos2(name_rect.left(), r.center().y - galley.size().y / 2.0), galley, ink);
+    if let Some(n) = uses {
+        painter.text(r.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, n.to_string(), font(Type::Data), if n == 0 { T.text_faint } else { color(Type::Caption) });
+    }
+    let detail = if is_folder { tr!("Referenced folder (read-only)") } else { tr!("Linked symbol (read-only)") };
+    a11y::control(ui, &resp, WidgetType::SelectableLabel, &format!("{label} · {detail}"), Some(selected));
+    let resp = resp.on_hover_text(format!("{label} · {detail}"));
+    if !is_folder && resp.drag_started() { resp.dnd_set_drag_payload(source.clone()); }
+    if resp.clicked() {
+        app.library.sel.clear();
+        app.library.renaming = None;
+        app.library_sel = None;
+        app.library.reference_selected = Some(source.clone());
+        app.library.keys = true;
+        if is_folder && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| p.x < icon.right() + 2.0) {
+            toggle_reference_folder(app, source);
+        }
+    }
+    if resp.double_clicked() {
+        if is_folder { toggle_reference_folder(app, source); }
+        else { place_reference(app, source, None); }
+    }
+    resp.context_menu(|ui| {
+        app.library.sel.clear();
+        app.library_sel = None;
+        app.library.reference_selected = Some(source.clone());
+        source_menu(app, ui, source);
+    });
+}
+
+fn toggle_reference_folder(app: &mut App, source: &ReferenceRow) {
+    let key = source.folder_key();
+    if !app.library.collapsed_references.remove(&key) {
+        app.library.collapsed_references.insert(key);
+    }
+}
+
+fn draw_source_folder(app: &mut App, ui: &mut egui::Ui, source: &ReferenceRow, node: &SourceFolder, depth: usize, query: &str, match_all: bool, uses: &HashMap<LibraryItem, usize>) {
+    if depth >= MAX_FOLDER_DEPTH { return; }
+    for (name, child) in &node.folders {
+        if !match_all && !query.is_empty() && !name.to_lowercase().contains(query) && !child.has_match(query, &source.namespace) { continue; }
+        let folder = if source.folder.is_empty() { name.clone() } else { format!("{}/{name}", source.folder) };
+        let row = ReferenceRow { folder, symbol: None, ..source.clone() };
+        source_row_ui(app, ui, &row, depth, None);
+        if !app.library.collapsed_references.contains(&row.folder_key()) || !query.is_empty() {
+            draw_source_folder(app, ui, &row, child, depth + 1, query, match_all || name.to_lowercase().contains(query), uses);
+        }
+    }
+    let mut symbols = node.symbols.clone();
+    symbols.sort_by_key(|v| v.to_lowercase());
+    for name in &symbols {
+        if !match_all && !query.is_empty() && !format!("{}:{name}", source.namespace).to_lowercase().contains(query) { continue; }
+        let row = ReferenceRow { symbol: Some(name.clone()), ..source.clone() };
+        let count = app.s.doc.references.linked_symbols.iter().filter(|b| b.namespace == row.namespace && b.symbol == *name && b.folder == row.folder && b.source_kind == if row.scenes { anicraft_engine::doc::references::ReferenceKind::Scenes } else { anicraft_engine::doc::references::ReferenceKind::Symbols })
+            .map(|b| uses.get(&LibraryItem::Symbol(b.id)).copied().unwrap_or(0)).sum();
+        source_row_ui(app, ui, &row, depth, Some(count));
+    }
+}
+
+/// Referenced sources and local items now occupy ONE Library scroll list, with a shared
+/// toolbar, search, selection feedback, preview, Place action and stage drag behaviour.
+fn referenced_rows(app: &mut App, ui: &mut egui::Ui, uses: &HashMap<LibraryItem, usize>) {
+    let sources = app.s.doc.references.symbol_libraries.iter().cloned().map(|r| (false, r))
+        .chain(app.s.doc.references.scenes.iter().cloned().map(|r| (true, r))).collect::<Vec<_>>();
+    let query = app.library.filter.trim().to_lowercase();
+    for (scenes, source) in sources {
+        let mut tree = SourceFolder::default();
+        for path in &source.folders { tree.folder_mut(path); }
+        if source.symbol_entries.is_empty() {
+            for name in &source.symbols { tree.symbols.push(name.clone()); }
+        } else {
+            for entry in &source.symbol_entries { tree.folder_mut(&entry.folder).symbols.push(entry.name.clone()); }
+        }
+        let match_all = source.namespace.to_lowercase().contains(&query);
+        if !query.is_empty() && !match_all && !tree.has_match(&query, &source.namespace) { continue; }
+        let root = ReferenceRow { scenes, namespace: source.namespace.clone(), path: source.path.clone(), folder: String::new(), symbol: None };
+        source_row_ui(app, ui, &root, 0, None);
+        if !app.library.collapsed_references.contains(&root.folder_key()) || !query.is_empty() {
+            draw_source_folder(app, ui, &root, &tree, 1, &query, match_all, uses);
+            if tree.folders.is_empty() && tree.symbols.is_empty() {
+                ui.label(text(Type::Caption, tr!("No catalog; reload this reference to inspect the source.")));
+            }
+        }
+    }
 }
 
 /// Search, sort, and the panel's menu.
@@ -495,13 +750,13 @@ pub fn select_unused(app: &mut App) {
     app.status_ok(trn!("{n} unused item selected", "{n} unused items selected", unused.len()));
 }
 
-fn list_ui(app: &mut App, ui: &mut egui::Ui, list: &[Row], unused: &HashSet<LibraryItem>) {
+fn list_ui(app: &mut App, ui: &mut egui::Ui, list: &[Row], unused: &HashSet<LibraryItem>, uses: &HashMap<LibraryItem, usize>) {
     let mut toggle: Option<FolderId> = None;
     let mut clicked: Option<(LibraryEntry, Modifiers)> = None;
     let mut activate: Option<LibraryEntry> = None;
     let mut rename: Option<LibraryEntry> = None;
     let mut dropped: Option<(Vec<LibraryEntry>, Option<FolderId>)> = None;
-    let scroll = egui::ScrollArea::vertical().id_salt("lib").max_height(200.0).auto_shrink([false, true]).show(ui, |ui| {
+    let scroll = egui::ScrollArea::vertical().id_salt("lib").max_height(360.0).auto_shrink([false, true]).show(ui, |ui| {
         for row in list {
             let selected = app.library.sel.contains(&row.entry);
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), TARGET), Sense::click_and_drag());
@@ -613,6 +868,7 @@ fn list_ui(app: &mut App, ui: &mut egui::Ui, list: &[Row], unused: &HashSet<Libr
             }
             resp.context_menu(|ui| row_menu(app, ui, row.entry));
         }
+        referenced_rows(app, ui, uses);
         // Below the rows: dropping there moves to the top level.
         let rest = ui.available_rect_before_wrap();
         let (r, resp) = ui.allocate_exact_size(vec2(rest.width(), (rest.height()).max(TARGET)), Sense::click() - Sense::FOCUSABLE);
@@ -645,6 +901,7 @@ fn list_ui(app: &mut App, ui: &mut egui::Ui, list: &[Row], unused: &HashSet<Libr
     }
     if let Some((e, m)) = clicked {
         app.library.keys = true;
+        app.library.reference_selected = None;
         if m.command {
             if let Some(i) = app.library.sel.iter().position(|x| *x == e) {
                 app.library.sel.remove(i);
@@ -689,6 +946,7 @@ fn list_ui(app: &mut App, ui: &mut egui::Ui, list: &[Row], unused: &HashSet<Libr
 
 /// A row's right-click menu.
 fn row_menu(app: &mut App, ui: &mut egui::Ui, e: LibraryEntry) {
+    app.library.reference_selected = None;
     if !app.library.sel.contains(&e) {
         app.library.select_only(e);
         if let LibraryEntry::Item(i) = e {
@@ -760,7 +1018,7 @@ fn actions_row(app: &mut App, ui: &mut egui::Ui) {
         if crate::timeline::icon_button(ui, tr!("New Folder"), None, Icon::FolderPlus).clicked() {
             new_folder(app);
         }
-        let can_delete = !app.library.sel.is_empty();
+        let can_delete = !app.library.sel.is_empty() && app.library.reference_selected.is_none();
         let del = ui.add_enabled(can_delete, egui::Button::new(tr!("Delete"))).on_hover_text(tr!("Deletes the selected items and folders (Delete)"));
         if del.clicked() {
             delete_selection(app);
@@ -776,14 +1034,21 @@ fn actions_row(app: &mut App, ui: &mut egui::Ui) {
             if ui.button(tr!("Place on timeline")).on_hover_text(tr!("Puts it on the active layer's keyframe at the playhead (Enter, or drag it onto the stage)")).clicked() {
                 place_items(app, &items, None);
             }
-        } else if ui.add_enabled(!items.is_empty(), egui::Button::new(tr!("Place on stage"))).on_hover_text(tr!("Adds it at the centre of the view, on the active layer (Enter, or drag it onto the stage)")).clicked() {
-            place_items(app, &items, None);
+        } else if ui.add_enabled(!items.is_empty() || app.library.reference_selected.as_ref().is_some_and(|r| r.symbol.is_some()), egui::Button::new(tr!("Place on stage"))).on_hover_text(tr!("Adds it at the centre of the view, on the active layer (Enter, or drag it onto the stage)")).clicked() {
+            if let Some(source) = app.library.reference_selected.clone() { place_reference(app, &source, None); }
+            else { place_items(app, &items, None); }
         }
     });
 }
 
 /// The current item's settings: a symbol's type and linkage class, a bitmap's smoothing.
 fn properties(app: &mut App, ui: &mut egui::Ui) {
+    if let Some(source) = app.library.reference_selected.clone() {
+        ui.add_space(6.0);
+        ui.label(text(Type::Caption, if source.symbol.is_some() { tr!("Referenced symbol (read-only)") } else { tr!("Referenced folder (read-only)") }));
+        if ui.button(tr!("Edit Reference…")).clicked() { edit_source(app, source.scenes, &source.namespace, &source.path); }
+        return;
+    }
     let Some(item) = app.library_sel.filter(|i| app.s.doc.has_item(*i)) else { return };
     ui.add_space(6.0);
     match item {
@@ -836,6 +1101,47 @@ const PREVIEW_H: f32 = 72.0;
 /// The current item's picture: a symbol's first frame, a bitmap, or a sound's waveform with a
 /// play button.
 fn preview(app: &mut App, ui: &mut egui::Ui) {
+    if let Some(source) = app.library.reference_selected.clone() {
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), PREVIEW_H), Sense::hover());
+        ui.painter().rect_filled(rect, T.rc(), T.field);
+        let enabled = app.s.doc.references.source(
+            if source.scenes { anicraft_engine::doc::references::ReferenceKind::Scenes } else { anicraft_engine::doc::references::ReferenceKind::Symbols },
+            &source.namespace,
+        ).is_some_and(|r| r.enabled);
+        if !enabled {
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, tr!("Reference disabled"), font(Type::Caption), T.text_dim);
+            app.library.reference_preview = None;
+            return;
+        }
+        let key = (source.clone(), app.s.state);
+        if app.library.reference_preview.as_ref().is_none_or(|p| p.key != key) {
+            let mut texture = None;
+            let mut kind = None;
+            let mut frames = None;
+            if let Some(name) = &source.symbol {
+                if let Ok(path) = anicraft_engine::reference_symbols::resolve_path(app.s.path.as_deref(), &source.path) {
+                    if let Ok(doc) = anicraft_engine::format::load(&path) {
+                        if let Some(symbol) = doc.library.iter().find(|s| {
+                            s.name == *name && doc.parent_of(LibraryEntry::Item(LibraryItem::Symbol(s.id))).map(|id| doc.entry_path(LibraryEntry::Folder(id))).unwrap_or_default() == source.folder
+                        }) {
+                            kind = Some(symbol.kind);
+                            frames = Some(symbol.timeline.frame_count() as usize);
+                            texture = picture(ui.ctx(), &doc, LibraryItem::Symbol(symbol.id), rect.shrink(6.0));
+                        }
+                    }
+                }
+            }
+            app.library.reference_preview = Some(ReferencePreview { key, texture, kind, frames });
+        }
+        if let Some(tex) = app.library.reference_preview.as_ref().and_then(|p| p.texture.as_ref()) {
+            let size = tex.size_vec2() / ui.ctx().pixels_per_point();
+            let fit = (rect.width() / size.x.max(1.0)).min(rect.height() / size.y.max(1.0)).min(1.0);
+            ui.painter().image(tex.id(), Rect::from_center_size(rect.center(), size * fit), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), egui::Color32::WHITE);
+        } else if source.symbol.is_some() {
+            ui.painter().text(rect.center(), Align2::CENTER_CENTER, tr!("Symbol unavailable"), font(Type::Caption), T.error);
+        }
+        return;
+    }
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), PREVIEW_H), Sense::hover());
     ui.painter().rect_filled(r, T.rc(), T.field);
     let Some(item) = app.library_sel.filter(|i| app.s.doc.has_item(*i)) else {
@@ -931,7 +1237,7 @@ fn symbol_frame(doc: &Document, id: anicraft_engine::doc::SymbolId) -> anicraft_
             name: String::new(),
             transform: Default::default(),
             color: Default::default(),
-            kind: ElementKind::Symbol { symbol: id, loop_mode: LoopMode::SingleFrame, first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new() },
+            kind: ElementKind::Symbol { symbol: id, loop_mode: LoopMode::SingleFrame, first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new() , playback: Default::default()},
         })];
     }
     let mut scene = Scene::new("");
@@ -1087,5 +1393,28 @@ mod tests {
         assert_eq!(names(&s, &mut v), [n(0, "Characters"), n(1, "Ball"), n(0, "Ball copy")]);
         v.filter = "nothing like it".into();
         assert!(names(&s, &mut v).is_empty());
+    }
+}
+
+/// Replace one selected stage symbol with the Library selection, retaining its instance ID
+/// and transform. Referenced and local symbols follow the same command path.
+pub fn replace_selected_stage_symbol(app: &mut App, ui: &mut egui::Ui) {
+    let targets = app.s.selected_elements();
+    let one = targets.iter().find_map(|(layer, element)| {
+        matches!(element.kind, anicraft_engine::doc::ElementKind::Symbol { .. }).then_some((*layer, element.id))
+    });
+    let Some((layer, element)) = one else { return; };
+    let external = app.library.reference_selected.clone().filter(|s| s.symbol.is_some());
+    let local = selected_items(app).into_iter().find_map(|i| match i { LibraryItem::Symbol(id) => Some(id), _ => None });
+    let label = external.as_ref().and_then(|r| r.symbol.as_ref().map(|n| format!("{}:{n}", r.namespace)))
+        .or_else(|| local.and_then(|id| app.s.doc.symbol(id).map(|s| s.name.clone())));
+    let Some(label) = label else { return; };
+    if ui.button(tr!("Replace with Library selection: {name}", name = label)).clicked() {
+        if let Some(source) = external {
+            app.run("reference.symbol_replace", json!({"layer":layer.0,"id":element.0,"namespace":source.namespace,"symbol":source.symbol,"folder":source.folder,"kind":source.kind_key()}));
+        } else if let Some(id) = local {
+            app.run("reference.symbol_replace", json!({"layer":layer.0,"id":element.0,"symbol_id":id.0}));
+        }
+        ui.close();
     }
 }

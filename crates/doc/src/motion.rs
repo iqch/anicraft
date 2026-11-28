@@ -1948,7 +1948,7 @@ mod tests {
     /// A movie clip instance with `filters`, at (x, 0).
     fn clip(x: f32, filters: Vec<crate::Filter>) -> Element {
         Element {
-            kind: ElementKind::Symbol { symbol: crate::SymbolId(1), loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: filters.into_iter().map(crate::FilterEntry::from).collect(), events: Vec::new() },
+            kind: ElementKind::Symbol { symbol: crate::SymbolId(1), loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: filters.into_iter().map(crate::FilterEntry::from).collect(), events: Vec::new() , playback: Default::default()},
             ..el(1, x, 0.0)
         }
     }

@@ -264,13 +264,13 @@ fn main() {
             let second = if std::env::args().any(|a| a == "--forced") { Binning::Gpu } else { Binning::Auto };
             for binning in [Binning::Cpu, second] {
                 // Warm-up (pipeline caches, allocations).
-                let _ = gpu.render_texture_with(&dl0, &v, binning);
+                let _ = gpu.render_texture_with(&dl0, &v, binning, &[]);
                 let _ = gpu.wait_idle();
                 let mut sum = [0.0f32; 3];
                 let t = Instant::now();
                 let mut keep = Vec::with_capacity(lists.len());
                 for dl in &lists {
-                    if let Ok(f) = gpu.render_texture_with(dl, &v, binning) {
+                    if let Ok(f) = gpu.render_texture_with(dl, &v, binning, &[]) {
                         sum[0] += f.timings.prepare;
                         sum[1] += f.timings.bin;
                         sum[2] += f.timings.gpu;
@@ -283,13 +283,13 @@ fn main() {
                 drop(keep);
                 let t = Instant::now();
                 for dl in &lists {
-                    let _ = gpu.render_texture_with(dl, &v, binning);
+                    let _ = gpu.render_texture_with(dl, &v, binning, &[]);
                     let _ = gpu.wait_idle();
                 }
                 let waited = per(t);
                 let t = Instant::now();
                 for dl in &lists {
-                    let _: Vec<_> = tiles.par_iter().map(|tv| gpu.render_texture_with(dl, tv, binning).ok()).collect();
+                    let _: Vec<_> = tiles.par_iter().map(|tv| gpu.render_texture_with(dl, tv, binning, &[]).ok()).collect();
                     let _ = gpu.wait_idle();
                 }
                 let tiled = per(t);
@@ -300,7 +300,7 @@ fn main() {
                 }
                 cols.push(format!("{direct:>7.2} {waited:>7.2} {tiled:>7.2} {:>19}", format!("{:.2} + {:.2} + {:.2}", sum[0] / n, sum[1] / n, sum[2] / n)));
             }
-            let parity = match (gpu.render_texture_with(&dl0, &v, Binning::Gpu).and_then(|t| gpu.read_texture(&t)), render(&dl0, &v)) {
+            let parity = match (gpu.render_texture_with(&dl0, &v, Binning::Gpu, &[]).and_then(|t| gpu.read_texture(&t)), render(&dl0, &v)) {
                 (Ok(g), Ok((c, _))) => compare_premul8(&g, &c.to_premul_rgba8()).map_or("size mismatch".into(), |d| format!("{:.4} / {} / {}", d.mean, d.max, d.differing)),
                 (Err(e), _) => format!("GPU: {e}"),
                 (_, Err(e)) => format!("CPU: {e}"),

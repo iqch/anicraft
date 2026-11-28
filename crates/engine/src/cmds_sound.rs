@@ -107,7 +107,7 @@ pub(crate) fn import_to_library(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(sound_json(snd));
     }
     let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-    if matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg")) {
+    if matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "bmp" | "tif" | "tiff" | "exr")) {
         let bytes = crate::vfs::read(&path)?;
         let id = anicraft_doc::BitmapId(s.doc.alloc_id());
         let bitmap = anicraft_doc::Bitmap::from_image(id, file_name(&path, "image"), bytes).map_err(|e| EngineError::Format(format!("{}: {e}", path.display())))?;
@@ -119,7 +119,7 @@ pub(crate) fn import_to_library(s: &mut Session, p: &Value) -> Result<Value> {
         // A drawing becomes a graphic symbol holding its shapes (ADR 0065).
         return crate::cmds_file::import_svg_symbol(s, &path, opt_str(p, "name")?);
     }
-    Err(EngineError::Param("Import to Library reads WAV, Ogg Vorbis and MP3 sounds, PNG and JPEG images, and SVG drawings (as a graphic symbol)".into()))
+    Err(EngineError::Param("Import to Library reads WAV, Ogg Vorbis and MP3 sounds, PNG, JPEG, BMP, TIFF and EXR images, and SVG drawings (as a graphic symbol)".into()))
 }
 
 /// Import to Stage with a sound: into the library, and onto a new layer named after the file,

@@ -66,14 +66,14 @@ pub fn kind_of(path: &Path) -> DropKind {
     match ext.as_deref() {
         Some("anicraft") => DropKind::Document,
         Some("svg") => DropKind::Drawing,
-        Some("png" | "jpg" | "jpeg") => DropKind::Image,
+        Some("png" | "jpg" | "jpeg" | "bmp" | "tif" | "tiff" | "exr") => DropKind::Image,
         _ if crate::cmds_sound::is_sound(path) => DropKind::Sound,
         _ => DropKind::Unsupported,
     }
 }
 
 /// The message for a file AniCraft can't take.
-pub const UNSUPPORTED: &str = "AniCraft opens .anicraft, .fla and .xfl documents, and imports SVG drawings, PNG and JPEG images, and WAV, Ogg and MP3 sounds";
+pub const UNSUPPORTED: &str = "AniCraft opens .anicraft, .fla and .xfl documents, and imports SVG drawings, PNG, JPEG, BMP, TIFF and EXR images, and WAV, Ogg and MP3 sounds";
 
 /// What dropping a file of `kind` on `target` does.
 pub fn route(kind: DropKind, target: DropTarget) -> DropAction {

@@ -9,7 +9,7 @@
 
 use crate::params::*;
 use crate::{CommandSpec, EngineError, Result, Session};
-use anicraft_doc::{Layer, LayerId, LayerKind, MAX_LAYER_HEIGHT, MaskMode, OutsideFrameMode};
+use anicraft_doc::{Layer, LayerId, LayerKind, MAX_LAYER_HEIGHT, MaskMode, MotionBlur, OutsideFrameMode, LayerFx, validate_layer_fx};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -45,12 +45,30 @@ pub fn specs() -> Vec<CommandSpec> {
             "Layer Properties",
             "Modify/Timeline",
             None,
-            "{layer?, name?, type?: normal|mask|masked|guide|guided, mask?: coverage|alpha|luminance (a mask layer's mask type), color?, outline?: bool (view as outlines), height?: 100|200|300, visible?, pre_visibility?: off|hold|continue, post_visibility?: off|hold|continue, locked?, onion?} sets several at once, as one undo step; answers with the layer's properties",
+            "{layer?, name?, type?: normal|mask|masked|guide|guided, mask?: coverage|alpha|luminance (a mask layer's mask type), color?, outline?: bool (view as outlines), height?: 100|200|300, visible?, pre_visibility?: off|hold|continue, post_visibility?: off|hold|continue, locked?, onion?, motion_blur?: {enabled, shutter, samples, subpixel_x, subpixel_y, sampling?:grid|stochastic, filter?:box|gaussian|catmull_rom|sinc, curve:[{phase,visibility}]}, fx_stack?: [{instance_id:uint,package:string,enabled:bool,parameters:object}] } sets several at once, as one undo step; answers with the layer's properties",
             true,
             set_properties,
         ),
-        c("layer.properties", "Get Layer Properties", "", None, "{layer?} the layer's name, type, mask type (mask layers), colour, outline, height (percent), visible, pre_visibility, post_visibility, locked and onion", false, |s, p| properties(s, layer_id(s, p)?)),
+        c("layer.fx.script.set", "Update ComposeCraft FX Script", "", None, "{scene:uint,layer:uint,fx:uint,script:object} atomically updates one embedded composition graph in any scene, preserving other FX and undo history", true, set_fx_script),
+        c("layer.properties", "Get Layer Properties", "", None, "{layer?} the layer's name, type, mask type (mask layers), colour, outline, height (percent), visible, pre_visibility, post_visibility, locked, onion and motion_blur", false, |s, p| properties(s, layer_id(s, p)?)),
     ]
+}
+
+fn set_fx_script(s: &mut Session, p: &Value) -> Result<Value> {
+    let scene = opt_u64(p, "scene")?.ok_or_else(|| EngineError::Param("scene is required".into()))?;
+    let scene = usize::try_from(scene).map_err(|_| EngineError::Param("scene index overflows".into()))?;
+    if scene >= s.doc.scenes.len() { return Err(EngineError::Param("scene does not exist".into())); }
+    let layer = LayerId(opt_u64(p, "layer")?.ok_or_else(|| EngineError::Param("layer is required".into()))?);
+    let fx_id = opt_u64(p, "fx")?.ok_or_else(|| EngineError::Param("fx instance ID is required".into()))?;
+    let script = p.get("script").filter(|value| value.is_object()).ok_or_else(|| EngineError::Param("script must be a JSON object".into()))?.clone();
+    let tl = s.doc.timeline_mut(scene);
+    let target = tl.layer_mut(layer).ok_or_else(|| EngineError::State(format!("layer {} no longer exists", layer.0)))?;
+    let index = target.fx_stack.iter().position(|fx| fx.instance_id == fx_id && fx.package == anicraft_doc::COMPOSECRAFT_FX_PACKAGE).ok_or_else(|| EngineError::State("the ComposeCraft FX instance no longer exists".into()))?;
+    let mut stack = target.fx_stack.clone();
+    stack[index].parameters.insert("script".into(), script);
+    validate_layer_fx(&stack).map_err(EngineError::Param)?;
+    target.fx_stack = stack;
+    Ok(json!({"scene":scene,"layer":layer.0,"fx":fx_id,"applied":true}))
 }
 
 fn layer_id(s: &Session, p: &Value) -> Result<LayerId> {
@@ -140,11 +158,24 @@ fn set_properties(s: &mut Session, p: &Value) -> Result<Value> {
     let outline = opt_bool(p, "outline")?;
     let height = height_param(p)?;
     let mask = mask_param(p)?;
+    let fx_stack: Option<Vec<LayerFx>> = p.get("fx_stack").map(|value| {
+        let stack: Vec<LayerFx> = serde_json::from_value(value.clone()).map_err(|e| EngineError::Param(format!("invalid fx_stack: {e}")))?;
+        validate_layer_fx(&stack).map_err(EngineError::Param)?;
+        Ok::<Vec<LayerFx>, EngineError>(stack)
+    }).transpose()?;
+    let exposure: Option<MotionBlur> = p.get("motion_blur").map(|value| {
+        let blur: MotionBlur = serde_json::from_value(value.clone()).map_err(|e| EngineError::Param(format!("invalid motion_blur: {e}")))?;
+        if !blur.valid() { return Err(EngineError::Param("motion_blur needs a finite shutter in [0,8], 2..32 samples, subpixel factors 1..4 (grid) or 1..15 (stochastic) and a sorted exposure spline covering phases 0 and 1".into())); }
+        Ok(blur)
+    }).transpose()?;
     let (visible, locked, onion) = (opt_bool(p, "visible")?, opt_bool(p, "locked")?, opt_bool(p, "onion")?);
     let parse_visibility = |key: &str| -> Result<Option<OutsideFrameMode>> {
         opt_str(p, key)?.map(|name| OutsideFrameMode::from_key(name).ok_or_else(|| EngineError::Param(format!("'{key}' must be off, hold, or continue")))).transpose()
     };
     let (pre_visibility, post_visibility) = (parse_visibility("pre_visibility")?, parse_visibility("post_visibility")?);
+    if exposure.as_ref().is_some_and(|blur| blur.enabled) && s.timeline().layer(id).is_some_and(|l| matches!(l.kind, LayerKind::Camera | LayerKind::Guide | LayerKind::Mask)) {
+        return Err(EngineError::Param("motion blur is supported on normal, armature and folder layers; masks, guides and camera layers cannot own temporal exposure".into()));
+    }
     if let Some(ty) = ty {
         let now = crate::cmds_timeline::layer_type_json(s, id);
         if now.get("type").and_then(Value::as_str) != Some(ty) {
@@ -179,6 +210,8 @@ fn set_properties(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = post_visibility {
         l.post_visibility = v;
     }
+    if let Some(b) = exposure { l.motion_blur = b; }
+    if let Some(stack) = fx_stack { l.fx_stack = stack; }
     if let Some(v) = locked {
         l.locked = v;
     }
@@ -202,6 +235,8 @@ fn properties(s: &Session, id: LayerId) -> Result<Value> {
         "visible": l.visible,
         "pre_visibility": l.pre_visibility.key(),
         "post_visibility": l.post_visibility.key(),
+        "motion_blur": l.motion_blur,
+        "fx_stack": l.fx_stack,
         "locked": l.locked,
         "onion": l.onion,
     }))

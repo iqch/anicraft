@@ -362,16 +362,24 @@ pub struct App {
     pub convert: Option<crate::convert_symbol::ConvertDialog>,
     /// The Layer Properties dialog while it is open (ADR 0061).
     pub layer_props: Option<crate::layer_props::LayerPropsDialog>,
+    /// Floating, non-modal FX stack editor; follows the active local layer.
+    pub fx_panel: crate::fx_panel::FxPanel,
     /// Open the timeline's Frame View menu on the next frame (screenshots, the audit).
     pub tl_frame_view_open: bool,
     /// How far the timeline header's content overflowed its width last frame (points; ≤ 0: it
     /// fits). Checked by a test at the default window size.
     pub tl_header_spill: f32,
+    /// Temporary Timeline preview overrides. Exports and saved layer settings are unaffected.
+    pub preview_motion_blur: bool,
+    pub preview_fx: bool,
     /// Open this layer's colour popup on the next frame (screenshots, the audit).
     pub tl_color_open: Option<anicraft_engine::doc::LayerId>,
     pub convert_last: crate::convert_symbol::Last,
     pub show_about: bool,
     pub show_files: bool,
+    pub sequence_editor: crate::sequence_editor::SequenceEditor,
+    pub references_editor: crate::references_editor::ReferencesEditor,
+    pub reference_scene: Option<crate::reference_scene_view::ReferenceSceneView>,
     pub show_licenses: bool,
     pub shot: Option<Shot>,
     pub cursor_stage: Option<egui::Pos2>,
@@ -589,6 +597,11 @@ const SYSTEM_LOOK_EVERY: f64 = 4.0;
 /// How finished this version is, shown next to the version number (docs/release.md). English:
 /// translated where the interface shows it (`--version` prints it as is).
 pub const RELEASE_STAGE: &str = tr_noop!("early alpha");
+pub const SOURCE_REVISION: &str = "AC-FX-R22";
+#[cfg(not(target_arch = "wasm32"))]
+pub const COMPOSECRAFT_RUNTIME_REVISION: &str = composecraft_runtime::SOURCE_REVISION;
+#[cfg(target_arch = "wasm32")]
+pub const COMPOSECRAFT_RUNTIME_REVISION: &str = "not embedded";
 
 /// View-state keys, as Animate users know them: `(keys, action)`.
 pub const VIEW_SHORTCUTS: &[(&str, &str)] = &[
@@ -681,12 +694,18 @@ impl App {
             prompt: None,
             convert: None,
             layer_props: None,
+            fx_panel: Default::default(),
             tl_frame_view_open: false,
             tl_header_spill: 0.0,
+            preview_motion_blur: true,
+            preview_fx: true,
             tl_color_open: None,
             convert_last: Default::default(),
             show_about: false,
             show_files: false,
+            sequence_editor: Default::default(),
+            references_editor: Default::default(),
+            reference_scene: None,
             show_licenses: false,
             shot: shot.map(|path| Shot { path, frames: 0, requested: false, width: None }),
             cursor_stage: None,
@@ -862,7 +881,12 @@ impl App {
             platform::deliver(anicraft_engine::vfs::take_written());
         }
         match result {
-            Ok(v) => Some(v),
+            Ok(v) => {
+                if matches!(id, "file.open" | "file.new" | "file.new_from_template") {
+                    self.reference_scene = None;
+                }
+                Some(v)
+            }
             Err(e) => {
                 // The engine's English, translated when a catalog has that exact message.
                 self.status_err(crate::i18n::t_dyn(&e.to_string()).into_owned());
@@ -3434,7 +3458,7 @@ impl App {
 
     fn update_title(&mut self, ctx: &egui::Context) {
         let name = self.s.path.as_ref().and_then(|p| p.file_name()).map_or_else(|| tr!("Untitled").to_string(), |n| n.to_string_lossy().into_owned());
-        let title = format!("AniCraft — {name}{}", if self.s.is_dirty() { " •" } else { "" }); // i18n-exempt: the product name and the file's
+        let title = format!("AniCraft — {name}{} [{} / {}]", if self.s.is_dirty() { " •" } else { "" }, SOURCE_REVISION, COMPOSECRAFT_RUNTIME_REVISION); // i18n-exempt: the product name and the file's
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -3683,14 +3707,35 @@ impl eframe::App for App {
     /// A clean exit (saved, or the user chose Don't Save) removes this session's recovery
     /// copy; otherwise the work is written once more and offered at the next start.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // The Test Movie window's place, for next time (ADR 0062).
-        crate::test_movie::remember_place(self);
-        // And the floating panels' windows (ADR 0075).
-        crate::dock_ui::remember(self);
-        let clean = !self.s.is_dirty() || self.allow_close || self.shot.is_some();
-        self.recovery.finish(&self.s, clean);
         #[cfg(not(target_arch = "wasm32"))]
-        self.updates.finish();
+        {
+            crate::freeze_diag::mark(crate::freeze_diag::Phase::ExitBegin);
+            self.remote.stop();
+        }
+        // The Test Movie window's place, for next time (ADR 0062).
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            let _trace = anicraft_render::lifecycle_trace::span("shutdown.remember_windows");
+            crate::test_movie::remember_place(self);
+            crate::dock_ui::remember(self);
+        }
+        let clean = !self.s.is_dirty() || self.allow_close || self.shot.is_some();
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            let _trace = anicraft_render::lifecycle_trace::span("shutdown.recovery");
+            self.recovery.finish(&self.s, clean);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.fx_panel.shutdown_editors();
+            // Stop render work while its GUI/GPU resources are still owned by App.
+            {
+                let _trace = anicraft_render::lifecycle_trace::span("shutdown.stage_service");
+                drop(self.stage_cache.service.take());
+            }
+            self.updates.finish();
+            crate::freeze_diag::mark(crate::freeze_diag::Phase::ExitCallbackDone);
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -3712,7 +3757,12 @@ impl App {
             }
         }
         #[cfg(not(target_arch = "wasm32"))]
-        crate::freeze_diag::mark(crate::freeze_diag::Phase::FrameBegin);
+        {
+            crate::freeze_diag::mark(crate::freeze_diag::Phase::FrameBegin);
+            if ctx.input(|i| i.viewport().close_requested()) {
+                anicraft_render::lifecycle_trace::event("ui.close_requested");
+            }
+        }
         self.handle_screenshot(&ctx);
         self.poll_font_scan(&ctx);
         self.follow_system_look(&ctx);
@@ -3804,6 +3854,8 @@ impl App {
             #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
             crate::python::trace("frame.workspace.after");
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::freeze_diag::mark(crate::freeze_diag::Phase::WindowsBegin);
         self.windows(&ctx);
         #[cfg(not(target_arch = "wasm32"))]
         crate::freeze_diag::mark(crate::freeze_diag::Phase::FrameDone);
@@ -3833,7 +3885,11 @@ impl App {
         crate::aids_dialog::window(self, &ctx);
         crate::templates::save_window(self, &ctx);
         crate::layer_props::window(self, &ctx);
+        crate::fx_panel::poll(self, &ctx);
+        crate::fx_panel::show(self, &ctx);
+        crate::fx_panel::show_diagnostics(self, &ctx);
         crate::movie_explorer::editor_windows(self, &ctx);
+        crate::references_editor::show(self, &ctx);
         self.about_window(&ctx);
         dialogs::show_all(self, &ctx);
         autosave::window(self, &ctx);

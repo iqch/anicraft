@@ -240,6 +240,8 @@ dependencies = [
  "anicraft-gpu",
  "anicraft-guide",
  "anicraft-render",
+ "arboard",
+ "composecraft-runtime",
  "cpal",
  "craft-update",
  "eframe",
@@ -299,6 +301,7 @@ dependencies = [
  "anicraft-geom",
  "craft-image-codecs",
  "craft-mime",
+ "image",
  "png 0.17.16",
  "serde",
  "serde_json",
@@ -316,6 +319,8 @@ dependencies = [
  "anicraft-svg",
  "anicraft-text",
  "anicraft-xfl",
+ "composecraft-runtime",
+ "composition-core",
  "craft-anicraft-format",
  "craft-gif",
  "craft-image-codecs",
@@ -350,6 +355,8 @@ dependencies = [
  "naga",
  "pollster 1.0.1",
  "rayon",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "web-time",
  "wgpu",
@@ -380,6 +387,8 @@ dependencies = [
  "anicraft-doc",
  "anicraft-geom",
  "boa_engine",
+ "composecraft-runtime",
+ "composition-core",
  "craft-image-codecs",
  "rayon",
  "serde_json",
@@ -455,6 +464,9 @@ name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "as-raw-xcb-connection"
@@ -1061,6 +1073,174 @@ dependencies = [
 ]
 
 [[package]]
+name = "composecraft-ofx"
+version = "0.3.0"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#cff62be32cd2c1989ca27382050d570744916f88"
+dependencies = [
+ "cc",
+ "composition-core",
+ "libloading",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "composecraft-runtime"
+version = "0.3.0"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#cff62be32cd2c1989ca27382050d570744916f88"
+dependencies = [
+ "composecraft-ofx",
+ "composition-core",
+ "composition-engine",
+ "composition-io-files",
+ "composition-node-api",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "composition-core"
+version = "0.3.0"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#cff62be32cd2c1989ca27382050d570744916f88"
+dependencies = [
+ "craft-nurbs",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "composition-engine"
+version = "0.3.0"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#cff62be32cd2c1989ca27382050d570744916f88"
+dependencies = [
+ "composition-core",
+ "composition-node-api",
+ "composition-node-basic",
+ "composition-node-registry",
+]
+
+[[package]]
+name = "composition-io-files"
+version = "0.3.0"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#cff62be32cd2c1989ca27382050d570744916f88"
+dependencies = [
+ "composition-core",
+ "composition-engine",
+ "composition-node-api",
+ "image",
+]
+
+[[package]]
+name = "composition-node-api"
+version = "0.3.0"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#cff62be32cd2c1989ca27382050d570744916f88"
+dependencies = [
+ "composition-core",
+ "serde_json",
+]
+
+[[package]]
+name = "composition-node-basic"
+version = "0.3.0"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#cff62be32cd2c1989ca27382050d570744916f88"
+dependencies = [
+ "composition-core",
+ "composition-node-api",
+]
+
+[[package]]
+name = "composition-node-color-correct"
+version = "0.3.0"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#cff62be32cd2c1989ca27382050d570744916f88"
+dependencies = [
+ "composition-core",
+ "composition-node-api",
+]
+
+[[package]]
+name = "composition-node-exposure"
+version = "0.3.0"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#cff62be32cd2c1989ca27382050d570744916f88"
+dependencies = [
+ "composition-core",
+ "composition-node-api",
+]
+
+[[package]]
+name = "composition-node-grade"
+version = "0.3.0"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#cff62be32cd2c1989ca27382050d570744916f88"
+dependencies = [
+ "composition-core",
+ "composition-node-api",
+]
+
+[[package]]
+name = "composition-node-invert"
+version = "0.3.0"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#cff62be32cd2c1989ca27382050d570744916f88"
+dependencies = [
+ "composition-core",
+ "composition-node-api",
+]
+
+[[package]]
+name = "composition-node-io"
+version = "0.3.0"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#cff62be32cd2c1989ca27382050d570744916f88"
+dependencies = [
+ "composition-core",
+ "composition-node-api",
+]
+
+[[package]]
+name = "composition-node-merge"
+version = "0.3.0"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#cff62be32cd2c1989ca27382050d570744916f88"
+dependencies = [
+ "composition-core",
+ "composition-node-api",
+]
+
+[[package]]
+name = "composition-node-ofx"
+version = "0.3.0"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#cff62be32cd2c1989ca27382050d570744916f88"
+dependencies = [
+ "composecraft-ofx",
+ "composition-core",
+ "composition-node-api",
+ "serde_json",
+]
+
+[[package]]
+name = "composition-node-pan"
+version = "0.3.0"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#cff62be32cd2c1989ca27382050d570744916f88"
+dependencies = [
+ "composition-core",
+ "composition-node-api",
+]
+
+[[package]]
+name = "composition-node-registry"
+version = "0.3.0"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#cff62be32cd2c1989ca27382050d570744916f88"
+dependencies = [
+ "composition-core",
+ "composition-node-api",
+ "composition-node-basic",
+ "composition-node-color-correct",
+ "composition-node-exposure",
+ "composition-node-grade",
+ "composition-node-invert",
+ "composition-node-io",
+ "composition-node-merge",
+ "composition-node-ofx",
+ "composition-node-pan",
+]
+
+[[package]]
 name = "concurrent-queue"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1298,6 +1478,31 @@ dependencies = [
  "chrono",
  "craft-codepage",
  "encoding_rs",
+]
+
+[[package]]
+name = "craft-nurbs"
+version = "0.21.0"
+source = "git+https://github.com/iqch/craft-nurbs#36936cd18cee2135017d99d64e3107e962eea9c5"
+dependencies = [
+ "craft-nurbs-math",
+ "image",
+ "rayon",
+ "serde",
+ "vectorcraft-color",
+ "vectorcraft-geom",
+ "vectorcraft-pathops",
+ "vello_cpu 0.2.0",
+]
+
+[[package]]
+name = "craft-nurbs-math"
+version = "0.21.0"
+source = "git+https://github.com/iqch/craft-nurbs#36936cd18cee2135017d99d64e3107e962eea9c5"
+dependencies = [
+ "kurbo",
+ "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -1739,7 +1944,7 @@ dependencies = [
  "smallvec",
  "unicode-general-category",
  "unicode-segmentation",
- "vello_cpu",
+ "vello_cpu 0.1.0",
 ]
 
 [[package]]
@@ -2155,7 +2360,24 @@ dependencies = [
  "peniko",
  "skrifa",
  "smallvec",
- "vello_common",
+ "vello_common 0.1.0",
+]
+
+[[package]]
+name = "glifo"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "282a26c1e23de04bdab3e34a21b6f877a479b96737792516b9b8b8f69b6661be"
+dependencies = [
+ "bytemuck",
+ "foldhash 0.2.0",
+ "hashbrown 0.17.1",
+ "log",
+ "peniko",
+ "png 0.18.1",
+ "skrifa",
+ "smallvec",
+ "vello_common 0.2.0",
 ]
 
 [[package]]
@@ -2471,7 +2693,9 @@ dependencies = [
  "bytemuck",
  "byteorder-lite",
  "color_quant",
+ "exr",
  "gif",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png 0.18.1",
@@ -2654,6 +2878,7 @@ dependencies = [
  "arrayvec",
  "euclid",
  "polycool",
+ "serde",
  "smallvec",
 ]
 
@@ -2714,6 +2939,19 @@ name = "linebender_resource_handle"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
+
+[[package]]
+name = "linesweeper"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a25df1b0c5432893f41bba817150e323703ee5f6d974f3a6808ac7fd7f046d18"
+dependencies = [
+ "arrayvec",
+ "kurbo",
+ "polycool",
+ "rustc-hash 2.1.3",
+ "smallvec",
+]
 
 [[package]]
 name = "linux-raw-sys"
@@ -4434,6 +4672,9 @@ name = "smallvec"
 version = "1.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "smithay-client-toolkit"
@@ -5226,6 +5467,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "vectorcraft-color"
+version = "0.21.0"
+source = "git+https://github.com/iqch/craft-nurbs#36936cd18cee2135017d99d64e3107e962eea9c5"
+dependencies = [
+ "kurbo",
+ "moxcms",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "vectorcraft-geom"
+version = "0.21.0"
+source = "git+https://github.com/iqch/craft-nurbs#36936cd18cee2135017d99d64e3107e962eea9c5"
+dependencies = [
+ "craft-nurbs-math",
+ "kurbo",
+ "serde",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "vectorcraft-pathops"
+version = "0.21.0"
+source = "git+https://github.com/iqch/craft-nurbs#36936cd18cee2135017d99d64e3107e962eea9c5"
+dependencies = [
+ "kurbo",
+ "linesweeper",
+ "thiserror 2.0.21",
+ "vectorcraft-geom",
+]
+
+[[package]]
 name = "vello_common"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5241,15 +5516,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "vello_common"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbb2141a2bca6e6d598e471fd4d1d7eed8e020aad6a28187edda07f091a325dd"
+dependencies = [
+ "bytemuck",
+ "fearless_simd",
+ "guillotiere",
+ "log",
+ "peniko",
+ "png 0.18.1",
+ "smallvec",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "vello_cpu"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac7349e1f55f6b801c7c277958df4ea53e7f20f21e8014910ad888b2ecda93ea"
 dependencies = [
  "bytemuck",
- "glifo",
+ "glifo 0.2.0",
  "hashbrown 0.17.1",
- "vello_common",
+ "vello_common 0.1.0",
+]
+
+[[package]]
+name = "vello_cpu"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ace506ca414548966fcf3c283be94eb1cad8254de488791ee698bf438b0890a9"
+dependencies = [
+ "bytemuck",
+ "glifo 0.3.0",
+ "hashbrown 0.17.1",
+ "png 0.18.1",
+ "vello_common 0.2.0",
 ]
 
 [[package]]

@@ -257,37 +257,11 @@ fn rgba(c: Rgba) -> [u8; 4] {
 
 pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal_centered(|ui| {
-        // The scene being edited; the menu switches scenes and manages them.
-        let name = app.s.doc.scenes.get(app.s.scene).map_or_else(|| tr!("Scene").to_string(), |s| s.name.clone());
-        egui::ComboBox::from_id_salt("scene").selected_text(text(Type::Body, name).strong()).height(480.0).show_ui(ui, |ui| {
-            ui.set_min_width(240.0);
-            let scenes: Vec<(String, u32)> = app.s.doc.scenes.iter().map(|s| (s.name.clone(), s.frame_count())).collect();
-            for (i, (n, frames)) in scenes.iter().enumerate() {
-                let r = ui.horizontal(|ui| {
-                    let r = ui.selectable_label(i == app.s.scene, n.as_str());
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(text(Type::DataSmall, format!("{frames} f")).color(T.text_faint));
-                    });
-                    r
-                });
-                if r.inner.clicked() && i != app.s.scene {
-                    app.playing = false;
-                    app.frame_sel = None;
-                    app.run("scene.select", serde_json::json!({"scene": i}));
-                } else if r.inner.clicked() && !app.s.editing.is_empty() {
-                    // The scene itself, from inside a symbol: back to it (ADR 0045).
-                    app.playing = false;
-                    app.frame_sel = None;
-                    app.run("symbol.exit", serde_json::json!({"all": true}));
-                }
-            }
-            ui.separator();
-            for id in ["scene.new", "scene.duplicate", "scene.rename", "scene.delete", "scene.move_up", "scene.move_down"] {
-                crate::menus::cmd_item(app, ui, id);
-            }
-        })
-        .response
-        .set_name(tr!("Scene"));
+        crate::reference_scene_view::scene_dropdown(app, ui, "stage");
+        if app.reference_scene.is_some() {
+            crate::reference_scene_view::stage_toolbar(app, ui);
+            return;
+        }
         // The symbols open for editing (ADR 0045), as in Animate's edit bar: a click on one
         // goes back to it; the last is the one being edited.
         // A group (ADR 0073) shows as "Group" and a drawing object (ADR 0080) as "Drawing
@@ -904,7 +878,7 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
         {
             blend_row(app, ui, *blend, m.blend);
         }
-        if let ElementKind::Symbol { symbol, loop_mode, first_frame, .. } = &e.kind
+        if let ElementKind::Symbol { symbol, loop_mode, first_frame, playback, .. } = &e.kind
             && let Some(sym) = app.s.doc.symbol(*symbol).map(|s| (s.kind, s.timeline.frame_count()))
         {
             use anicraft_engine::doc::LoopMode;
@@ -996,7 +970,85 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                     mixed(ui, m.first_frame);
                 });
             } else if kind == SymbolKind::MovieClip {
-                ui.label(text(Type::Caption, trn!("Plays its {n}-frame timeline on a loop from when it appears.", "Plays its {n}-frame timeline on a loop from when it appears.", frames)));
+                let mut input = playback.in_time;
+                row(ui, tr!("In Time"), |ui| {
+                    if ui.add(egui::DragValue::new(&mut input).speed(0.1).range(-1_000_000.0..=1_000_000.0).max_decimals(2)).named(tr!("MovieClip In Time")).changed() {
+                        live(app, tr_noop!("MovieClip playback"), "element.set_movieclip_timing", json!({"in_time": input}));
+                    }
+                });
+                let mut output = playback.out_time.unwrap_or(frames as f32);
+                row(ui, tr!("Out Time"), |ui| {
+                    if ui.add(egui::DragValue::new(&mut output).speed(0.1).range((input + 0.01)..=1_000_000.0).max_decimals(2)).named(tr!("MovieClip Out Time")).changed() {
+                        live(app, tr_noop!("MovieClip playback"), "element.set_movieclip_timing", json!({"out_time": output}));
+                    }
+                    if playback.out_time.is_some() && ui.small_button(tr!("Reset")).clicked() {
+                        app.run("element.set_movieclip_timing", json!({"out_time": null}));
+                    }
+                });
+                let mut speed = playback.playing_speed;
+                row(ui, tr!("Playing Speed"), |ui| {
+                    if ui.add(egui::DragValue::new(&mut speed).speed(0.05).range(-64.0..=64.0).max_decimals(3)).named(tr!("MovieClip Playing Speed")).changed() {
+                        live(app, tr_noop!("MovieClip playback"), "element.set_movieclip_timing", json!({"playing_speed": speed}));
+                    }
+                    ui.label(text(Type::Caption, "×"));
+                });
+                if playback.in_time < 0.0 {
+                    ui.collapsing(tr!("Before First"), |ui| {
+                        let mut on = playback.before_first.is_some();
+                        if ui.checkbox(&mut on, tr!("Play outside source start")).changed() {
+                            app.run("element.set_movieclip_timing", json!({"before_first": if on { json!(anicraft_engine::doc::ClipTimeRange::default()) } else { Value::Null }}));
+                        }
+                        if let Some(edge) = &playback.before_first {
+                            let mut from = edge.in_time;
+                            let mut to = edge.out_time.unwrap_or(frames as f32);
+                            let mut rate = edge.playing_speed;
+                            row(ui, tr!("In Time"), |ui| {
+                                if ui.add(egui::DragValue::new(&mut from).speed(0.1).range(0.0..=(to - 0.01).max(0.0)).max_decimals(2)).changed() {
+                                    app.run("element.set_movieclip_timing", json!({"before_first": {"in_time": from, "out_time": to, "playing_speed": rate}}));
+                                }
+                            });
+                            row(ui, tr!("Out Time"), |ui| {
+                                if ui.add(egui::DragValue::new(&mut to).speed(0.1).range((from + 0.01)..=frames as f32).max_decimals(2)).changed() {
+                                    app.run("element.set_movieclip_timing", json!({"before_first": {"in_time": from, "out_time": to, "playing_speed": rate}}));
+                                }
+                            });
+                            row(ui, tr!("Playing Speed"), |ui| {
+                                if ui.add(egui::DragValue::new(&mut rate).speed(0.05).range(-64.0..=64.0).max_decimals(3)).changed() {
+                                    app.run("element.set_movieclip_timing", json!({"before_first": {"in_time": from, "out_time": to, "playing_speed": rate}}));
+                                }
+                            });
+                        }
+                    });
+                }
+                if playback.out_time.unwrap_or(frames as f32) > frames as f32 {
+                    ui.collapsing(tr!("After Last"), |ui| {
+                        let mut on = playback.after_last.is_some();
+                        if ui.checkbox(&mut on, tr!("Play outside source end")).changed() {
+                            app.run("element.set_movieclip_timing", json!({"after_last": if on { json!(anicraft_engine::doc::ClipTimeRange::default()) } else { Value::Null }}));
+                        }
+                        if let Some(edge) = &playback.after_last {
+                            let mut from = edge.in_time;
+                            let mut to = edge.out_time.unwrap_or(frames as f32);
+                            let mut rate = edge.playing_speed;
+                            row(ui, tr!("In Time"), |ui| {
+                                if ui.add(egui::DragValue::new(&mut from).speed(0.1).range(0.0..=(to - 0.01).max(0.0)).max_decimals(2)).changed() {
+                                    app.run("element.set_movieclip_timing", json!({"after_last": {"in_time": from, "out_time": to, "playing_speed": rate}}));
+                                }
+                            });
+                            row(ui, tr!("Out Time"), |ui| {
+                                if ui.add(egui::DragValue::new(&mut to).speed(0.1).range((from + 0.01)..=frames as f32).max_decimals(2)).changed() {
+                                    app.run("element.set_movieclip_timing", json!({"after_last": {"in_time": from, "out_time": to, "playing_speed": rate}}));
+                                }
+                            });
+                            row(ui, tr!("Playing Speed"), |ui| {
+                                if ui.add(egui::DragValue::new(&mut rate).speed(0.05).range(-64.0..=64.0).max_decimals(3)).changed() {
+                                    app.run("element.set_movieclip_timing", json!({"after_last": {"in_time": from, "out_time": to, "playing_speed": rate}}));
+                                }
+                            });
+                        }
+                    });
+                }
+                ui.label(text(Type::Caption, tr!("Times are source frames; Out Time is exclusive. Before/After are available only when the trim extends outside the symbol's content.")));
             }
         }
         if let ElementKind::Text(t) = &e.kind {

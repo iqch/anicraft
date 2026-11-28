@@ -67,6 +67,34 @@ Example parameters:
 
 `scene` is a zero-based index. It is optional if the current scene is intended.
 
+## Important: scene boundaries and a MovieClip example
+
+An outside-span mode extends a **layer's visibility**, not the scene's duration. If the
+scene ends at its last authored frame, there are no playback/export frames in which
+`post_visibility` can act. A following scene begins immediately at that boundary.
+Removing the following scene can make an explicitly requested out-of-range movie frame
+resolve back to the last remaining scene; that does **not** mean that the mode extends
+the first scene automatically.
+
+The regression document `animation.anicraft` illustrates this: Scene 1 contains a
+MovieClip instance on frames **21-37** (1-based), then an empty Scene 2 follows. With
+`duration_frames = 0`, Scene 2 starts at movie frame **38**. To inspect Hold/Continue
+After *inside Scene 1*, set its duration to at least **60** using **Timeline → Frame
+View → Scene duration (frames)** or the `scene.set_duration` command. Scene 2 will
+then begin at frame 61; it remains empty. This is independent of layer Before/After.
+
+For deterministic editor/scene/export evaluation, MovieClip instances loop on their
+own timeline. Outside their authored layer span:
+
+- **Hold Before/After** freezes the MovieClip at the first/last authored sample.
+- **Continue After** advances the MovieClip timeline after the last authored sample.
+- **Continue Before** loops the MovieClip backwards relative to its original instance
+  start (not from frame zero). Saturating negative offsets to zero is incorrect.
+
+In **Test Movie**, MovieClips additionally have independent live player state; that
+runtime clock is not identical to static scene evaluation. Graphic Symbols follow the
+parent timeline clock and can use their own loop/once/single-frame settings.
+
 ## Regression cases
 
 1. Static layer with keys only in frames 11–30: test both sides with `off`, `hold`, `continue`.

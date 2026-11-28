@@ -19,6 +19,9 @@ anicraft-geom = { path = "crates/geom" }
 anicraft-doc = { path = "crates/doc" }
 anicraft-render = { path = "crates/render" }
 anicraft-engine = { path = "crates/engine" }
+composecraft-runtime = { git = "https://github.com/iqch/craft-compositor", branch = "main" }
+composition-core = { git = "https://github.com/iqch/craft-compositor", branch = "main" }
+composition-engine = { git = "https://github.com/iqch/craft-compositor", branch = "main" }
 anicraft-xfl = { path = "crates/xfl" }
 anicraft-xml = { path = "crates/xml" }
 anicraft-svg = { path = "crates/svg" }
@@ -53,6 +56,7 @@ rayon = "1"
 eframe = { version = "0.36", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "glow", "wayland", "x11"] }
 # Native file dialogs: Windows common dialogs, macOS NSOpenPanel, Linux XDG desktop portal.
 rfd = "0.17"
+arboard = { version = "3.6", default-features = false }
 # Lists and loads the OS's installed fonts for Preferences › Appearance (MIT).
 # Without the `fontconfig` feature, Linux scans the standard font folders directly
 # (/usr/share/fonts, /usr/local/share/fonts, ~/.local/share/fonts, ~/.fonts).
@@ -65,6 +69,7 @@ web-time = "1"
 # pattern compiles to (MIT OR Apache-2.0). Unicode case folding and word boundaries only.
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-case", "unicode-perl"] }
 png = "0.17"
+image = { version = "0.25.10", default-features = false, features = ["bmp", "tiff", "exr"] }
 zune-jpeg = { version = "0.5", default-features = false }
 
 
@@ -117,12 +122,14 @@ web-time.workspace = true
 sys-locale = "0.3"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+composecraft-runtime.workspace = true
 # The user guide, bundled for Help › User Guide (ADR 0069). The web build serves it as pages instead.
 anicraft-guide.workspace = true
 craft-update = { git = "https://github.com/storytold/craft-libs", rev = "6ac2a6a34ae83fc0f0bfb25a569ba6388b72266a" }
 
 eframe = { workspace = true, features = ["links"] }
 rfd.workspace = true
+arboard.workspace = true
 # Sound output (Apache-2.0): WASAPI on Windows, CoreAudio on macOS, ALSA on Linux and the BSDs.
 cpal = { version = "0.18", optional = true }
 pyo3 = { version = "=0.27.2", optional = true, features = ["auto-initialize"] }

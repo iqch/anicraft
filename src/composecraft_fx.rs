@@ -1,0 +1,450 @@
+#![cfg(not(target_arch = "wasm32"))]
+
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::process::{Child, Command};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone)]
+pub struct ScriptChange {
+    pub scene: usize,
+    pub layer: u64,
+    pub instance: u64,
+    pub document: Option<PathBuf>,
+    pub script: Value,
+}
+
+struct Editor {
+    child: Child,
+    file: PathBuf,
+    raster_file: PathBuf,
+    bounds_file: PathBuf,
+    request_file: PathBuf,
+    scene: usize,
+    layer: u64,
+    instance: u64,
+    document: Option<PathBuf>,
+    last_text: String,
+    last_semantic: String,
+    pending: Option<Value>,
+    refresh_requested: bool,
+}
+
+pub struct SourceRaster {
+    png: Vec<u8>,
+    float_raster: Vec<u8>,
+    canvas: [u32; 2],
+    layer_bounds: [u32; 4],
+    content_bounds: [u32; 4],
+}
+
+impl SourceRaster {
+    fn metadata(&self) -> String {
+        serde_json::json!({
+            "canvas": self.canvas,
+            "bounds": self.layer_bounds,
+            "layer_bounds": self.layer_bounds,
+            "content_bounds": self.content_bounds,
+        }).to_string()
+    }
+}
+
+type EditorKey = (Option<PathBuf>, usize, u64, u64);
+
+/// A CPU-only refresh carries an owned immutable document snapshot. It cannot
+/// access an Editor, its child process, the GUI or any session files.
+struct RefreshStamp {
+    key: EditorKey,
+    session_file: PathBuf,
+    state: u64,
+    frame: u32,
+}
+
+impl RefreshStamp {
+    fn is_current(&self, session_file: &std::path::Path, state: u64, frame: u32, document: &Option<PathBuf>) -> bool {
+        self.session_file.as_path() == session_file && self.state == state && self.frame == frame && &self.key.0 == document
+    }
+}
+
+struct PendingRefresh {
+    stamp: RefreshStamp,
+    result: mpsc::Receiver<Result<SourceRaster, String>>,
+}
+
+#[derive(Default)]
+pub struct Editors {
+    active: HashMap<EditorKey, Editor>,
+    pub message: String,
+    last_poll: Option<Instant>,
+    pending_refresh: Option<PendingRefresh>,
+}
+
+fn semantic(data: &Value) -> String {
+    serde_json::to_string(&json!({"graph":data.get("graph"),"render":data.get("render"),"settings":data.get("settings")})).unwrap_or_default()
+}
+
+fn editor_executable() -> Result<PathBuf, String> {
+    let path = std::env::var_os("COMPOSECRAFT_EDITOR_EXE").filter(|path| !path.is_empty()).ok_or("Set COMPOSECRAFT_EDITOR_EXE to the ComposeCraft GUI executable")?;
+    let path = PathBuf::from(path);
+    if !path.is_file() { return Err(format!("ComposeCraft editor not found: {}", path.display())); }
+    Ok(path)
+}
+
+fn source_document(doc: &anicraft_engine::doc::Document, scene: usize, layer: u64, instance: u64) -> Result<anicraft_engine::doc::Document, String> {
+    if scene >= doc.scenes.len() { return Err("source scene no longer exists".into()); }
+    let mut source = doc.clone();
+    let timeline = source.timeline_mut(scene);
+    let target = timeline.layer_mut(anicraft_engine::doc::LayerId(layer)).ok_or("source layer no longer exists")?;
+    let fx_position = target.fx_stack.iter().position(|effect| effect.instance_id == instance && effect.package == anicraft_engine::doc::COMPOSECRAFT_FX_PACKAGE).ok_or("source FX no longer exists")?;
+    target.fx_stack.truncate(fx_position);
+    let mut included = HashSet::from([anicraft_engine::doc::LayerId(layer)]);
+    loop {
+        let mut changed = false;
+        for entry in &timeline.layers {
+            if entry.parent.is_some_and(|parent| included.contains(&parent)) { changed |= included.insert(entry.id); }
+        }
+        if !changed { break; }
+    }
+    loop {
+        let mut changed = false;
+        for entry in &timeline.layers {
+            if included.contains(&entry.id) {
+                if let Some(parent) = entry.parent { changed |= included.insert(parent); }
+            }
+        }
+        if !changed { break; }
+    }
+    for entry in &mut timeline.layers { if !included.contains(&entry.id) { Arc::make_mut(entry).visible = false; } }
+    Ok(source)
+}
+
+fn pixel_bounds(width: u32, height: u32, alpha: impl Iterator<Item = f32>) -> [u32; 4] {
+    let mut bounds = [width, height, 0, 0];
+    for (index, value) in alpha.enumerate() {
+        if !value.is_finite() || value <= 1.0 / 255.0 { continue; }
+        let x = index as u64 % width.max(1) as u64;
+        let y = index as u64 / width.max(1) as u64;
+        if y >= height as u64 { break; }
+        let x = x as u32;
+        let y = y as u32;
+        bounds[0] = bounds[0].min(x);
+        bounds[1] = bounds[1].min(y);
+        bounds[2] = bounds[2].max(x.saturating_add(1));
+        bounds[3] = bounds[3].max(y.saturating_add(1));
+    }
+    if bounds[0] >= bounds[2] || bounds[1] >= bounds[3] { [0, 0, 0, 0] } else { bounds }
+}
+
+pub fn source_raster(doc: &anicraft_engine::doc::Document, scene: usize, local_frame: u32, layer: u64, instance: u64) -> Result<SourceRaster, String> {
+    let _trace = anicraft_render::lifecycle_trace::span("ipc.source_raster");
+    let source = source_document(doc, scene, layer, instance)?;
+    let absolute_frame = source.scene_start(scene).saturating_add(local_frame.min(source.scenes[scene].frame_count().saturating_sub(1)));
+    let image = anicraft_render::render_frame_with_background(&source, absolute_frame, 1.0, None).map_err(|error| format!("source frame render: {error}"))?;
+    let content_bounds = pixel_bounds(image.width, image.height, image.data.iter().map(|pixel| pixel[3]));
+    let png = image.encode_png().map_err(|error| format!("source PNG encoding: {error}"))?;
+    let float_raster = composecraft_runtime::encode_float_raster(image.width, image.height, i32::try_from(absolute_frame).unwrap_or(i32::MAX).saturating_add(1), &image.data)?;
+    Ok(SourceRaster { png, float_raster, canvas: [image.width, image.height], layer_bounds: [0, 0, image.width, image.height], content_bounds })
+}
+
+impl Editors {
+    pub fn has_active(&self) -> bool { !self.active.is_empty() || self.pending_refresh.is_some() }
+
+    pub fn launch(&mut self, scene: usize, layer: u64, instance: u64, document: Option<PathBuf>, title: String, script: Value, raster: &SourceRaster) -> Result<(), String> {
+        let key = (document.clone(), scene, layer, instance);
+        if let Some(existing) = self.active.get_mut(&key) {
+            if existing.child.try_wait().map_err(|error| error.to_string())?.is_none() {
+                self.message = format!("This FX is already being edited: {title}");
+                return Ok(());
+            }
+        }
+        self.active.remove(&key);
+        composecraft_runtime::validate_script(&script)?;
+        let executable = editor_executable()?;
+        let root = std::env::temp_dir().join("anicraft-composecraft-sessions");
+        std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos();
+        let path = root.join(format!("fx-{}-{scene}-{layer}-{instance}-{stamp}.json", std::process::id()));
+        let contents = serde_json::to_string_pretty(&script).map_err(|error| error.to_string())?;
+        std::fs::write(&path, &contents).map_err(|error| format!("cannot create ComposeCraft script session: {error}"))?;
+        let raster_file = path.with_extension("png");
+        let bounds_file = raster_file.with_extension("bounds.json");
+        let request_file = path.with_extension("request");
+        if let Err(error) = std::fs::write(raster_file.with_extension("rgba32f"), &raster.float_raster).and_then(|_| std::fs::write(&raster_file, &raster.png)).and_then(|_| std::fs::write(&bounds_file, raster.metadata())) {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(raster_file.with_extension("rgba32f"));
+            let _ = std::fs::remove_file(&raster_file);
+            let _ = std::fs::remove_file(&bounds_file);
+            return Err(format!("cannot send initial FX raster and bounds: {error}"));
+        }
+        let process = Command::new(&executable).arg("--anicraft-effect-file").arg(&path).arg("--anicraft-effect-raster").arg(&raster_file).arg("--anicraft-effect-title").arg(&title).spawn();
+        match process {
+            Ok(child) => {
+                let last_semantic = semantic(&script);
+                self.active.insert(key, Editor { child, file: path, raster_file, bounds_file, request_file, scene, layer, instance, document, last_text: contents, last_semantic, pending: None, refresh_requested: false });
+                self.message = format!("Editing {title}");
+                Ok(())
+            }
+            Err(error) => {
+                let _ = std::fs::remove_file(path);
+                let _ = std::fs::remove_file(raster_file.with_extension("rgba32f"));
+                let _ = std::fs::remove_file(raster_file);
+                let _ = std::fs::remove_file(bounds_file);
+                Err(format!("cannot start ComposeCraft: {error}"))
+            }
+        }
+    }
+
+    /// Consume refresh markers, accept at most one result, then launch at most
+    /// one background source render. Further markers coalesce per editor.
+    pub fn refresh_rasters(&mut self, doc: &anicraft_engine::doc::Document, state: u64, local_frame: u32, current_document: &Option<PathBuf>) -> Vec<String> {
+        let mut messages = Vec::new();
+        for editor in self.active.values_mut() {
+            if editor.request_file.exists() && std::fs::remove_file(&editor.request_file).is_ok() {
+                if &editor.document == current_document { editor.refresh_requested = true; }
+            }
+            if &editor.document != current_document { editor.refresh_requested = false; }
+        }
+        if let Some(pending) = self.pending_refresh.take() {
+            match pending.result.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => { self.pending_refresh = Some(pending); }
+                received => {
+                    if let Some(editor) = self.active.get_mut(&pending.stamp.key).filter(|editor| editor.file == pending.stamp.session_file && &editor.document == current_document) {
+                        if pending.stamp.is_current(&editor.file, state, local_frame, current_document) {
+                            editor.refresh_requested = false;
+                            let result = received.unwrap_or_else(|_| Err("source raster worker disconnected".into()));
+                            match result.and_then(|raster| publish_refresh(editor, &raster)) {
+                                Ok(()) => messages.push(format!("FX source raster and bounds refreshed: scene={} layer={} fx={}", editor.scene + 1, editor.layer, editor.instance)),
+                                Err(error) => messages.push(format!("FX source raster refresh failed: {error}")),
+                            }
+                        } else {
+                            // A changed frame or document state invalidates this
+                            // result. Refresh the latest snapshot, never publish old pixels.
+                            editor.refresh_requested = true;
+                        }
+                    }
+                }
+            }
+        }
+        if self.pending_refresh.is_none() {
+            if let Some((key, editor)) = self.active.iter_mut().find(|(_, editor)| editor.refresh_requested && &editor.document == current_document) {
+                let stamp = RefreshStamp { key: key.clone(), session_file: editor.file.clone(), state, frame: local_frame };
+                editor.refresh_requested = false;
+                let (scene, layer, instance) = (editor.scene, editor.layer, editor.instance);
+                let snapshot = doc.clone();
+                let (tx, rx) = mpsc::channel();
+                match std::thread::Builder::new().name("anicraft-fx-source".into()).spawn(move || {
+                    let _trace = anicraft_render::lifecycle_trace::span("ipc.refresh_raster");
+                    let raster = source_raster(&snapshot, scene, local_frame, layer, instance);
+                    let _ = tx.send(raster);
+                }) {
+                    Ok(worker) => {
+                        // CPU snapshot only. The UI owns publication; closing
+                        // the receiver discards the result without joining.
+                        drop(worker);
+                        self.pending_refresh = Some(PendingRefresh { stamp, result: rx });
+                    }
+                    Err(error) => messages.push(format!("FX source raster refresh failed: {error}")),
+                }
+            }
+        }
+        messages
+    }
+
+    pub fn poll(&mut self) -> Vec<ScriptChange> {
+        if self.last_poll.is_some_and(|last| last.elapsed() < Duration::from_millis(100)) { return Vec::new(); }
+        self.last_poll = Some(Instant::now());
+        let mut changes = Vec::new();
+        let mut finished = Vec::new();
+        for (key, editor) in &mut self.active {
+            let _trace = anicraft_render::lifecycle_trace::span("ipc.poll_editor");
+            let exited = match editor.child.try_wait() {
+                Ok(Some(status)) => {
+                    if !status.success() { self.message = format!("ComposeCraft FX editor exited with status {status}"); }
+                    true
+                },
+                Ok(None) => false,
+                Err(error) => { self.message = format!("ComposeCraft session: {error}"); true },
+            };
+            if std::fs::metadata(&editor.file).is_ok_and(|meta| meta.len() <= 8 * 1024 * 1024) {
+                match std::fs::read_to_string(&editor.file) {
+                    Ok(contents) if contents != editor.last_text => {
+                        if let Ok(data) = serde_json::from_str::<Value>(&contents) {
+                            match composecraft_runtime::validate_script(&data) {
+                                Ok(_) => {
+                                    editor.last_text = contents;
+                                    let signature = semantic(&data);
+                                    editor.pending = Some(data.clone());
+                                    if signature != editor.last_semantic {
+                                        editor.last_semantic = signature;
+                                        changes.push(ScriptChange { scene: editor.scene, layer: editor.layer, instance: editor.instance, document: editor.document.clone(), script: data });
+                                        editor.pending = None;
+                                    }
+                                }
+                                Err(error) => self.message = format!("Invalid ComposeCraft FX graph: {error}"),
+                            }
+                        } else { self.message = "ComposeCraft FX file contains invalid JSON".into(); }
+                    }
+                    Ok(_) => {},
+                    Err(error) => self.message = format!("Cannot read ComposeCraft FX changes: {error}"),
+                }
+            }
+            if exited {
+                if let Some(data) = editor.pending.take() {
+                    changes.push(ScriptChange { scene: editor.scene, layer: editor.layer, instance: editor.instance, document: editor.document.clone(), script: data });
+                }
+                finished.push(key.clone());
+            }
+        }
+        for key in finished {
+            if let Some(editor) = self.active.remove(&key) {
+                let _ = std::fs::remove_file(editor.file);
+                let _ = std::fs::remove_file(editor.raster_file.with_extension("rgba32f"));
+                let _ = std::fs::remove_file(editor.raster_file);
+                let _ = std::fs::remove_file(editor.bounds_file);
+                let _ = std::fs::remove_file(editor.request_file);
+            }
+        }
+        changes
+    }
+}
+
+fn publish_refresh(editor: &Editor, raster: &SourceRaster) -> Result<(), String> {
+    let temp = editor.raster_file.with_extension(format!("{}.tmp", std::process::id()));
+    let temp_bounds = editor.bounds_file.with_extension(format!("{}.tmp", std::process::id()));
+    let float_path = editor.raster_file.with_extension("rgba32f");
+    let temp_float = editor.raster_file.with_extension(format!("{}.rgba32f.tmp", std::process::id()));
+    let written = std::fs::write(&temp_float, &raster.float_raster)
+        .and_then(|_| std::fs::write(&temp, &raster.png))
+        .and_then(|_| std::fs::write(&temp_bounds, raster.metadata()))
+        .and_then(|_| std::fs::rename(&temp_float, &float_path))
+        .and_then(|_| std::fs::rename(&temp, &editor.raster_file))
+        .and_then(|_| std::fs::rename(&temp_bounds, &editor.bounds_file));
+    let _ = std::fs::remove_file(temp_float);
+    let _ = std::fs::remove_file(temp);
+    let _ = std::fs::remove_file(temp_bounds);
+    written.map_err(|error| error.to_string())
+}
+
+impl Editors {
+    pub(crate) fn shutdown(&mut self) {
+        // Invalidate publication before cleaning any IPC files. The detached
+        // refresh worker owns no GUI/GPU or editor resources.
+        drop(self.pending_refresh.take());
+        let _trace = anicraft_render::lifecycle_trace::span("shutdown.editors");
+        // Ask all children to stop before polling them, with one shared deadline.
+        for editor in self.active.values_mut() {
+            if !matches!(editor.child.try_wait(), Ok(Some(_))) {
+                let _trace = anicraft_render::lifecycle_trace::span("shutdown.editor.kill");
+                if let Err(error) = editor.child.kill() {
+                    anicraft_render::lifecycle_trace::event(&format!("editor kill failed: {error}"));
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        for (_, mut editor) in self.active.drain() {
+            let _trace = anicraft_render::lifecycle_trace::span("shutdown.editor.reap");
+            let exited = loop {
+                match editor.child.try_wait() {
+                    Ok(Some(_)) => break true,
+                    Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
+                    _ => break false,
+                }
+            };
+            if !exited {
+                // An unconfirmed child may still need its session files. Keep them.
+                anicraft_render::lifecycle_trace::event(&format!("editor pid={} not reaped; session files retained", editor.child.id()));
+                continue;
+            }
+            let _ = std::fs::remove_file(editor.file);
+            let _ = std::fs::remove_file(editor.raster_file.with_extension("rgba32f"));
+            let _ = std::fs::remove_file(editor.raster_file);
+            let _ = std::fs::remove_file(editor.bounds_file);
+            let _ = std::fs::remove_file(editor.request_file);
+        }
+    }
+}
+
+impl Drop for Editors {
+    fn drop(&mut self) { self.shutdown(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn refresh_stamp_rejects_old_frame_revision_and_replaced_session() {
+        let document = Some(PathBuf::from("movie.anicraft"));
+        let file = PathBuf::from("session.json");
+        let stamp = RefreshStamp { key: (document.clone(), 0, 1, 2), session_file: file.clone(), state: 11, frame: 5 };
+        assert!(stamp.is_current(&file, 11, 5, &document));
+        assert!(!stamp.is_current(&file, 12, 5, &document));
+        assert!(!stamp.is_current(&file, 11, 6, &document));
+        assert!(!stamp.is_current(&file, 11, 5, &None));
+        assert!(!stamp.is_current(std::path::Path::new("new-session.json"), 11, 5, &document));
+    }
+
+    #[test]
+    fn source_without_matching_effect_is_rejected() {
+        let document = anicraft_engine::doc::Document::default();
+        assert!(source_raster(&document, 0, 0, u64::MAX, u64::MAX).is_err());
+    }
+
+    #[test]
+    fn source_snapshot_preserves_live_layers_and_preceding_fx() {
+        use anicraft_engine::doc::{Layer, LayerFx, LayerId, COMPOSECRAFT_FX_PACKAGE};
+        let mut document = anicraft_engine::doc::Document::default();
+        let target_id = document.timeline(0).layers[0].id;
+        let other_id = LayerId(document.alloc_id());
+        document.timeline_mut(0).layers.push(Arc::new(Layer::new(other_id, "Independent layer")));
+        let target = document.timeline_mut(0).layer_mut(target_id).expect("default layer exists");
+        target.fx_stack.push(LayerFx { instance_id: 11, package: "previous.fx".into(), enabled: true, parameters: Default::default() });
+        target.fx_stack.push(LayerFx { instance_id: 12, package: COMPOSECRAFT_FX_PACKAGE.into(), enabled: true, parameters: Default::default() });
+        let original = document.clone();
+
+        let source = source_document(&document, 0, target_id.0, 12).expect("source snapshot");
+        let snapshot_target = source.timeline(0).layer(target_id).expect("snapshot target");
+        assert_eq!(snapshot_target.fx_stack.len(), 1);
+        assert_eq!(snapshot_target.fx_stack[0].instance_id, 11);
+        assert!(!source.timeline(0).layer(other_id).expect("snapshot unrelated layer").visible);
+        assert_eq!(document, original, "the original document must not be modified");
+        assert_eq!(document.timeline(0).layer(target_id).expect("original target").fx_stack.len(), 2);
+        assert!(document.timeline(0).layer(other_id).expect("original unrelated layer").visible);
+    }
+
+    #[test]
+    fn remote_layer_bounds_are_independent_of_nontransparent_content() {
+        use anicraft_engine::doc::{LayerFx, COMPOSECRAFT_FX_PACKAGE};
+        let mut document = anicraft_engine::doc::Document::default();
+        document.stage.width = 8;
+        document.stage.height = 4;
+        let layer_id = document.timeline(0).layers[0].id;
+        document.timeline_mut(0).layer_mut(layer_id).expect("layer").fx_stack.push(LayerFx {
+            instance_id: 3, package: COMPOSECRAFT_FX_PACKAGE.into(), enabled: true, parameters: Default::default(),
+        });
+        let raster = source_raster(&document, 0, 0, layer_id.0, 3).expect("FX source raster");
+        let metadata: serde_json::Value = serde_json::from_str(&raster.metadata()).expect("bounds JSON");
+        assert_eq!(metadata["canvas"], json!([8, 4]));
+        assert_eq!(metadata["layer_bounds"], json!([0, 0, 8, 4]));
+        assert_eq!(metadata["bounds"], metadata["layer_bounds"]);
+        assert_eq!(metadata["content_bounds"], json!([0, 0, 0, 0]));
+    }
+
+    #[test]
+    fn content_area_bounds_follow_nontransparent_pixels() {
+        let pixels = [0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+        assert_eq!(pixel_bounds(4, 3, pixels.into_iter()), [0, 0, 3, 3]);
+        assert_eq!(pixel_bounds(4, 3, [0.0; 12].into_iter()), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn geometric_changes_are_not_semantic() {
+        let original = composecraft_runtime::template(64, 32).unwrap();
+        let mut edited = original.clone();
+        edited["ui"]["positions"] = json!({"1":[100,300]});
+        assert_eq!(semantic(&edited), semantic(&original));
+        edited["graph"]["nodes"][0]["name"] = json!("Different reader");
+        assert_ne!(semantic(&edited), semantic(&original));
+    }
+}

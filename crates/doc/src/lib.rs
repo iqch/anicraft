@@ -8,6 +8,7 @@ pub use anicraft_audio as audio;
 pub use anicraft_actions as actions;
 
 pub mod aids;
+pub mod references;
 pub mod armature;
 pub mod spring;
 pub mod skin;
@@ -24,6 +25,9 @@ mod hints;
 pub mod nine_slice;
 pub mod library;
 pub mod motion;
+pub mod motion_blur;
+mod layer_fx;
+pub mod fx_curve;
 pub mod path_table;
 pub mod width;
 pub mod stroke_style;
@@ -40,6 +44,10 @@ pub use easing::{CustomEase, EaseDir, EaseFamily, EasePoint, Easing, Handle, MAX
 pub use color_effect::{ADVANCED_ADD, ADVANCED_MUL, ColorEffect, ColorStyle, ColorTransform};
 pub use hints::{HINT_TOLERANCE, HintSide, MAX_SHAPE_HINTS, ShapeHint, hint_index, hint_letter, nearest_outline, placed_on, shapes_centre};
 pub use library::{FolderId, LibraryEntry, LibraryFolder, LibraryItem, LibraryTree, NameError};
+pub use references::LinkedSymbol;
+pub use references::{FileReference, References, SceneSource, Sequence, SequenceClip, RetimeKey};
+pub use motion_blur::{ExposurePoint, MotionBlur, SamplingMode, SubpixelFilter, MAX_GRID_SUBPIXEL, MAX_EXPOSURE_POINTS, MAX_MOTION_SAMPLES, MAX_SUBPIXEL, MAX_SHUTTER_FRAMES};
+pub use layer_fx::{LayerFx, MAX_LAYER_FX, MAX_FX_PARAMS, COMPOSECRAFT_FX_PACKAGE, validate_layer_fx};
 pub use motion::{KeyRef, MotionTween, OnPath, PROPERTIES, Pin, PinError, Property, PropertyKey, Props, Track, filter_properties, motion_path, own_value};
 pub use sound::{EnvelopePoint, FrameSound, Sound, SoundEffect, SoundFormat, SoundId, SoundSync};
 pub use width::{MAX_WIDTH_FACTOR, MAX_WIDTH_POINTS, ProfilePreset, WidthPoint, WidthProfile};
@@ -49,7 +57,7 @@ pub use swatch::{MAX_SWATCHES, Swatch, SwatchPaint};
 pub use aids::{Aids, GUIDE_REACH, Grid, Guide, GuideAxis, MAX_GUIDES};
 pub use nine_slice::symbol_box;
 pub use armature::{Armature, Bone, BoneId, JointAngle, Limits, Pose};
-pub use eval::{DisplayItem, DisplayList, Group, MAX_SYMBOL_DEPTH, evaluate, evaluate_guided, evaluate_layer_elements, evaluate_shown, evaluate_player, evaluate_scene, evaluate_scene_camera, evaluate_timeline, evaluate_timeline_at, guide_walk, instance_start};
+pub use eval::{DisplayItem, DisplayList, Group, MAX_SYMBOL_DEPTH, evaluate, evaluate_guided, evaluate_layer_elements, evaluate_shown, evaluate_player, evaluate_scene, evaluate_scene_camera, evaluate_scene_fractional, evaluate_scene_camera_fractional, evaluate_timeline, evaluate_timeline_at, guide_walk, instance_start};
 pub use actions::{Action, ButtonEvent, EventHandler, FrameScript, Language, PluginScript, SourceScript};
 
 use anicraft_geom::{Affine, FillRule, Path, Rect, Vec2};
@@ -549,6 +557,122 @@ impl LoopMode {
     }
 }
 
+fn movie_speed_one() -> f32 { 1.0 }
+fn movie_speed_is_one(value: &f32) -> bool { *value == 1.0 }
+
+/// A source-time interval played when a trimmed MovieClip reaches outside its own frames.
+/// Values are in source frames, with an exclusive `out_time` (None means the last frame + 1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClipTimeRange {
+    #[serde(default)]
+    pub in_time: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_time: Option<f32>,
+    #[serde(default = "movie_speed_one", skip_serializing_if = "movie_speed_is_one")]
+    pub playing_speed: f32,
+}
+
+impl Default for ClipTimeRange {
+    fn default() -> Self {
+        Self { in_time: 0.0, out_time: None, playing_speed: 1.0 }
+    }
+}
+
+impl ClipTimeRange {
+    pub fn valid(&self) -> bool {
+        self.in_time.is_finite() && self.in_time.abs() <= 1_000_000.0
+            && self.out_time.is_none_or(|t| t.is_finite() && t.abs() <= 1_000_000.0 && t > self.in_time)
+            && self.playing_speed.is_finite() && self.playing_speed.abs() <= 64.0
+    }
+
+    pub fn sample(&self, offset: f32, length: u32) -> Option<f32> {
+        let source_end = length.max(1) as f32;
+        let start = self.in_time.clamp(0.0, source_end - 1.0);
+        let end = self.out_time.unwrap_or(source_end).clamp(start + 0.001, source_end);
+        let speed = if self.playing_speed.is_finite() { self.playing_speed.clamp(-64.0, 64.0) } else { 1.0 };
+        let time = start + (offset * speed).rem_euclid(end - start);
+        time.is_finite().then_some(time.clamp(0.0, source_end - 0.0001))
+    }
+}
+
+/// Independent playback controls for one MovieClip instance on the Stage.
+/// The main window may extend before source frame 0 or beyond its duration. In those
+/// portions, `before_first` and `after_last` can repeat another source interval; when
+/// absent, the artwork is transparent. Legacy instances use [0, source duration) in a loop.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MovieClipTiming {
+    #[serde(default)]
+    pub in_time: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_time: Option<f32>,
+    #[serde(default = "movie_speed_one", skip_serializing_if = "movie_speed_is_one")]
+    pub playing_speed: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_first: Option<ClipTimeRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_last: Option<ClipTimeRange>,
+}
+
+impl Default for MovieClipTiming {
+    fn default() -> Self {
+        Self { in_time: 0.0, out_time: None, playing_speed: 1.0, before_first: None, after_last: None }
+    }
+}
+
+impl MovieClipTiming {
+    pub fn is_default(&self) -> bool { *self == Self::default() }
+
+    pub fn valid(&self) -> bool {
+        self.in_time.is_finite() && self.in_time.abs() <= 1_000_000.0
+            && self.out_time.is_none_or(|t| t.is_finite() && t.abs() <= 1_000_000.0 && t > self.in_time)
+            && self.playing_speed.is_finite() && self.playing_speed.abs() <= 64.0
+            && self.before_first.as_ref().is_none_or(ClipTimeRange::valid)
+            && self.after_last.as_ref().is_none_or(ClipTimeRange::valid)
+    }
+
+    /// `elapsed` is the host timeline's time relative to the instance's first frame.
+    /// Returned source time may be fractional; `None` means invisible in that portion.
+    pub fn sample(&self, elapsed: f32, length: u32) -> Option<f32> {
+        let source_end = length.max(1) as f32;
+        if !elapsed.is_finite() || !self.valid() { return None; }
+        let start = self.in_time;
+        let end = self.out_time.unwrap_or(source_end).max(start + 0.001);
+        let raw = start + (elapsed * self.playing_speed).rem_euclid(end - start);
+        if raw < 0.0 {
+            self.before_first.as_ref().and_then(|edge| edge.sample(raw, length))
+        } else if raw >= source_end {
+            self.after_last.as_ref().and_then(|edge| edge.sample(raw - source_end, length))
+        } else {
+            Some(raw)
+        }
+    }
+}
+
+#[cfg(test)]
+mod movieclip_time_tests {
+    use super::{ClipTimeRange, MovieClipTiming};
+
+    #[test]
+    fn trimmed_instances_have_independent_speed() {
+        let clip = MovieClipTiming { in_time: 2.0, out_time: Some(6.0), playing_speed: 2.0, ..Default::default() };
+        assert_eq!(clip.sample(0.0, 12), Some(2.0));
+        assert_eq!(clip.sample(1.0, 12), Some(4.0));
+        assert_eq!(clip.sample(2.0, 12), Some(2.0));
+        assert_eq!(MovieClipTiming::default().sample(13.0, 12), Some(1.0));
+    }
+
+    #[test]
+    fn outer_source_regions_use_individual_ranges() {
+        let mut clip = MovieClipTiming { in_time: -2.0, out_time: Some(13.0), ..Default::default() };
+        assert_eq!(clip.sample(0.0, 10), None);
+        assert_eq!(clip.sample(14.0, 10), None);
+        clip.before_first = Some(ClipTimeRange { in_time: 1.0, out_time: Some(4.0), playing_speed: 1.0 });
+        clip.after_last = Some(ClipTimeRange { in_time: 6.0, out_time: Some(9.0), playing_speed: 1.0 });
+        assert_eq!(clip.sample(0.0, 10), Some(2.0));
+        assert_eq!(clip.sample(14.0, 10), Some(8.0));
+    }
+}
+
 /// Unique id of a symbol in the library.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SymbolId(pub u64);
@@ -571,6 +695,9 @@ pub enum ElementKind {
         loop_mode: LoopMode,
         #[serde(default)]
         first_frame: u32,
+        /// Source-time trimming and playback rate for this instance (MovieClip only).
+        #[serde(default, skip_serializing_if = "MovieClipTiming::is_default")]
+        playback: MovieClipTiming,
         /// How the instance blends with what is below it (movie clips and buttons).
         #[serde(default, skip_serializing_if = "BlendMode::is_normal")]
         blend: BlendMode,
@@ -989,7 +1116,11 @@ fn element_bounds(doc: &Document, el: &Element, xf: &Affine, depth: usize) -> Re
             r
         }
         ElementKind::Symbol { symbol, .. } => {
-            let Some(sym) = doc.symbol(*symbol) else { return Rect::EMPTY };
+            let Some(sym) = doc.symbol(*symbol) else {
+                return if doc.references.linked_symbol(*symbol).is_some() {
+                    Rect::new(-25.0, -25.0, 50.0, 50.0).transformed(xf)
+                } else { Rect::EMPTY };
+            };
             let mut r = Rect::EMPTY;
             for layer in &sym.timeline.layers {
                 if let Some(kf) = layer.keyframes.first() {
@@ -1238,6 +1369,12 @@ pub struct Layer {
     /// Outside the last keyed frame: hidden, frozen, or visible with running symbols.
     #[serde(default, skip_serializing_if = "OutsideFrameMode::is_off")]
     pub post_visibility: OutsideFrameMode,
+    /// Temporal exposure / motion blur for this layer, disabled unless explicitly enabled.
+    #[serde(default, skip_serializing_if = "MotionBlur::is_default")]
+    pub motion_blur: MotionBlur,
+    /// Artist-assigned FX instances, bottom-to-top in execution order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fx_stack: Vec<LayerFx>,
     #[serde(default)]
     pub locked: bool,
     /// View as Outlines (ADR 0061): the stage draws the layer's artwork as hairlines in
@@ -1362,6 +1499,8 @@ impl PartialEq for Layer {
             && self.visible == o.visible
             && self.pre_visibility == o.pre_visibility
             && self.post_visibility == o.post_visibility
+            && self.motion_blur == o.motion_blur
+            && self.fx_stack == o.fx_stack
             && self.locked == o.locked
             && self.outline == o.outline
             && self.color == o.color
@@ -1399,6 +1538,8 @@ impl Layer {
             visible: true,
             pre_visibility: OutsideFrameMode::Off,
             post_visibility: OutsideFrameMode::Off,
+            motion_blur: MotionBlur::default(),
+            fx_stack: Vec::new(),
             locked: false,
             outline: false,
             color: default_layer_color(),
@@ -1839,6 +1980,18 @@ pub struct Document {
     pub stage: Stage,
     pub scenes: Vec<Arc<Scene>>,
     pub library: Vec<Arc<Symbol>>,
+    /// Resolved artwork for external symbol instances (session-only; never saved).
+    #[serde(skip)]
+    pub resolved_symbols: Vec<Arc<Symbol>>,
+    /// Transient bitmaps referenced by resolved external symbols.
+    #[serde(skip)]
+    pub resolved_bitmaps: Vec<Arc<Bitmap>>,
+    /// External libraries and scenes; kept by namespace and source file.
+    #[serde(default, skip_serializing_if = "references_is_empty")]
+    pub references: References,
+    /// Non-linear editing timeline (independent from the sequential scene player).
+    #[serde(default, skip_serializing_if = "sequence_is_empty")]
+    pub sequence: Sequence,
     /// Images, shown through [`Paint::Bitmap`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bitmaps: Vec<Arc<Bitmap>>,
@@ -1872,6 +2025,10 @@ pub struct Document {
     pub next_id: u64,
 }
 
+fn references_is_empty(refs: &References) -> bool { refs.symbol_libraries.is_empty() && refs.scenes.is_empty() && refs.linked_symbols.is_empty() && refs.scene_visibility.is_empty() && refs.scene_motion_blur.is_empty() }
+
+fn sequence_is_empty(sequence: &Sequence) -> bool { sequence.name.is_empty() && sequence.clips.is_empty() }
+
 fn default_swatches() -> Arc<Vec<Swatch>> {
     Arc::new(swatch::default_set())
 }
@@ -1891,6 +2048,10 @@ struct DocumentFile {
     timeline: Option<Timeline>,
     #[serde(default)]
     library: Vec<Arc<Symbol>>,
+    #[serde(default)]
+    references: References,
+    #[serde(default)]
+    sequence: Sequence,
     #[serde(default)]
     bitmaps: Vec<Arc<Bitmap>>,
     #[serde(default)]
@@ -1919,7 +2080,7 @@ impl From<DocumentFile> for Document {
         if let Some(tl) = f.timeline {
             scenes.insert(0, Arc::new(Scene { name: "Scene 1".into(), description: String::new(), duration_frames: 0, timeline: tl, guides: Vec::new() }));
         }
-        Document { stage: f.stage, scenes, library: f.library, bitmaps: f.bitmaps, sounds: f.sounds, library_tree: f.library_tree, document_class: f.document_class, user_metadata: f.user_metadata, publish: f.publish, aids: f.aids, swatches: f.swatches, eases: f.eases, next_id: f.next_id }
+        Document { stage: f.stage, scenes, library: f.library, resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), references: f.references, sequence: f.sequence, bitmaps: f.bitmaps, sounds: f.sounds, library_tree: f.library_tree, document_class: f.document_class, user_metadata: f.user_metadata, publish: f.publish, aids: f.aids, swatches: f.swatches, eases: f.eases, next_id: f.next_id }
     }
 }
 
@@ -1948,13 +2109,13 @@ static NO_TIMELINE: Timeline = Timeline { layers: Vec::new() };
 
 impl PartialEq for Document {
     fn eq(&self, o: &Document) -> bool {
-        self.stage == o.stage && self.next_id == o.next_id && self.document_class == o.document_class && self.user_metadata == o.user_metadata && arcs_eq(&self.scenes, &o.scenes) && arcs_eq(&self.library, &o.library) && arcs_eq(&self.bitmaps, &o.bitmaps) && arcs_eq(&self.sounds, &o.sounds) && arc_eq(&self.library_tree, &o.library_tree) && arc_eq(&self.publish, &o.publish) && arc_eq(&self.aids, &o.aids) && arc_eq(&self.swatches, &o.swatches) && arc_eq(&self.eases, &o.eases)
+        self.stage == o.stage && self.references == o.references && self.sequence == o.sequence && self.next_id == o.next_id && self.document_class == o.document_class && self.user_metadata == o.user_metadata && arcs_eq(&self.scenes, &o.scenes) && arcs_eq(&self.library, &o.library) && arcs_eq(&self.bitmaps, &o.bitmaps) && arcs_eq(&self.sounds, &o.sounds) && arc_eq(&self.library_tree, &o.library_tree) && arc_eq(&self.publish, &o.publish) && arc_eq(&self.aids, &o.aids) && arc_eq(&self.swatches, &o.swatches) && arc_eq(&self.eases, &o.eases)
     }
 }
 
 impl Default for Document {
     fn default() -> Self {
-        let mut d = Document { stage: Stage::default(), scenes: vec![Arc::new(Scene::new("Scene 1"))], library: Vec::new(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Arc::default(), document_class: String::new(), user_metadata: serde_json::Value::Null, publish: Arc::default(), aids: Arc::default(), swatches: default_swatches(), eases: Arc::default(), next_id: 1 };
+        let mut d = Document { stage: Stage::default(), scenes: vec![Arc::new(Scene::new("Scene 1"))], library: Vec::new(), resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), references: References::default(), sequence: Sequence::default(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Arc::default(), document_class: String::new(), user_metadata: serde_json::Value::Null, publish: Arc::default(), aids: Arc::default(), swatches: default_swatches(), eases: Arc::default(), next_id: 1 };
         let id = LayerId(d.alloc_id());
         d.timeline_mut(0).layers.push(Arc::new(Layer::new(id, "Layer 1")));
         d
@@ -1969,13 +2130,13 @@ impl Document {
         id
     }
     pub fn bitmap(&self, id: BitmapId) -> Option<&Bitmap> {
-        self.bitmaps.iter().find(|b| b.id == id).map(|b| &**b)
+        self.bitmaps.iter().chain(self.resolved_bitmaps.iter()).find(|b| b.id == id).map(|b| &**b)
     }
     pub fn sound(&self, id: SoundId) -> Option<&Sound> {
         self.sounds.iter().find(|s| s.id == id).map(|s| &**s)
     }
     pub fn symbol(&self, id: SymbolId) -> Option<&Symbol> {
-        self.library.iter().find(|s| s.id == id).map(|s| &**s)
+        self.library.iter().chain(self.resolved_symbols.iter()).find(|s| s.id == id).map(|s| &**s)
     }
     /// Scene `i`'s main timeline (an empty one when there is no such scene).
     pub fn timeline(&self, i: usize) -> &Timeline {
@@ -2135,6 +2296,9 @@ impl Document {
             max_id = max_id.max(s.id.0);
         }
         self.sanitize_library_tree(&mut max_id);
+        // Sequence clips share the same stable ID allocator as document elements.
+        for clip in &self.sequence.clips { max_id = max_id.max(clip.id); }
+        for binding in &self.references.linked_symbols { max_id = max_id.max(binding.id.0); }
         self.next_id = self.next_id.max(max_id.saturating_add(1));
     }
 }

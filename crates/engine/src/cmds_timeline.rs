@@ -48,6 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
         c("layer.select", "Select Layer", "", None, "{layer: id} or {index}, select?: bool (also select all of its artwork at the playhead, as a click on the layer's name does; nothing on a locked or hidden layer)", false, select_layer),
         c("layer.move_up", "Move Layer Up", "Modify/Timeline", None, "{layer?}", true, |s, p| move_layer(s, p, -1)),
         c("layer.move_down", "Move Layer Down", "Modify/Timeline", None, "{layer?}", true, |s, p| move_layer(s, p, 1)),
+        c("layer.move_to", "Reorder Layer", "", None, "{layer: id, target: id, position: before|after|inside} reorders a layer or its folder subtree. Inside accepts folders only.", true, move_layer_to),
         c("layer.toggle_mask", "Mask", "Modify/Timeline", None, "{layer?}", true, toggle_mask),
         c("layer.set_type", "Layer Type", "", None, "{type: normal|mask|masked|guide|guided, layer?}", true, set_layer_type),
         c("layer.add_motion_guide", "Add Classic Motion Guide", "Insert/Timeline", None, "{layer?}", true, add_motion_guide),
@@ -1010,4 +1011,47 @@ fn move_layer(s: &mut Session, p: &Value, d: i64) -> Result<Value> {
     }
     tl.repair_masks();
     Ok(json!({"index": j}))
+}
+
+/// Move a complete layer subtree without changing its contents. The target stays put;
+/// a drop inside a folder inserts as its first child. Invalid self/descendant drops
+/// are rejected before touching the timeline.
+fn move_layer_to(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = opt_u64(p, "layer")?.map(LayerId).unwrap_or(s.layer);
+    let target = opt_u64(p, "target")?.map(LayerId).ok_or_else(|| EngineError::Param("target is required".into()))?;
+    let position = opt_str(p, "position")?.unwrap_or("before");
+    if !matches!(position, "before" | "after" | "inside") {
+        return Err(EngineError::Param("position must be before, after or inside".into()));
+    }
+    let tl = crate::editing::edited_mut(&mut s.doc, s.scene, &s.editing)?;
+    let source = tl.layers.iter().position(|l| l.id == id).ok_or_else(|| EngineError::State("source layer missing".into()))?;
+    let dest = tl.layers.iter().position(|l| l.id == target).ok_or_else(|| EngineError::State("target layer missing".into()))?;
+    let span = tl.group_range(source);
+    if (span.start..span.end).contains(&dest) {
+        return Err(EngineError::Param("cannot move a layer into or beside itself or its descendants".into()));
+    }
+    let new_parent = if position == "inside" {
+        if tl.layers[dest].kind != LayerKind::Folder {
+            return Err(EngineError::Param("only folders can contain a dropped layer".into()));
+        }
+        Some(target)
+    } else { tl.layers[dest].parent };
+    // Do not construct nesting deeper than the model permits.
+    let new_depth = new_parent.and_then(|p| tl.layers.iter().position(|l| l.id == p)).map_or(0, |i| tl.depth(i) + 1);
+    let relative_depth = (span.start..span.end).map(|i| tl.depth(i).saturating_sub(tl.depth(source))).max().unwrap_or(0);
+    if new_depth + relative_depth >= anicraft_doc::MAX_LAYER_DEPTH {
+        return Err(EngineError::Param("folder nesting is too deep".into()));
+    }
+    let mut moving: Vec<Arc<Layer>> = tl.layers.drain(span).collect();
+    let dest = tl.layers.iter().position(|l| l.id == target).ok_or_else(|| EngineError::State("target disappeared".into()))?;
+    let at = match position {
+        "before" => dest,
+        "after" => tl.group_range(dest).end,
+        "inside" => dest + 1,
+        _ => dest,
+    };
+    if let Some(root) = moving.first_mut() { Arc::make_mut(root).parent = new_parent; }
+    tl.layers.splice(at..at, moving);
+    tl.repair_masks();
+    Ok(json!({"layer": id.0, "target": target.0, "position": position, "index": at}))
 }

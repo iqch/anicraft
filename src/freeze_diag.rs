@@ -24,6 +24,10 @@ pub(crate) enum Phase {
     WorkspaceBegin = 8,
     WorkspaceDone = 9,
     FrameDone = 10,
+    WindowsBegin = 11,
+    ExitBegin = 12,
+    ExitCallbackDone = 13,
+    EventLoopReturned = 14,
 }
 impl Phase {
     const fn label(self) -> &'static str {
@@ -39,6 +43,10 @@ impl Phase {
             Self::WorkspaceBegin => "workspace.begin",
             Self::WorkspaceDone => "workspace.done",
             Self::FrameDone => "frame.done",
+            Self::WindowsBegin => "windows.begin",
+            Self::ExitBegin => "exit.begin",
+            Self::ExitCallbackDone => "exit.callback.done",
+            Self::EventLoopReturned => "event_loop.returned",
         }
     }
     const fn from_u8(value: u8) -> Self {
@@ -53,6 +61,10 @@ impl Phase {
             8 => Self::WorkspaceBegin,
             9 => Self::WorkspaceDone,
             10 => Self::FrameDone,
+            11 => Self::WindowsBegin,
+            12 => Self::ExitBegin,
+            13 => Self::ExitCallbackDone,
+            14 => Self::EventLoopReturned,
             _ => Self::Starting,
         }
     }
@@ -65,6 +77,7 @@ struct Monitor {
     until_ms: AtomicU64,
     inside_frame: AtomicBool,
     started: AtomicBool,
+    exiting: AtomicBool,
 }
 static MONITOR: OnceLock<Option<Arc<Monitor>>> = OnceLock::new();
 
@@ -85,6 +98,7 @@ fn monitor() -> Option<&'static Arc<Monitor>> {
             until_ms: AtomicU64::new(0),
             inside_frame: AtomicBool::new(false),
             started: AtomicBool::new(false),
+            exiting: AtomicBool::new(false),
         });
         write(&value.path, "--- AniCraft freeze monitor started ---");
         let watching = Arc::clone(&value);
@@ -99,12 +113,13 @@ fn monitor() -> Option<&'static Arc<Monitor>> {
                 let after_bridge = now <= watching.until_ms.load(Ordering::Relaxed);
                 // A minimized or idle window may stop repainting. Only report a gap
                 // outside the frame after a recent bridge update, not indefinitely.
-                if (inside && since >= 2500 || after_bridge && since >= 4000)
+                let exiting = watching.exiting.load(Ordering::Relaxed);
+                if ((inside || exiting) && since >= 2500 || after_bridge && since >= 4000)
                     && now.saturating_sub(last_report_ms) >= 3000 {
                     last_report_ms = now;
                     let phase = Phase::from_u8(watching.phase.load(Ordering::Relaxed));
                     write(&watching.path, &format!(
-                        "{now} ms | WATCHDOG no UI progress for {since} ms | last={} | in_frame={inside} | after_bridge={after_bridge}",
+                        "{now} ms | WATCHDOG no UI progress for {since} ms | last={} | in_frame={inside} | after_bridge={after_bridge} | exiting={exiting}",
                         phase.label(),
                     ));
                 }
@@ -122,6 +137,11 @@ pub(crate) fn mark(phase: Phase) {
     m.started.store(true, Ordering::Relaxed);
     match phase {
         Phase::FrameBegin => m.inside_frame.store(true, Ordering::Relaxed),
+        Phase::ExitBegin | Phase::ExitCallbackDone | Phase::EventLoopReturned => {
+            m.exiting.store(!matches!(phase, Phase::EventLoopReturned), Ordering::Relaxed);
+            m.inside_frame.store(false, Ordering::Relaxed);
+            write(&m.path, &format!("{ms} ms | {}", phase.label()));
+        },
         Phase::FrameDone => m.inside_frame.store(false, Ordering::Relaxed),
         Phase::BridgeDone => {
             m.until_ms.store(ms.saturating_add(60_000), Ordering::Relaxed);

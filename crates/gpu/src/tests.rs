@@ -557,7 +557,7 @@ fn nine_slice_sample() -> anicraft_doc::Document {
     let mut l = Layer::new(LayerId(3), "art");
     l.keyframes = vec![std::sync::Arc::new(k)];
     d.library.push(std::sync::Arc::new(Symbol { id: SymbolId(4), name: "Panel".into(), kind: SymbolKind::MovieClip, linkage: None, scale_grid_kept: None, scale_grid: Some(ScaleGrid { left: 8.0, right: 52.0, top: 8.0, bottom: 22.0 }), timeline: Timeline { layers: vec![std::sync::Arc::new(l)] } }));
-    let inst = |id, xf| el(id, xf, ElementKind::Symbol { symbol: SymbolId(4), loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new() });
+    let inst = |id, xf| el(id, xf, ElementKind::Symbol { symbol: SymbolId(4), loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new() , playback: Default::default()});
     let mut k = Keyframe::new(0, 1);
     k.elements.push(inst(5, Affine::translate(10.0, 10.0).mul(&Affine::scale(4.5, 1.2))));
     k.elements.push(inst(6, Affine::translate(30.0, 70.0).mul(&Affine::scale(2.0, 3.5))));
@@ -718,6 +718,7 @@ fn degenerate_geometry_bins_without_trouble() {
         clip,
         group,
         layer: None,
+        root_layer: LayerId(1),
         hairline: false,
     };
     // A fill naming a layer that isn't there draws nothing.
@@ -1250,17 +1251,17 @@ fn gpu_binned_frames_match_the_oracle() {
     // Where the GPU stage runs (lavapipe in CI included), its binning must too.
     assert_eq!(g.gpu_binning_off(), None);
     for (name, dl, v) in gpu_binned_scenes() {
-        let f = g.render_with(&dl, &v, Output::Premul8, Binning::Gpu).unwrap();
+        let f = g.render_with(&dl, &v, Output::Premul8, Binning::Gpu, &[]).unwrap();
         assert!(f.gpu_binned, "{name}");
         let (oracle, _) = render(&dl, &v).unwrap();
         let d = compare_premul8(&f.premul8, &oracle.to_premul_rgba8()).unwrap();
         assert!(d.mean <= MEAN_TARGET / 16.0 && d.max <= 2, "{name}: {d:?}");
-        let t = g.render_texture_with(&dl, &v, Binning::Gpu).unwrap();
+        let t = g.render_texture_with(&dl, &v, Binning::Gpu, &[]).unwrap();
         assert!(t.gpu_binned && g.read_texture(&t).unwrap() == f.premul8, "{name}: the texture holds the read-back bytes");
     }
     // Masks and groups stay on the CPU's binning, and still draw right.
     for (name, dl, v) in composited_scenes() {
-        let f = g.render_with(&dl, &v, Output::Premul8, Binning::Gpu).unwrap();
+        let f = g.render_with(&dl, &v, Output::Premul8, Binning::Gpu, &[]).unwrap();
         let uses = |dl: &DisplayList| dl.items.iter().any(|i| i.clip.is_some() || i.group.is_some());
         assert_eq!(f.gpu_binned, !uses(&dl), "{name}: binned on the GPU {}", f.gpu_binned);
         let (oracle, _) = render(&dl, &v).unwrap();

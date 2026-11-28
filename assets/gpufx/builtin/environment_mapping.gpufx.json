@@ -1,0 +1,12 @@
+{
+  "id":"anicraft.builtin.environment_mapping",
+  "name":"Environment Mapping",
+  "shader":"environment_mapping.wgsl",
+  "parameters":[
+    {"name":"width","type":"float","default":8.0},
+    {"name":"mode","type":"enum","default":"inset","options":["inset","outset"]},
+    {"name":"angle","type":"float","default":0.0},
+    {"name":"source","type":"texture","default":null},
+    {"name":"profile","type":"spline","default":[[0,1],[1,0]]}
+  ]
+}

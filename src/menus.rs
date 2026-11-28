@@ -744,6 +744,10 @@ pub(crate) fn menu_contents(app: &mut App, ui: &mut egui::Ui, top: &str, cmds: &
                     }
                 }
             }
+            ui.separator();
+            if ui_item(ui, tr!("Reference Manager"), "", Some(app.references_editor.open)) {
+                app.references_editor.open = !app.references_editor.open;
+            }
             // Brush presets with previews, and your own (ADR 0068).
             if ui_item(ui, tr!("Brush Library"), "", Some(app.brush_lib.open)) {
                 crate::brush_panel::toggle(app);

@@ -1,10 +1,11 @@
 //! File, edit-history and document commands.
 
 use crate::params::*;
+use crate::export_frames::{self, Source};
+use crate::sequence_eval::SequenceResolver;
 use crate::{CommandSpec, EngineError, Result, Session, format};
 use anicraft_doc::{Document, MAX_STAGE_EDGE, Stage, sample};
 use anicraft_render::{View, render};
-use rayon::prelude::*;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -27,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
                 save(s, p)
             },
         },
-        CommandSpec { id: "file.export_png", label: "Export Frame as PNG…", menu: "File/Export", shortcut: None, params: "{path, frame? (in the current scene), scale?}", mutates: false, run: export_png },
+        CommandSpec { id: "file.export_png", label: "Export Frame as PNG…", menu: "File/Export", shortcut: None, params: "{path, frame? (in the current scene), scale?, source?: movie | sequence}", mutates: false, run: export_png },
         CommandSpec {
             id: "file.import",
             label: "Import to Stage…",
@@ -37,14 +38,14 @@ pub fn specs() -> Vec<CommandSpec> {
             mutates: true,
             run: import_to_stage,
         },
-        CommandSpec { id: "file.export_svg", label: "Export Frame as SVG…", menu: "File/Export", shortcut: None, params: "{path, frame? (in the current scene), confirm?}", mutates: false, run: export_svg },
+        CommandSpec { id: "file.export_svg", label: "Export Frame as SVG…", menu: "File/Export", shortcut: None, params: "{path, frame? (in the current scene), confirm?, source?: movie | sequence}", mutates: false, run: export_svg },
         CommandSpec { id: "bridge.import_svg", label: "Import SVG from VectorCraft", menu: "", shortcut: None, params: "{svg: UTF-8 SVG (max 48 MiB), x?, y?, mode?: update | copy | raw, isGroup?: bool, sourceDocument?, sourceObject?, sourceName?} one selected VC root; update linked AC symbols without moving instances, copy a new linked Graphic Symbol, or import raw shapes (groups always symbols)", mutates: true, run: bridge_import_svg },
         CommandSpec {
             id: "file.export_video",
             label: "Export Video…",
             menu: "File/Export",
             shortcut: None,
-            params: "{path (.mp4 or .webm), from?, to? (movie frames), scale?, audio? (default true: the movie's sounds, Opus in WebM, AAC in MP4), ffmpeg? (path; else ANICRAFT_FFMPEG, else ffmpeg on the PATH), confirm?}",
+            params: "{path (.mp4 or .webm), from?, to? (movie frames), scale?, audio? (default true: the movie's sounds, Opus in WebM, AAC in MP4), ffmpeg? (path; else ANICRAFT_FFMPEG, else ffmpeg on the PATH), confirm?, source?: movie | sequence}",
             mutates: false,
             run: export_video,
         },
@@ -53,7 +54,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Export Sprite Sheet…",
             menu: "File/Export",
             shortcut: None,
-            params: "{path (.png; the frame map goes beside it as .json), from?, to? (movie frames), scale?, columns?, padding?, background?, confirm?}",
+            params: "{path (.png; the frame map goes beside it as .json), from?, to? (movie frames), scale?, columns?, padding?, background?, confirm?, source?: movie | sequence}",
             mutates: false,
             run: export_sprite_sheet,
         },
@@ -62,7 +63,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Export PNG Sequence…",
             menu: "File/Export",
             shortcut: None,
-            params: "{dir, from?, to? (movie frames: every scene in order), scale?}",
+            params: "{dir, from?, to? (movie frames: every scene in order), scale?, source?: movie | sequence}",
             mutates: false,
             run: export_sequence,
         },
@@ -71,7 +72,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Export Animated GIF…",
             menu: "File/Export",
             shortcut: None,
-            params: "{path, from?, to? (movie frames: every scene in order), scale?, loop?, confirm?}",
+            params: "{path, from?, to? (movie frames: every scene in order), scale?, loop?, confirm?, source?: movie | sequence}",
             mutates: false,
             run: export_gif,
         },
@@ -80,7 +81,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Export Animated PNG…",
             menu: "File/Export",
             shortcut: None,
-            params: "{path (.png or .apng), from?, to? (movie frames: every scene in order), scale?, loop? (true (default): forever; false: once; or how many times it plays), background? (default false: transparent), confirm?}",
+            params: "{path (.png or .apng), from?, to? (movie frames: every scene in order), scale?, loop? (true (default): forever; false: once; or how many times it plays), background? (default false: transparent), confirm?, source?: movie | sequence}",
             mutates: false,
             run: |s, p| crate::anim::export(s, p, crate::anim::Kind::Apng),
         },
@@ -89,7 +90,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Export Animated WebP…",
             menu: "File/Export",
             shortcut: None,
-            params: "{path (.webp; lossless), from?, to? (movie frames: every scene in order), scale?, loop? (true (default): forever; false: once; or how many times it plays), background? (default false: transparent), confirm?}",
+            params: "{path (.webp; lossless), from?, to? (movie frames: every scene in order), scale?, loop? (true (default): forever; false: once; or how many times it plays), background? (default false: transparent), confirm?, source?: movie | sequence}",
             mutates: false,
             run: |s, p| crate::anim::export(s, p, crate::anim::Kind::Webp),
         },
@@ -234,7 +235,14 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
         None => s.path.clone().ok_or_else(|| EngineError::Param("no file name yet: pass {\"path\": …}".into()))?,
     };
     format::save(&s.doc, &path)?;
+    let moved = s.path.as_ref() != Some(&path);
     s.path = Some(path.clone());
+    // A Save As changes the base directory for relative references. Re-evaluate without
+    // embedding sources or marking the document dirty.
+    if moved {
+        crate::reference_symbols::refresh(&mut s.doc, Some(&path));
+        s.external_sources_changed();
+    }
     s.mark_saved();
     s.recent.add(&path);
     Ok(json!({"saved": path.display().to_string()}))
@@ -250,16 +258,21 @@ pub(crate) fn scale_param(p: &Value) -> Result<f32> {
 
 /// Renders movie frame `frame` (scenes in order) of `doc` to PNG bytes.
 pub fn render_png(doc: &Document, frame: u32, scale: f32) -> Result<Vec<u8>> {
-    let dl = anicraft_doc::evaluate(doc, frame);
-    let (pm, _) = render(&dl, &View::stage(doc, scale))?;
-    Ok(pm.encode_png()?)
+    Ok(anicraft_render::render_frame(doc, frame, scale)?.encode_png()?)
 }
 
 fn export_png(s: &mut Session, p: &Value) -> Result<Value> {
     let path = PathBuf::from(str_req(p, "path")?);
     let frame = opt_u32(p, "frame")?.unwrap_or(s.frame);
     // `frame` is within the current scene; the renderer takes movie frames.
-    let bytes = render_png(&s.doc, s.doc.scene_start(s.scene).saturating_add(frame), scale_param(p)?)?;
+    let src = export_frames::source(p)?;
+    export_frames::preflight(&s.doc, s.path.as_deref(), src)?;
+    let bytes = if src == Source::Sequence {
+        let mut resolver = SequenceResolver::default();
+        let dl = export_frames::display(&s.doc, s.path.as_deref(), frame, src, &mut resolver)?;
+        let (pm, _) = render(&dl, &View::stage(&s.doc, scale_param(p)?))?;
+        pm.encode_png()?
+    } else { render_png(&s.doc, s.doc.scene_start(s.scene).saturating_add(frame), scale_param(p)?)? };
     crate::vfs::write(&path, &bytes)?;
     Ok(json!({"written": path.display().to_string(), "bytes": bytes.len(), "frame": frame}))
 }
@@ -277,8 +290,8 @@ pub(crate) fn import_to_stage(s: &mut Session, p: &Value) -> Result<Value> {
         return crate::cmds_sound::import_to_stage(s, &path);
     }
     let ext = path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-    if !matches!(ext.as_deref(), Some("svg" | "png" | "jpg" | "jpeg")) {
-        return Err(EngineError::Param("Import to Stage reads SVG drawings, PNG or JPEG images, and WAV, Ogg Vorbis or MP3 sounds".into()));
+    if !matches!(ext.as_deref(), Some("svg" | "png" | "jpg" | "jpeg" | "bmp" | "tif" | "tiff" | "exr")) {
+        return Err(EngineError::Param("Import to Stage reads SVG drawings, PNG, JPEG, BMP, TIFF or EXR images, and WAV, Ogg Vorbis or MP3 sounds".into()));
     }
     let size = crate::vfs::len(&path)?;
     if size > MAX_IMPORT_BYTES {
@@ -521,10 +534,17 @@ pub fn frame_svg(doc: &Document, frame: u32) -> String {
 fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
     let path = PathBuf::from(str_req(p, "path")?);
     let frame = opt_u32(p, "frame")?.unwrap_or(s.frame);
-    if frame >= s.frame_count() {
-        return Err(EngineError::Param(format!("frame {} is past the end (the timeline has {} frames)", frame + 1, s.frame_count())));
+    let src = export_frames::source(p)?;
+    let limit = if src == Source::Sequence { export_frames::last(&s.doc, src)?.saturating_add(1) } else { s.frame_count() };
+    if frame >= limit {
+        return Err(EngineError::Param(format!("frame {} is past the end ({} frames)", frame + 1, limit)));
     }
-    let svg = frame_svg(&s.doc, s.doc.scene_start(s.scene).saturating_add(frame));
+    export_frames::preflight(&s.doc, s.path.as_deref(), src)?;
+    let svg = if src == Source::Sequence {
+        let mut resolver = SequenceResolver::default();
+        let dl = export_frames::display(&s.doc, s.path.as_deref(), frame, src, &mut resolver)?;
+        anicraft_render::svg::to_svg(&dl, &s.doc.stage)
+    } else { frame_svg(&s.doc, s.doc.scene_start(s.scene).saturating_add(frame)) };
     crate::vfs::write(&path, svg.as_bytes())?;
     Ok(json!({"written": path.display().to_string(), "bytes": svg.len(), "frame": frame}))
 }
@@ -534,7 +554,9 @@ fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
 /// and per-frame durations) that game engines and tools read.
 fn export_sprite_sheet(s: &mut Session, p: &Value) -> Result<Value> {
     let path = PathBuf::from(str_req(p, "path")?);
-    let last = s.doc.frame_count().saturating_sub(1);
+    let src = export_frames::source(p)?;
+    let last = export_frames::last(&s.doc, src)?;
+    export_frames::preflight(&s.doc, s.path.as_deref(), src)?;
     let from = opt_u32(p, "from")?.unwrap_or(0).min(last);
     let to = opt_u32(p, "to")?.unwrap_or(last).min(last);
     if to < from {
@@ -563,18 +585,25 @@ fn export_sprite_sheet(s: &mut Session, p: &Value) -> Result<Value> {
             anicraft_render::MAX_PIXELS
         )));
     }
-    // Frames render in parallel, then go onto the sheet in order.
+    // Ordinary frames render in parallel; embedded FX use the inner ROI pool. The sheet stays ordered.
     let doc = &s.doc;
     // A publish counts the frames, and stops between them when cancelled (ADR 0060).
     let job = s.job.as_deref();
-    let frames: Vec<anicraft_render::Pixmap> = (from..=to)
-        .into_par_iter()
-        .map(|f| {
-            let (pm, _) = render(&anicraft_doc::evaluate(doc, f), &view)?;
+    let frames: Vec<anicraft_render::Pixmap> = if src == Source::Sequence {
+        let mut resolver = SequenceResolver::default();
+        (from..=to).map(|f| {
+            let dl = export_frames::display(doc, s.path.as_deref(), f, src, &mut resolver)?;
+            let (pm, _) = render(&dl, &view)?;
             crate::publish::tick(job, 1)?;
             Ok(pm)
-        })
-        .collect::<Result<_>>()?;
+        }).collect::<Result<_>>()?
+    } else {
+        export_frames::map_movie_frames(doc, from..=to, |f| {
+            let pm = anicraft_render::render_frame_with_background(doc, f, scale, view.background)?;
+            crate::publish::tick(job, 1)?;
+            Ok(pm)
+        })?
+    };
     let mut sheet = anicraft_render::Pixmap::new(sheet_w as u32, sheet_h as u32)?;
     let stride = sheet_w as usize;
     let delays = gif_delays(n, doc.stage.fps);
@@ -649,19 +678,26 @@ fn export_video(s: &mut Session, p: &Value) -> Result<Value> {
         Some("mp4" | "m4v" | "mov") => (&["-c:v", "libx264", "-crf", "18", "-preset", "medium", "-movflags", "+faststart"], &["-c:a", "aac", "-b:a", "192k"]),
         _ => return Err(EngineError::Param("video goes to .mp4 or .webm".into())),
     };
-    let last = s.doc.frame_count().saturating_sub(1);
+    let src = export_frames::source(p)?;
+    let last = export_frames::last(&s.doc, src)?;
+    export_frames::preflight(&s.doc, s.path.as_deref(), src)?;
     let from = opt_u32(p, "from")?.unwrap_or(0).min(last);
     let to = opt_u32(p, "to")?.unwrap_or(last).min(last);
     if to < from {
         return Err(EngineError::Param("'to' must not be before 'from'".into()));
     }
-    let view = View::stage(&s.doc, scale_param(p)?);
+    let scale = scale_param(p)?;
+    let view = View::stage(&s.doc, scale);
     let (w, h, fps) = (view.width, view.height, s.doc.stage.fps);
     let program = ffmpeg_program(p)?;
     let size = format!("{w}x{h}");
     let rate = format!("{fps}");
     // The soundtrack (when the movie has sounds) goes to ffmpeg as a WAV beside the frames.
-    let track = if opt_bool(p, "audio")?.unwrap_or(true) && anicraft_doc::sound::has_sounds(&s.doc) { Some(crate::cmds_sound::temp_track(s, from, to)?) } else { None };
+    let audio_enabled = opt_bool(p, "audio")?.unwrap_or(src == Source::Movie);
+    if src == Source::Sequence && audio_enabled {
+        return Err(EngineError::Param("sequence video soundtrack mixing is not implemented; export with audio:false".into()));
+    }
+    let track = if audio_enabled && anicraft_doc::sound::has_sounds(&s.doc) { Some(crate::cmds_sound::temp_track(s, from, to)?) } else { None };
     let mut args: Vec<&std::ffi::OsStr> = Vec::new();
     for a in ["-hide_banner", "-loglevel", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgba", "-s", &size, "-r", &rate, "-i", "-"] {
         args.push(a.as_ref());
@@ -707,8 +743,17 @@ fn export_video(s: &mut Session, p: &Value) -> Result<Value> {
     let mut failure: Option<EngineError> = None;
     if let Some(mut stdin) = child.stdin.take() {
         let frames: Vec<u32> = (from..=to).collect();
+        let mut resolver = SequenceResolver::default();
         'batches: for batch in frames.chunks(8) {
-            let images: Vec<Vec<u8>> = match batch.par_iter().map(|&f| render(&anicraft_doc::evaluate(doc, f), &view).map(|(pm, _)| pm.to_rgba8())).collect::<std::result::Result<_, _>>() {
+            let images: Result<Vec<Vec<u8>>> = if src == Source::Sequence {
+                batch.iter().map(|&f| {
+                    let dl = export_frames::display(doc, s.path.as_deref(), f, src, &mut resolver)?;
+                    render(&dl, &view).map(|(pm, _)| pm.to_rgba8()).map_err(Into::into)
+                }).collect()
+            } else {
+                export_frames::map_movie_frames(doc, batch.iter().copied(), |f| anicraft_render::render_frame_with_background(doc, f, scale, view.background).map(|pm| pm.to_rgba8()).map_err(Into::into))
+            };
+            let images = match images {
                 Ok(v) => v,
                 Err(e) => {
                     failure = Some(e.into());
@@ -727,16 +772,14 @@ fn export_video(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
-    if matches!(failure, Some(EngineError::Cancelled)) {
-        // Cancelled while publishing: ffmpeg stops, and its unfinished file goes.
+    if failure.is_some() {
+        // A missing reference or renderer error also invalidates the partial video.
         let _ = child.kill();
     }
     let status = child.wait()?;
     let log = messages.join().unwrap_or_default();
     if let Some(e) = failure {
-        if matches!(e, EngineError::Cancelled) {
-            let _ = crate::vfs::remove_file(&path);
-        }
+        let _ = crate::vfs::remove_file(&path);
         return Err(e);
     }
     if !status.success() || written != to - from + 1 {
@@ -750,7 +793,9 @@ fn export_video(s: &mut Session, p: &Value) -> Result<Value> {
 fn export_sequence(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = PathBuf::from(str_req(p, "dir")?);
     // The whole movie: every scene in order.
-    let last = s.doc.frame_count().saturating_sub(1);
+    let src = export_frames::source(p)?;
+    let last = export_frames::last(&s.doc, src)?;
+    export_frames::preflight(&s.doc, s.path.as_deref(), src)?;
     let from = opt_u32(p, "from")?.unwrap_or(0).min(last);
     let to = opt_u32(p, "to")?.unwrap_or(last).min(last);
     if to < from {
@@ -758,16 +803,23 @@ fn export_sequence(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let scale = scale_param(p)?;
     crate::vfs::create_dir_all(&dir)?;
-    // Frames are independent: render and encode them in parallel (each render is itself
-    // row-parallel; rayon balances both levels), a batch at a time so memory stays bounded.
+    // Render and encode ordinary frames in parallel, or coordinate FX frames serially
+    // while CORE-R18 splits each graph into ROI bands; keep the existing bounded batches.
     // Output is identical to a serial export. Files are written here, on the command's thread,
     // where `vfs` knows whether they go to disk or to the browser (ADR 0036).
     let doc = &s.doc;
     let job = s.job.as_deref();
     let mut files = 0usize;
     let frames: Vec<u32> = (from..=to).collect();
+    let mut resolver = SequenceResolver::default();
     for batch in frames.chunks(64) {
-        let pngs = batch.par_iter().map(|&f| render_png(doc, f, scale)).collect::<Result<Vec<_>>>()?;
+        let pngs = if src == Source::Sequence {
+            batch.iter().map(|&f| {
+                let dl = export_frames::display(doc, s.path.as_deref(), f, src, &mut resolver)?;
+                let (pm, _) = render(&dl, &View::stage(doc, scale))?;
+                pm.encode_png().map_err(Into::into)
+            }).collect::<Result<Vec<_>>>()?
+        } else { export_frames::map_movie_frames(doc, batch.iter().copied(), |f| render_png(doc, f, scale))? };
         for (f, png) in batch.iter().zip(pngs) {
             crate::vfs::write(&dir.join(format!("frame_{:05}.png", f + 1)), png)?;
             files += 1;
@@ -796,6 +848,9 @@ pub fn gif_delays(frames: usize, fps: f32) -> Vec<u16> {
 /// The movie as a Lottie (JSON) animation, keyed with eases and equal to `evaluate` at every
 /// frame (see `anicraft_render::lottie`, ADR 0089).
 fn export_lottie(s: &mut Session, p: &Value) -> Result<Value> {
+    if export_frames::source(p)? == Source::Sequence {
+        return Err(EngineError::Param("sequence export is not supported in this format; choose video, GIF, APNG, WebP, PNG sequence, sprite sheet, PNG or SVG".into()));
+    }
     let path = PathBuf::from(str_req(p, "path")?);
     let last = s.doc.frame_count().saturating_sub(1);
     let from = opt_u32(p, "from")?.unwrap_or(0).min(last);
@@ -818,6 +873,9 @@ fn export_lottie(s: &mut Session, p: &Value) -> Result<Value> {
 /// The movie as one web page that plays in a browser, buttons and frame actions included
 /// (see `anicraft_render::html`, ADR 0028).
 fn export_html(s: &mut Session, p: &Value) -> Result<Value> {
+    if export_frames::source(p)? == Source::Sequence {
+        return Err(EngineError::Param("sequence export is not supported in this format; choose video, GIF, APNG, WebP, PNG sequence, sprite sheet, PNG or SVG".into()));
+    }
     let path = PathBuf::from(str_req(p, "path")?);
     let stem: String = path.file_stem().map_or_else(|| "AniCraft movie".into(), |n| n.to_string_lossy().chars().take(128).collect());
     let title = match opt_str(p, "title")? {
@@ -856,7 +914,9 @@ fn export_html(s: &mut Session, p: &Value) -> Result<Value> {
 fn export_gif(s: &mut Session, p: &Value) -> Result<Value> {
     let path = PathBuf::from(str_req(p, "path")?);
     // The whole movie: every scene in order.
-    let last = s.doc.frame_count().saturating_sub(1);
+    let src = export_frames::source(p)?;
+    let last = export_frames::last(&s.doc, src)?;
+    export_frames::preflight(&s.doc, s.path.as_deref(), src)?;
     let from = opt_u32(p, "from")?.unwrap_or(0).min(last);
     let to = opt_u32(p, "to")?.unwrap_or(last).min(last);
     if to < from {
@@ -871,22 +931,29 @@ fn export_gif(s: &mut Session, p: &Value) -> Result<Value> {
     if n * u64::from(w) * u64::from(h) > MAX_GIF_PIXELS {
         return Err(EngineError::Param(format!("that GIF would be too large ({n} frames at {w}×{h}); lower 'scale' or the frame range")));
     }
-    // Render and colour-quantize frames in parallel; encode in order.
+    // Render ordinary frames in parallel, or embedded FX via their ROI pool; encode in order.
     let doc = &s.doc;
     let job = s.job.as_deref();
     let delays = gif_delays(n as usize, doc.stage.fps);
-    let frames: Vec<(craft_gif::write::PreparedFrame, u16)> = (from..to.saturating_add(1))
-        .into_par_iter()
-        .zip(delays.into_par_iter())
-        .map(|(f, delay)| {
-            let (pm, _) = render(&anicraft_doc::evaluate(doc, f), &view)?;
-            let rgba = pm.to_rgba8();
-            let frame = craft_gif::write::prepare_frame(u32::from(w), u32::from(h), rgba, 10)
+    let frames: Vec<(craft_gif::write::PreparedFrame, u16)> = if src == Source::Sequence {
+        let mut resolver = SequenceResolver::default();
+        (from..to.saturating_add(1)).zip(delays).map(|(f, delay)| {
+            let dl = export_frames::display(doc, s.path.as_deref(), f, src, &mut resolver)?;
+            let (pm, _) = render(&dl, &view)?;
+            let frame = craft_gif::write::prepare_frame(u32::from(w), u32::from(h), pm.to_rgba8(), 10)
                 .map_err(|e| EngineError::Format(e.to_string()))?;
             crate::publish::tick(job, 1)?;
             Ok((frame, delay))
-        })
-        .collect::<Result<Vec<_>>>()?;
+        }).collect::<Result<Vec<_>>>()?
+    } else {
+        export_frames::map_movie_frames(doc, (from..to.saturating_add(1)).zip(delays), |(f, delay)| {
+            let pm = anicraft_render::render_frame_with_background(doc, f, scale, view.background)?;
+            let frame = craft_gif::write::prepare_frame(u32::from(w), u32::from(h), pm.to_rgba8(), 10)
+                .map_err(|e| EngineError::Format(e.to_string()))?;
+            crate::publish::tick(job, 1)?;
+            Ok((frame, delay))
+        })?
+    };
     let mut bytes = Vec::new();
     {
         let opts = craft_gif::write::Options { loop_forever: looping, ..Default::default() };
@@ -1076,7 +1143,7 @@ fn bridge_import_svg(s: &mut Session, p: &Value) -> Result<Value> {
         let instance_id = ElementId(s.doc.alloc_id());
         s.editable_keyframe()?.elements.push(Arc::new(Element { id:instance_id, name:name.clone(), transform:place,
             color:anicraft_doc::ColorEffect::default(), kind:ElementKind::Symbol { symbol:symbol_id,
-            loop_mode:LoopMode::default(), first_frame:0, blend:anicraft_doc::BlendMode::default(), filters:Vec::new(), events:Vec::new() } }));
+            loop_mode:LoopMode::default(), first_frame:0, blend:anicraft_doc::BlendMode::default(), filters:Vec::new(), events:Vec::new() , playback: Default::default()} }));
         s.select_only([instance_id]);
         if let Some(key) = source_key {
             if s.doc.user_metadata.is_null() { s.doc.user_metadata = json!({}); }
@@ -1134,7 +1201,7 @@ fn bridge_import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     let instance_id = ElementId(s.doc.alloc_id());
     s.editable_keyframe()?.elements.push(Arc::new(Element { id:instance_id,name:"VectorCraft artwork".into(),transform:place,
         color:anicraft_doc::ColorEffect::default(),kind:ElementKind::Symbol { symbol:symbol_id,
-        loop_mode:LoopMode::default(),first_frame:0,blend:anicraft_doc::BlendMode::default(),filters:Vec::new(),events:Vec::new() } }));
+        loop_mode:LoopMode::default(),first_frame:0,blend:anicraft_doc::BlendMode::default(),filters:Vec::new(),events:Vec::new() , playback: Default::default()} }));
     s.select_only([instance_id]);
     Ok(json!({"mode":"legacy","elements":count,"bitmaps":raster_count,"masks":mask_count,"symbol":symbol_id.0,
         "layer":layer_id.0,"scene":s.scene,"frame":s.frame,"width":width,"height":height,"report":report}))

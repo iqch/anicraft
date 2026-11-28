@@ -49,6 +49,11 @@ mod dock_ui;
 mod drop;
 mod ease_editor;
 mod gpu_stage;
+mod gpu_fx;
+mod fx_panel;
+#[cfg(not(target_arch = "wasm32"))]
+mod composecraft_fx;
+mod fx_spline;
 #[cfg(not(target_arch = "wasm32"))]
 mod gpu_watch;
 mod gradient_tool;
@@ -67,6 +72,9 @@ mod updates;
 mod mixed;
 mod motion_editor;
 mod movie_explorer;
+mod sequence_editor;
+mod references_editor;
+mod reference_scene_view;
 mod panels;
 mod motion_path;
 mod onion;
@@ -352,6 +360,7 @@ fn main() -> eframe::Result {
         for (n, attempt) in attempts.iter().enumerate() {
             startup::trying(attempt, n + 1, attempts.len());
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(*attempt, file.as_deref(), shot.clone(), open.clone(), look.clone(), control)));
+            crate::freeze_diag::mark(crate::freeze_diag::Phase::EventLoopReturned);
             why = match result {
                 Ok(Ok(())) => {
                     // The window's graphics device was lost mid-session (ADR 0092): it closed

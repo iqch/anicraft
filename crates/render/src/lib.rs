@@ -14,8 +14,17 @@ pub mod lottie;
 mod lottie_keys;
 pub mod svg;
 pub mod warp;
+pub mod motion_blur;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod lifecycle_trace;
 
-use anicraft_doc::{BlendMode, ColorTransform, DisplayItem, DisplayList, Document, MaskMode, Paint, Rgba, evaluate};
+use anicraft_doc::{BitmapId, BlendMode, ColorTransform, DisplayItem, DisplayList, Document, LayerFx, LayerId, LayerKind, MaskMode, Paint, Rgba, evaluate};
+use serde_json::Value;
+use std::sync::Arc;
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Mutex, OnceLock};
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
 use anicraft_geom::{Affine, FillRule, Rect, Vec2};
 use paint::{Premul, Shader, premultiply};
 use raster::{Coverage, IRect};
@@ -32,6 +41,8 @@ pub enum RenderError {
     TooLarge(u32, u32),
     #[error("PNG encoding failed: {0}")]
     Png(String),
+    #[error("ComposeCraft FX failed: {0}")]
+    Composition(String),
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -137,8 +148,754 @@ pub struct RenderStats {
 
 /// Renders frame `frame` of `doc` at `scale` with the stage background.
 pub fn render_frame(doc: &Document, frame: u32, scale: f32) -> Result<Pixmap, RenderError> {
-    let dl = evaluate(doc, frame);
-    render(&dl, &View::stage(doc, scale)).map(|(p, _)| p)
+    render_frame_with_background(doc, frame, scale, Some(doc.stage.background))
+}
+
+/// Background-aware CPU movie renderer, shared by the single-frame and animated exporters.
+pub fn render_frame_with_background(doc: &Document, frame: u32, scale: f32, background: Option<Rgba>) -> Result<Pixmap, RenderError> {
+    let (scene, _) = doc.locate(frame);
+    if doc.timeline(scene).layers.iter().any(|layer| layer.visible && layer.motion_blur.valid() && layer.motion_blur.enabled && layer.motion_blur.shutter > 0.0 && matches!(layer.kind, LayerKind::Normal | LayerKind::Armature | LayerKind::Folder)) {
+        return motion_blur::render_frame_motion_blur(doc, frame, scale, background);
+    }
+    let mut view = View::stage(doc, scale);
+    view.background = background;
+    let display = evaluate(doc, frame);
+    let fx_layers = active_layer_fx(doc, scene);
+    if fx_layers.is_empty() {
+        render(&display, &view).map(|(p, _)| p)
+    } else {
+        render_with_layer_fx(doc, scene, frame as i32, &display, &view, &fx_layers).map(|(p, _)| p)
+    }
+}
+
+
+/// Whether an authored scene can enter the embedded compositor. This deliberately
+/// follows the same visible/enabled predicate as the Stage and CPU layer renderer.
+pub fn scene_uses_composecraft_fx(doc: &Document, scene: usize) -> bool {
+    doc.timeline(scene).layers.iter().any(|layer| layer.visible && layer.fx_stack.iter().any(|fx| fx.enabled && fx.package == anicraft_doc::COMPOSECRAFT_FX_PACKAGE))
+}
+
+/// Movie export must not launch a Rayon frame fan-out around the separate ROI
+/// pool when any scene uses embedded FX. Sequence exports have their own path.
+pub fn movie_uses_composecraft_fx(doc: &Document) -> bool {
+    (0..doc.scenes.len()).any(|scene| scene_uses_composecraft_fx(doc, scene))
+}
+
+/// Process-wide craft-compositor ROI pool statistics (CORE-R18 or newer).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn composecraft_scheduler_stats() -> composition_engine::SchedulerStats {
+    composition_engine::scheduler_stats()
+}
+
+fn active_layer_fx(doc: &Document, scene: usize) -> Vec<(LayerId, Vec<LayerFx>)> {
+    doc.timeline(scene)
+        .layers
+        .iter()
+        .filter(|layer| layer.visible && !layer.fx_stack.is_empty())
+        .map(|layer| (layer.id, layer.fx_stack.clone()))
+        .collect()
+}
+
+pub(crate) fn select_layer_with_masks(mut list: DisplayList, id: LayerId) -> DisplayList {
+    list.items.retain(|item| item.layer == id || item.masks.is_some());
+    list
+}
+
+pub(crate) fn composite_over(dst: &mut [Premul], src: &[Premul]) {
+    for (d, s) in dst.iter_mut().zip(src.iter().copied()) {
+        let remain = 1.0 - s[3].clamp(0.0, 1.0);
+        for c in 0..4 {
+            d[c] = (s[c] + d[c] * remain).clamp(0.0, 1.0);
+        }
+    }
+}
+
+fn fx_float(fx: &LayerFx, key: &str, default: f32) -> f32 {
+    fx.parameters.get(key).and_then(Value::as_f64).filter(|v| v.is_finite()).map(|v| v as f32).unwrap_or(default)
+}
+
+fn fx_color(fx: &LayerFx, key: &str, default: [f32; 4]) -> [f32; 4] {
+    let Some(values) = fx.parameters.get(key).and_then(Value::as_array).filter(|values| values.len() == 4) else { return default; };
+    let mut out = default;
+    for (slot, value) in out.iter_mut().zip(values) {
+        if let Some(v) = value.as_f64().filter(|v| v.is_finite()) {
+            *slot = (v as f32).clamp(0.0, 1.0);
+        }
+    }
+    out
+}
+
+fn fx_enum<'a>(fx: &'a LayerFx, key: &str, default: &'a str) -> &'a str {
+    fx.parameters.get(key).and_then(Value::as_str).unwrap_or(default)
+}
+
+fn fx_texture<'a>(fx: &'a LayerFx, key: &str) -> Option<&'a str> {
+    fx.parameters.get(key).and_then(Value::as_str).filter(|v| !v.trim().is_empty())
+}
+
+fn fx_spline(fx: &LayerFx, key: &str, default: &[(f32, f32)]) -> anicraft_doc::fx_curve::FxCurve {
+    let fallback = serde_json::json!(default.iter().map(|&(x, y)| [x, y]).collect::<Vec<_>>());
+    let mut curve = anicraft_doc::fx_curve::FxCurve::from_value(fx.parameters.get(key).unwrap_or(&fallback), &fallback);
+    if key == "profile" {
+        if let Some(&(x, y)) = default.first() { curve.points[0] = [x, y]; }
+        if let Some(&(x, y)) = default.last() {
+            let last = curve.points.len() - 1;
+            curve.points[last] = [x, y];
+        }
+    }
+    curve
+}
+
+fn sample_spline(curve: &anicraft_doc::fx_curve::FxCurve, x: f32) -> f32 { curve.sample(x) }
+
+/// Conservative padding, in output pixels. GPU and CPU use the same FX reach.
+fn fx_reach(stack: &[LayerFx], scale: f32) -> u32 {
+    let mut total = 0.0f32;
+    for fx in stack.iter().filter(|f| f.enabled) {
+        let width = (fx_float(fx, "width", 0.0).max(0.0) * scale).min(2048.0);
+        total += match fx.package.as_str() {
+            "anicraft.builtin.blur" => width * 0.5 + 2.0,
+            "anicraft.builtin.shadow" => width * 0.5 + fx_float(fx, "offset_x", 6.0).abs().max(fx_float(fx, "offset_y", 6.0).abs()) * scale + 2.0,
+            "anicraft.builtin.environment_mapping" => width + 2.0,
+            _ => 0.0,
+        };
+    }
+    total.ceil().clamp(0.0, 4096.0) as u32
+}
+
+fn gaussian_blur(input: &[Premul], w: usize, h: usize, width: f32) -> Vec<Premul> {
+    if w == 0 || h == 0 || input.len() != w * h || width <= 1.0 { return input.to_vec(); }
+    let radius = (width.clamp(0.0, 64.0) * 0.5).ceil() as i32;
+    let sigma = (width / 2.8).max(0.55);
+    let weights: Vec<f32> = (-radius..=radius).map(|i| (-0.5 * (i as f32 / sigma).powi(2)).exp()).collect();
+    let norm: f32 = weights.iter().sum::<f32>().max(1.0e-6);
+    let mut horizontal = vec![[0.0f32; 4]; input.len()];
+    let mut result = vec![[0.0f32; 4]; input.len()];
+    for y in 0..h {
+        for x in 0..w {
+            let mut out = [0.0f32; 4];
+            for (i, weight) in weights.iter().copied().enumerate() {
+                let xx = x as i32 + i as i32 - radius;
+                if xx >= 0 && (xx as usize) < w {
+                    let sample = input[y * w + xx as usize];
+                    for c in 0..4 { out[c] += sample[c] * weight; }
+                }
+            }
+            horizontal[y * w + x] = out.map(|v| v / norm);
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let mut out = [0.0f32; 4];
+            for (i, weight) in weights.iter().copied().enumerate() {
+                let yy = y as i32 + i as i32 - radius;
+                if yy >= 0 && (yy as usize) < h {
+                    let sample = horizontal[yy as usize * w + x];
+                    for c in 0..4 { out[c] += sample[c] * weight; }
+                }
+            }
+            result[y * w + x] = out.map(|v| (v / norm).clamp(0.0, 1.0));
+        }
+    }
+    result
+}
+
+fn apply_shadow(pm: &mut Pixmap, width: f32, offset_x: f32, offset_y: f32, tint: [f32;4]) {
+    let w = pm.width as usize;
+    let h = pm.height as usize;
+    let mask: Vec<Premul> = pm.data.iter().map(|p| [p[3], 0.0, 0.0, p[3]]).collect();
+    let blurred = gaussian_blur(&mask, w, h, width);
+    let dx = offset_x.round().clamp(-128.0, 128.0) as i32;
+    let dy = offset_y.round().clamp(-128.0, 128.0) as i32;
+    for y in 0..h {
+        for x in 0..w {
+            let px = x as i32 - dx;
+            let py = y as i32 - dy;
+            let coverage = if px >= 0 && py >= 0 && (px as usize) < w && (py as usize) < h {
+                blurred[py as usize * w + px as usize][0]
+            } else { 0.0 };
+            let shadow_a = (coverage * tint[3]).clamp(0.0, 1.0);
+            let index = y * w + x;
+            let front = pm.data[index];
+            let remain = 1.0 - front[3];
+            for c in 0..3 { pm.data[index][c] = (front[c] + tint[c] * shadow_a * remain).clamp(0.0, 1.0); }
+            pm.data[index][3] = (front[3] + shadow_a * remain).clamp(0.0, 1.0);
+        }
+    }
+}
+
+fn load_fx_texture(doc: Option<&Document>, source: &str) -> Option<Arc<anicraft_doc::Pixels>> {
+    if let Some(id) = source.strip_prefix("bitmap:") {
+        let id = id.trim().parse::<u64>().ok()?;
+        return doc.and_then(|d| d.bitmap(BitmapId(id))).and_then(|b| b.pixels());
+    }
+    let bytes = std::fs::read(source).ok()?;
+    let bitmap = anicraft_doc::Bitmap::from_image(BitmapId(0), source, bytes).ok()?;
+    bitmap.pixels()
+}
+
+fn apply_tint(pm: &mut Pixmap, tint: [f32; 4], amount: f32) {
+    let factor = (amount.clamp(0.0, 1.0) * tint[3]).clamp(0.0, 1.0);
+    for pixel in &mut pm.data {
+        for c in 0..3 {
+            pixel[c] = pixel[c] * (1.0 - factor) + tint[c] * pixel[3] * factor;
+        }
+    }
+}
+
+fn apply_curve_correct(pm: &mut Pixmap, curves: [&anicraft_doc::fx_curve::FxCurve; 4]) {
+    // Exact neutral curves are no-ops, including linked RGB. Never recolour a layer
+    // just because the white selector is active in the UI.
+    if curves.iter().all(|curve| curve.points.len() == 2 && curve.points[0] == [0.0, 0.0] && curve.points[1] == [1.0, 1.0]) { return; }
+    for pixel in &mut pm.data {
+        let alpha = sample_spline(curves[3], pixel[3]);
+        let inv = pixel[3].max(1.0e-6);
+        let r = sample_spline(curves[0], (pixel[0] / inv).clamp(0.0, 1.0));
+        let g = sample_spline(curves[1], (pixel[1] / inv).clamp(0.0, 1.0));
+        let b = sample_spline(curves[2], (pixel[2] / inv).clamp(0.0, 1.0));
+        pixel[0] = (r * alpha).clamp(0.0, alpha);
+        pixel[1] = (g * alpha).clamp(0.0, alpha);
+        pixel[2] = (b * alpha).clamp(0.0, alpha);
+        pixel[3] = alpha;
+    }
+}
+
+/// The same equirectangular spherical mapping as the GPU WGSL: bilinear samples,
+/// longitude wraps, latitude clamps; the stored bitmap bytes are straight RGBA.
+fn env_sample(pixels: &anicraft_doc::Pixels, u: f32, v: f32) -> [f32; 4] {
+    let w = pixels.width as i32;
+    let h = pixels.height as i32;
+    if w <= 0 || h <= 0 { return [0.0; 4]; }
+    let fx = u.rem_euclid(1.0) * w as f32 - 0.5;
+    let fy = v.clamp(0.0, 1.0) * (h - 1) as f32;
+    let x0 = fx.floor() as i32;
+    let y0 = fy.floor() as i32;
+    let tx = fx - fx.floor();
+    let ty = fy - fy.floor();
+    let get = |x: i32, y: i32| -> [f32;4] {
+        let xx = x.rem_euclid(w);
+        let yy = y.clamp(0, h - 1);
+        let index = ((yy * w + xx) * 4) as usize;
+        let mut color = [0.0; 4];
+        for (c, value) in color.iter_mut().enumerate() {
+            *value = f32::from(pixels.rgba.get(index + c).copied().unwrap_or(0)) / 255.0;
+        }
+        color
+    };
+    let a = get(x0, y0);
+    let b = get(x0 + 1, y0);
+    let c = get(x0, y0 + 1);
+    let d = get(x0 + 1, y0 + 1);
+    std::array::from_fn(|i| (a[i] * (1.0 - tx) + b[i] * tx) * (1.0 - ty) + (c[i] * (1.0 - tx) + d[i] * tx) * ty)
+}
+
+/// The EDT is only a *spatial accelerator*: it gives the closest boundary-pixel
+/// seed. The final distance is evaluated against continuous contour segments.
+fn edt_line(input: &[f32]) -> (Vec<f32>, Vec<usize>) {
+    let n = input.len();
+    if n == 0 { return (Vec::new(), Vec::new()); }
+    let mut v = vec![0usize; n];
+    let mut z = vec![0.0f32; n + 1];
+    let mut distance = vec![0.0f32; n];
+    let mut nearest = vec![0usize; n];
+    let mut k = 0usize;
+    z[0] = f32::NEG_INFINITY;
+    z[1] = f32::INFINITY;
+    for q in 1..n {
+        let intersection = |a: usize| {
+            (input[q] + (q as f32) * (q as f32) - input[a] - (a as f32) * (a as f32)) / (2.0 * (q - a) as f32)
+        };
+        let mut cut = intersection(v[k]);
+        while k > 0 && cut <= z[k] {
+            k -= 1;
+            cut = intersection(v[k]);
+        }
+        if cut > z[k] {
+            k += 1;
+            v[k] = q;
+            z[k] = cut;
+            z[k + 1] = f32::INFINITY;
+        } else {
+            v[0] = q;
+        }
+    }
+    k = 0;
+    for (q, item) in distance.iter_mut().enumerate() {
+        while z[k + 1] < q as f32 { k += 1; }
+        let dx = q as f32 - v[k] as f32;
+        *item = dx * dx + input[v[k]];
+        nearest[q] = v[k];
+    }
+    (distance, nearest)
+}
+
+#[derive(Clone, Copy)]
+struct ContourSegment {
+    a: (f32, f32),
+    b: (f32, f32),
+}
+
+impl ContourSegment {
+    fn distance_squared(self, x: f32, y: f32) -> f32 {
+        let dx = self.b.0 - self.a.0;
+        let dy = self.b.1 - self.a.1;
+        let len_squared = dx * dx + dy * dy;
+        let t = if len_squared > 1.0e-12 {
+            (((x - self.a.0) * dx + (y - self.a.1) * dy) / len_squared).clamp(0.0, 1.0)
+        } else { 0.0 };
+        let px = x - (self.a.0 + t * dx);
+        let py = y - (self.a.1 + t * dy);
+        px * px + py * py
+    }
+}
+
+/// Trace the half-alpha isoline with marching squares. Each cell contributes
+/// zero, one or two continuous line segments, with interpolated intersections.
+/// A one-pixel transparent halo supplies the contour along the image edge.
+fn contour_segments(input: &[Premul], w: usize, h: usize) -> (Vec<ContourSegment>, Vec<[u32; 2]>) {
+    let mut segments = Vec::new();
+    let mut cells = vec![[u32::MAX; 2]; (w + 1) * (h + 1)];
+    let alpha_at = |x: isize, y: isize| -> f32 {
+        if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
+            input[y as usize * w + x as usize][3].clamp(0.0, 1.0)
+        } else { 0.0 }
+    };
+    for cy in 0..=h {
+        let y = cy as isize - 1;
+        for cx in 0..=w {
+            let x = cx as isize - 1;
+            let alphas = [alpha_at(x, y), alpha_at(x + 1, y), alpha_at(x + 1, y + 1), alpha_at(x, y + 1)];
+            let positions = [
+                (x as f32, y as f32),
+                ((x + 1) as f32, y as f32),
+                ((x + 1) as f32, (y + 1) as f32),
+                (x as f32, (y + 1) as f32),
+            ];
+            let mut crossings = Vec::with_capacity(4);
+            for edge in 0..4 {
+                let next = (edge + 1) % 4;
+                if (alphas[edge] >= 0.5) == (alphas[next] >= 0.5) { continue; }
+                let delta = alphas[next] - alphas[edge];
+                let fraction = if delta.abs() < 1.0e-6 { 0.5 } else { ((0.5 - alphas[edge]) / delta).clamp(0.0, 1.0) };
+                let a = positions[edge];
+                let b = positions[next];
+                crossings.push((a.0 + fraction * (b.0 - a.0), a.1 + fraction * (b.1 - a.1)));
+            }
+            let mut push = |slot: usize, a: (f32, f32), b: (f32, f32)| {
+                if segments.len() < u32::MAX as usize {
+                    cells[cy * (w + 1) + cx][slot] = segments.len() as u32;
+                    segments.push(ContourSegment { a, b });
+                }
+            };
+            match crossings.as_slice() {
+                [a, b] => push(0, *a, *b),
+                [a, b, c, d] => {
+                    // Ambiguous saddle: select the connection using the bilinear centre.
+                    let center_inside = alphas.iter().sum::<f32>() * 0.25 >= 0.5;
+                    if center_inside == (alphas[0] >= 0.5) {
+                        push(0, *a, *b);
+                        push(1, *c, *d);
+                    } else {
+                        push(0, *a, *d);
+                        push(1, *b, *c);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (segments, cells)
+}
+
+/// Signed Euclidean distance to the *continuous* half-alpha contour, not to
+/// boundary-pixel centres. This removes the scalloped normal along straight
+/// diagonals which the environment reflection exaggerated into visible bands.
+fn signed_distance_field(input: &[Premul], w: usize, h: usize) -> Vec<f32> {
+    if w == 0 || h == 0 { return Vec::new(); }
+    let big = 1.0e12f32;
+    let mask: Vec<bool> = input.iter().map(|p| p[3] >= 0.5).collect();
+    let (segments, cell_segments) = contour_segments(input, w, h);
+    let mut seeds = vec![big; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let opaque = mask[y * w + x];
+            let edge = [(x as isize - 1, y as isize), (x as isize + 1, y as isize), (x as isize, y as isize - 1), (x as isize, y as isize + 1)]
+                .iter().any(|&(nx, ny)| {
+                    let other = nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h
+                        && mask[ny as usize * w + nx as usize];
+                    opaque != other
+                });
+            if edge { seeds[y * w + x] = 0.0; }
+        }
+    }
+    let mut vertical = vec![big; w * h];
+    let mut vertical_sites = vec![0usize; w * h];
+    for x in 0..w {
+        let column: Vec<f32> = (0..h).map(|y| seeds[y * w + x]).collect();
+        let (distances, sites) = edt_line(&column);
+        for y in 0..h {
+            vertical[y * w + x] = distances[y];
+            vertical_sites[y * w + x] = sites[y];
+        }
+    }
+    let mut sdf = vec![0.0f32; w * h];
+    for y in 0..h {
+        let (distances, sites) = edt_line(&vertical[y * w..(y + 1) * w]);
+        for x in 0..w {
+            let sx = sites[x];
+            let sy = vertical_sites[y * w + sx];
+            let mut best = f32::INFINITY;
+            // The closest contour segment touches a pixel near the closest
+            // boundary seed. Search a slightly wider cell halo around that seed.
+            for cy in (sy as isize - 3)..=(sy as isize + 2) {
+                if cy < -1 || cy >= h as isize { continue; }
+                for cx in (sx as isize - 3)..=(sx as isize + 2) {
+                    if cx < -1 || cx >= w as isize { continue; }
+                    let index = (cy + 1) as usize * (w + 1) + (cx + 1) as usize;
+                    for &segment in &cell_segments[index] {
+                        if let Some(line) = segments.get(segment as usize) {
+                            best = best.min(line.distance_squared(x as f32, y as f32));
+                        }
+                    }
+                }
+            }
+            let d = if best.is_finite() { best.sqrt() } else { (distances[x].sqrt() - 0.5).max(0.0) };
+            sdf[y * w + x] = if mask[y * w + x] { -d } else { d };
+        }
+    }
+    sdf
+}
+
+fn bilinear_distance(field: &[f32], w: usize, h: usize, x: f32, y: f32) -> f32 {
+    let xx = x.clamp(0.0, (w - 1) as f32);
+    let yy = y.clamp(0.0, (h - 1) as f32);
+    let (x0, y0) = (xx.floor() as usize, yy.floor() as usize);
+    let (x1, y1) = ((x0 + 1).min(w - 1), (y0 + 1).min(h - 1));
+    let (tx, ty) = (xx - x0 as f32, yy - y0 as f32);
+    let a = field[y0 * w + x0] * (1.0 - tx) + field[y0 * w + x1] * tx;
+    let b = field[y1 * w + x0] * (1.0 - tx) + field[y1 * w + x1] * tx;
+    a * (1.0 - ty) + b * ty
+}
+
+fn env_surface_color(env: &anicraft_doc::Pixels, profile: &anicraft_doc::fx_curve::FxCurve, radius: f32, distance: f32, outward: (f32, f32), inset: bool, angle: f32) -> [f32; 4] {
+    // Inset: front-facing interior until the last radius at the edge.
+    // Outset: front-facing interior, bevel only in the exterior extension.
+    let near_rim = if inset { (-distance).max(0.0) } else { distance.max(0.0) };
+    let mut normal = [0.0f32, 0.0, 1.0];
+    if near_rim <= radius && radius > 1.0e-5 && (inset || distance >= 0.0) {
+        let t = (near_rim / radius).clamp(0.0, 1.0);
+        let dt = 0.01;
+        let slope = (sample_spline(profile, (t + dt).min(1.0)) - sample_spline(profile, (t - dt).max(0.0))) / (2.0 * dt);
+        let k = (-slope * 1.5).clamp(-8.0, 8.0);
+        let norm = (1.0 + k * k).sqrt();
+        normal = [outward.0 * k / norm, outward.1 * k / norm, 1.0 / norm];
+    }
+    let (sin_a, cos_a) = angle.to_radians().sin_cos();
+    let nx = normal[0] * cos_a - normal[1] * sin_a;
+    let ny = normal[0] * sin_a + normal[1] * cos_a;
+    let u = 0.5 + nx.atan2(normal[2]) / std::f32::consts::TAU;
+    let v = ny.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
+    env_sample(env, u, v)
+}
+
+fn apply_environment_mapping(pm: &mut Pixmap, width: f32, inset: bool, env: &anicraft_doc::Pixels, profile: &anicraft_doc::fx_curve::FxCurve, angle: f32) {
+    if pm.width == 0 || pm.height == 0 || env.width == 0 || env.height == 0 { return; }
+    let (w, h) = (pm.width as usize, pm.height as usize);
+    let radius = width.max(0.0).min(2048.0);
+    let input = pm.data.clone();
+    let sdf = signed_distance_field(&input, w, h);
+    let taps = [(-0.25f32, -0.25f32), (0.25, -0.25), (-0.25, 0.25), (0.25, 0.25)];
+    for y in 0..h {
+        for x in 0..w {
+            let index = y * w + x;
+            let source_alpha = input[index][3];
+            if inset && source_alpha == 0.0 { pm.data[index] = [0.0; 4]; continue; }
+            let mut sum = [0.0f32; 4];
+            for &(ox, oy) in &taps {
+                let px = x as f32 + ox;
+                let py = y as f32 + oy;
+                let d = bilinear_distance(&sdf, w, h, px, py);
+                // SDF-feather integrates coverage at four subpixel positions.
+                let coverage = if inset {
+                    source_alpha
+                } else if d < 0.0 {
+                    source_alpha
+                } else if radius > 0.0 {
+                    (radius + 0.5 - d).clamp(0.0, 1.0)
+                } else { 0.0 };
+                if coverage <= 0.0 { continue; }
+                // Signed-distance gradient gives a smooth outward normal across
+                // neighboring triangles and tiled geometry; no nearest-pixel staircase.
+                let gx = bilinear_distance(&sdf, w, h, px + 0.5, py) - bilinear_distance(&sdf, w, h, px - 0.5, py);
+                let gy = bilinear_distance(&sdf, w, h, px, py + 0.5) - bilinear_distance(&sdf, w, h, px, py - 0.5);
+                let length = gx.hypot(gy);
+                let outward = if length > 1.0e-5 { (gx / length, gy / length) } else { (0.0, -1.0) };
+                let sampled = env_surface_color(env, profile, radius, d, outward, inset, angle);
+                let alpha = (coverage * sampled[3]).clamp(0.0, 1.0);
+                for c in 0..3 { sum[c] += sampled[c] * alpha * 0.25; }
+                sum[3] += alpha * 0.25;
+            }
+            pm.data[index] = sum;
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn composecraft_error_queue() -> &'static Mutex<VecDeque<String>> {
+    static QUEUE: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn report_composecraft_error(message: String) {
+    let mut queue = composecraft_error_queue().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if queue.iter().any(|existing| existing == &message) { return; }
+    if queue.len() == 128 { queue.pop_front(); }
+    queue.push_back(message);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn drain_composecraft_fx_errors() -> Vec<String> {
+    composecraft_error_queue().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).drain(..).collect()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn composecraft_stage_bounds(pm: &Pixmap, doc: &Document, view: &View) -> Result<Option<(u32, u32, u32, u32, Affine)>, String> {
+    if doc.stage.width == 0 || doc.stage.height == 0 { return Ok(None); }
+    let inverse = view.transform.inverse().ok_or("Stage transform is not invertible")?;
+    let width = doc.stage.width as f32;
+    let height = doc.stage.height as f32;
+    let corners = [
+        view.transform.apply(Vec2::new(0.0, 0.0)),
+        view.transform.apply(Vec2::new(width, 0.0)),
+        view.transform.apply(Vec2::new(0.0, height)),
+        view.transform.apply(Vec2::new(width, height)),
+    ];
+    if corners.iter().any(|point| !point.x.is_finite() || !point.y.is_finite()) { return Err("Stage transform has non-finite coordinates".into()); }
+    let x0 = corners.iter().map(|point| point.x).fold(f32::INFINITY, f32::min).floor().clamp(0.0, pm.width as f32) as u32;
+    let x1 = corners.iter().map(|point| point.x).fold(f32::NEG_INFINITY, f32::max).ceil().clamp(0.0, pm.width as f32) as u32;
+    let y0 = corners.iter().map(|point| point.y).fold(f32::INFINITY, f32::min).floor().clamp(0.0, pm.height as f32) as u32;
+    let y1 = corners.iter().map(|point| point.y).fold(f32::NEG_INFINITY, f32::max).ceil().clamp(0.0, pm.height as f32) as u32;
+    if x0 >= x1 || y0 >= y1 { return Ok(None); }
+    Ok(Some((x0, y0, x1, y1, inverse)))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn composecraft_stage_contains(mask: Option<(Affine, f32, f32)>, x: u32, y: u32) -> bool {
+    let Some((inverse, stage_width, stage_height)) = mask else { return true; };
+    let point = inverse.apply(Vec2::new(x as f32 + 0.5, y as f32 + 0.5));
+    point.x >= 0.0 && point.y >= 0.0 && point.x < stage_width && point.y < stage_height
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn composecraft_stage_input(pm: &Pixmap, x0: u32, y0: u32, x1: u32, y1: u32, mask: Option<(Affine, f32, f32)>, transfer: impl Fn(Premul) -> Premul + Sync) -> Vec<Premul> {
+    let width = (x1 - x0) as usize;
+    let height = (y1 - y0) as usize;
+    if width == 0 || height == 0 { return Vec::new(); }
+    let mut input = vec![[0.0; 4]; width * height];
+    input.par_chunks_mut(width).enumerate().for_each(|(row, dest)| {
+        let y = y0 + row as u32;
+        let start = y as usize * pm.width as usize + x0 as usize;
+        for (column, pixel) in dest.iter_mut().enumerate() {
+            let x = x0 + column as u32;
+            if composecraft_stage_contains(mask, x, y) { *pixel = transfer(pm.data[start + column]); }
+        }
+    });
+    input
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn composecraft_linear_to_srgb(value: f32) -> f32 {
+    if value <= 0.0031308 { value * 12.92 } else { 1.055 * value.powf(1.0 / 2.4) - 0.055 }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn composecraft_convert_premul(pixel: Premul, transfer: fn(f32) -> f32) -> Premul {
+    let alpha = pixel[3];
+    if alpha <= 0.0 { return [0.0; 4]; }
+    [transfer(pixel[0] / alpha) * alpha, transfer(pixel[1] / alpha) * alpha, transfer(pixel[2] / alpha) * alpha, alpha]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn render_composecraft_fx(pm: &mut Pixmap, doc: Option<&Document>, view: Option<&View>, script: &Value, frame: i32) -> Result<(), String> {
+    let stage = match (doc, view) {
+        (Some(document), Some(render_view)) => composecraft_stage_bounds(pm, document, render_view)?.map(|(x0, y0, x1, y1, inverse)| (x0, y0, x1, y1, Some((inverse, document.stage.width as f32, document.stage.height as f32)))),
+        _ => Some((0, 0, pm.width, pm.height, None)),
+    };
+    let Some((x0, y0, x1, y1, stage_mask)) = stage else { return Ok(()); };
+    let width = x1 - x0;
+    let height = y1 - y0;
+    let _trace = lifecycle_trace::span("fx.embedded.total");
+    let input = composecraft_stage_input(pm, x0, y0, x1, y1, stage_mask, composecraft_runtime::srgb_premul_to_linear);
+    let result = {
+        let _trace = lifecycle_trace::span("fx.embedded.runtime");
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| composecraft_runtime::render_with_metadata(script, width, height, frame.saturating_add(1), &input)))
+            .map_err(|_| "embedded composition renderer panicked".to_owned())??
+    };
+    if result.pixels.len() != input.len() { return Err(format!("output samples={} expected={}", result.pixels.len(), input.len())); }
+    if result.pixels.iter().flatten().any(|value| !value.is_finite()) { return Err("embedded composition returned non-finite pixels".into()); }
+    // The runtime has completed its ROI work. Only now use the host Rayon pool
+    // again: disjoint destination rows, no overlapping writes or nested ROI jobs.
+    let stride = pm.width as usize;
+    pm.data[y0 as usize * stride..y1 as usize * stride].par_chunks_mut(stride).enumerate().for_each(|(row, dest)| {
+        let y = y0 + row as u32;
+        for (column, pixel) in dest[x0 as usize..x1 as usize].iter_mut().enumerate() {
+            let x = x0 + column as u32;
+            if !composecraft_stage_contains(stage_mask, x, y) { continue; }
+            let src = row * width as usize + column;
+            let visible = result.crop_bounds.is_none_or(|[left, top, right, bottom]| column as u32 >= left && (column as u32) < right && row as u32 >= top && (row as u32) < bottom);
+            *pixel = if visible { composecraft_convert_premul(result.pixels[src], composecraft_linear_to_srgb) } else { [0.0; 4] };
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn apply_layer_fx_to_pixmap(pm: &mut Pixmap, doc: Option<&Document>, fx_stack: &[LayerFx], stage_to_pixel: f32, frame: i32) -> Result<(), RenderError> {
+    apply_layer_fx_to_pixmap_in_view(pm, doc, fx_stack, stage_to_pixel, frame, None)
+}
+
+pub(crate) fn apply_layer_fx_to_pixmap_in_view(pm: &mut Pixmap, doc: Option<&Document>, fx_stack: &[LayerFx], stage_to_pixel: f32, frame: i32, view: Option<&View>) -> Result<(), RenderError> {
+    let scale = if stage_to_pixel.is_finite() && stage_to_pixel > 0.0 { stage_to_pixel } else { 1.0 };
+    for fx in fx_stack.iter().filter(|fx| fx.enabled) {
+        match fx.package.as_str() {
+            anicraft_doc::COMPOSECRAFT_FX_PACKAGE => {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let context = format!("FX #{} frame={} input={}x{}", fx.instance_id, frame, pm.width, pm.height);
+                    let result = fx.parameters.get("script").ok_or_else(|| "missing composition script".to_owned())
+                        .and_then(|script| render_composecraft_fx(pm, doc, view, script, frame));
+                    if let Err(message) = result { report_composecraft_error(format!("{context}: {message}; layer pixels preserved")); }
+                }
+            }
+            "anicraft.builtin.blur" => {
+                let width = (fx_float(fx, "width", 7.0).max(0.0) * scale).min(2048.0);
+                pm.data = gaussian_blur(&pm.data, pm.width as usize, pm.height as usize, width);
+            }
+            "anicraft.builtin.tint" => {
+                apply_tint(pm, fx_color(fx, "tint", [1.0, 0.2, 0.2, 1.0]), fx_float(fx, "amount", 1.0));
+            }
+            "anicraft.builtin.curve_correct" => {
+                let red = fx_spline(fx, "Red", &[(0.0, 0.0), (1.0, 1.0)]);
+                let green = fx_spline(fx, "Green", &[(0.0, 0.0), (1.0, 1.0)]);
+                let blue = fx_spline(fx, "Blue", &[(0.0, 0.0), (1.0, 1.0)]);
+                let alpha = fx_spline(fx, "Alpha", &[(0.0, 0.0), (1.0, 1.0)]);
+                apply_curve_correct(pm, [&red, &green, &blue, &alpha]);
+            }
+            "anicraft.builtin.shadow" => {
+                let width = (fx_float(fx, "width", 8.0).max(0.0) * scale).min(2048.0);
+                let tint = fx_color(fx, "tint", [0.0, 0.0, 0.0, 0.6]);
+                apply_shadow(pm, width, fx_float(fx, "offset_x", 6.0) * scale, fx_float(fx, "offset_y", 6.0) * scale, tint);
+            }
+            "anicraft.builtin.environment_mapping" => {
+                if let Some(source) = fx_texture(fx, "source").and_then(|path| load_fx_texture(doc, path)) {
+                    let width = (fx_float(fx, "width", 8.0).max(0.0) * scale).min(2048.0);
+                    let inset = fx_enum(fx, "mode", "inset") != "outset";
+                    let profile = fx_spline(fx, "profile", &[(0.0, 1.0), (1.0, 0.0)]);
+                    apply_environment_mapping(pm, width, inset, source.as_ref(), &profile, fx_float(fx, "angle", 0.0).clamp(-180.0, 180.0));
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Render a Stage display list with the same built-in layer FX as raster/video export.
+/// Used by the CPU Stage and by GPU fallback; custom WGSL packages need the GPU path.
+/// The caller keeps preview bypass and onion/on-stage editing choices in control.
+pub fn render_stage_with_layer_fx(doc: &Document, frame: u32, display: &DisplayList, view: &View) -> Result<(Pixmap, RenderStats), RenderError> {
+    let (scene, _) = doc.locate(frame);
+    let fx_layers = active_layer_fx(doc, scene);
+    if fx_layers.is_empty() {
+        render(display, view)
+    } else {
+        render_with_layer_fx(doc, scene, frame as i32, display, view, &fx_layers)
+    }
+}
+
+/// Walk through mask parents to the nearest folder. The folder is a compositing
+/// surface, not an authored drawable. Nested folders are resolved bottom-to-top.
+pub(crate) fn parent_folder(timeline: &anicraft_doc::Timeline, mut parent: Option<LayerId>) -> Option<LayerId> {
+    for _ in 0..64 {
+        let id = parent?;
+        let layer = timeline.layer(id)?;
+        if layer.kind == LayerKind::Folder { return Some(id); }
+        parent = layer.parent;
+    }
+    None
+}
+
+/// Render a folder's children into a single transparent surface before applying
+/// folder FX. Effects on each child execute first and keep their authored order.
+fn render_layer_fx_composite(doc: &Document, scene: usize, frame: i32, display: &DisplayList, view: &View, fx_layers: &[(LayerId, Vec<LayerFx>)]) -> Result<(Pixmap, RenderStats), RenderError> {
+    let mut out = Pixmap::new(view.width, view.height)?;
+    if let Some(bg) = view.background { out.fill(bg); }
+    let mut stats = RenderStats::default();
+    let timeline = doc.timeline(scene);
+    let layer_map: std::collections::HashMap<LayerId, &Vec<LayerFx>> = fx_layers.iter().map(|(id, fx)| (*id, fx)).collect();
+    let mut folders: std::collections::HashMap<LayerId, Pixmap> = std::collections::HashMap::new();
+    let mut transparent = *view;
+    transparent.background = None;
+    for (i, layer) in timeline.layers.iter().enumerate().rev() {
+        if !layer.visible || timeline.hidden_by_folder(i) { continue; }
+        let group = if layer.kind == LayerKind::Folder {
+            let Some(mut surface) = folders.remove(&layer.id) else { continue; };
+            if let Some(fx) = layer_map.get(&layer.id) {
+                apply_layer_fx_to_pixmap_in_view(&mut surface, Some(doc), fx, view.transform.mean_scale(), frame, Some(view))?;
+            }
+            surface
+        } else if matches!(layer.kind, LayerKind::Normal | LayerKind::Armature) {
+            let subset = select_layer_with_masks(display.clone(), layer.id);
+            if subset.items.is_empty() { continue; }
+            let (mut surface, st) = render(&subset, &transparent)?;
+            if let Some(fx) = layer_map.get(&layer.id) {
+                apply_layer_fx_to_pixmap_in_view(&mut surface, Some(doc), fx, view.transform.mean_scale(), frame, Some(view))?;
+            }
+            stats.items += st.items;
+            stats.drawn += st.drawn;
+            stats.culled += st.culled;
+            stats.edges += st.edges;
+            stats.pixels_touched += st.pixels_touched;
+            surface
+        } else {
+            continue;
+        };
+        let into = parent_folder(timeline, layer.parent);
+        if let Some(folder_id) = into {
+            if !folders.contains_key(&folder_id) { folders.insert(folder_id, Pixmap::new(view.width, view.height)?); }
+            if let Some(dst) = folders.get_mut(&folder_id) { composite_over(&mut dst.data, &group.data); }
+        } else {
+            composite_over(&mut out.data, &group.data);
+        }
+    }
+    Ok((out, stats))
+}
+
+pub(crate) fn render_with_layer_fx(doc: &Document, scene: usize, frame: i32, display: &DisplayList, view: &View, fx_layers: &[(LayerId, Vec<LayerFx>)]) -> Result<(Pixmap, RenderStats), RenderError> {
+    // One shared gutter encloses the entire hierarchy, including any folder
+    // effects. Cropping happens AFTER the topmost folder has been filtered.
+    let scale = view.transform.mean_scale();
+    let reach: u32 = fx_layers.iter().fold(0u32, |acc, (_, fx)| acc.saturating_add(fx_reach(fx, scale))).min(4096);
+    let (w, h) = (u64::from(view.width), u64::from(view.height));
+    let pad = if (w + 2 * u64::from(reach)) * (h + 2 * u64::from(reach)) <= MAX_PIXELS { reach } else { 0 };
+    if pad == 0 { return render_layer_fx_composite(doc, scene, frame, display, view, fx_layers); }
+    let padded = View {
+        transform: Affine::translate(pad as f32, pad as f32).mul(&view.transform),
+        width: view.width + 2 * pad,
+        height: view.height + 2 * pad,
+        background: view.background,
+    };
+    let (full, stats) = render_layer_fx_composite(doc, scene, frame, display, &padded, fx_layers)?;
+    let mut cropped = Pixmap::new(view.width, view.height)?;
+    let source_width = padded.width as usize;
+    let dest_width = view.width as usize;
+    for y in 0..view.height as usize {
+        let at = (y + pad as usize) * source_width + pad as usize;
+        let dest = y * dest_width;
+        cropped.data[dest..dest + dest_width].copy_from_slice(&full.data[at..at + dest_width]);
+    }
+    Ok((cropped, stats))
 }
 
 /// Renders a display list.
@@ -285,6 +1042,7 @@ impl std::fmt::Display for NeedsFull {
 /// table) built, and pixel bounds clamped to the surface (and to its clip's bounds). Other
 /// renderers (the GPU stage, ADR 0019 and 0029) start from these, so the geometry and the
 /// colours are the oracle's own.
+#[derive(Clone)]
 pub struct Fill {
     pub polys: Vec<Vec<Vec2>>,
     pub rule: FillRule,
@@ -299,6 +1057,8 @@ pub struct Fill {
     /// [`render`] draws it: the layer's pixel at `(x, y)` is at `(x - x0, y - y0)` of its
     /// `bounds`, transparent outside.
     pub layer: Option<u32>,
+    /// Root timeline layer of the source display item.
+    pub root_layer: anicraft_doc::LayerId,
     /// A hairline (outline mode, ADR 0048): `polys` are open polylines (a closed one repeats
     /// its first point), drawn by [`hairline`]'s distance coverage; `rule` doesn't apply.
     pub hairline: bool,
@@ -395,7 +1155,7 @@ pub fn prepare_scene(dl: &DisplayList, view: &View) -> Result<(Scene, RenderStat
         op.bounds = op.bounds.intersect(&clips.bounds(c));
         !op.bounds.is_empty()
     });
-    let fill = |op: Prepared| Fill { polys: op.polys, rule: op.rule, shader: op.shader, bounds: op.bounds, clip: op.clip, group: op.group, layer: op.layer, hairline: op.hairline };
+    let fill = |op: Prepared| Fill { polys: op.polys, rule: op.rule, shader: op.shader, bounds: op.bounds, clip: op.clip, group: op.group, layer: op.layer, root_layer: op.root_layer, hairline: op.hairline };
     let mut fills = Vec::with_capacity(ops.len());
     for op in ops {
         stats.edges += op.polys.iter().map(Vec::len).sum::<usize>();
@@ -412,6 +1172,7 @@ pub fn prepare_scene(dl: &DisplayList, view: &View) -> Result<(Scene, RenderStat
         .collect();
     Ok((Scene { fills, clips, groups, layers }, stats))
 }
+
 
 /// A run of items inside a filtered group that has no filtered group around it.
 struct FilteredRun {
@@ -461,6 +1222,7 @@ struct FilterSetup {
     shown: IRect,
     clip: Option<u32>,
     group: u32,
+    root_layer: anicraft_doc::LayerId,
 }
 
 impl FilterSetup {
@@ -477,6 +1239,7 @@ impl FilterSetup {
             masks: None,
             group: Some(self.group),
             layer: None,
+            root_layer: self.root_layer,
             hairline: false,
         }
     }
@@ -534,7 +1297,7 @@ fn filter_setup(dl: &DisplayList, run: &FilteredRun, view: &View, surface: IRect
     };
     let sub_view = View { transform: Affine::translate(-b.x0 as f32, -b.y0 as f32).mul(&view.transform), width: b.width() as u32, height: b.height() as u32, background: None };
     let filters = group.filters.iter().map(|f| filters::resolve(f, scale)).collect();
-    Some(FilterSetup { layer: FilterLayer { list, view: sub_view, bounds: b, filters }, shown, clip: group.clip, group: run.group })
+    Some(FilterSetup { layer: FilterLayer { list, view: sub_view, bounds: b, filters }, shown, clip: group.clip, group: run.group, root_layer: items.first().map_or(anicraft_doc::LayerId(0), |item| item.layer) })
 }
 
 /// Draws a filtered group's items on their own, applies its filters, and returns the result as
@@ -670,6 +1433,7 @@ struct Prepared {
     group: Option<u32>,
     /// A filtered layer's pixels instead of `shader` ([`Fill::layer`]; only in [`prepare_scene`]).
     layer: Option<u32>,
+    root_layer: anicraft_doc::LayerId,
     /// A hairline ([`Fill::hairline`]).
     hairline: bool,
 }
@@ -845,7 +1609,7 @@ fn prepare(item: &DisplayItem, view: &Affine, surface: IRect, soft: bool) -> Vec
             })
             .collect();
         if let Some(b) = hairline::bounds(&polys, surface) {
-            out.push(Prepared { polys, rule: FillRule::NonZero, shader, bounds: b, clip, masks, group, layer: None, hairline: true });
+            out.push(Prepared { polys, rule: FillRule::NonZero, shader, bounds: b, clip, masks, group, layer: None, root_layer: item.layer, hairline: true });
         }
         return out;
     }
@@ -854,7 +1618,7 @@ fn prepare(item: &DisplayItem, view: &Affine, surface: IRect, soft: bool) -> Vec
             return;
         }
         if let Some(b) = pixel_bounds(&polys, surface) {
-            out.push(Prepared { polys, rule, shader, bounds: b, clip, masks, group, layer: None, hairline: false });
+            out.push(Prepared { polys, rule, shader, bounds: b, clip, masks, group, layer: None, root_layer: item.layer, hairline: false });
         }
     };
 
@@ -953,6 +1717,39 @@ mod nine_slice_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn environment_sdf_keeps_a_straight_diagonal_planar() {
+        let (w, h) = (48usize, 48usize);
+        let mut pixels = vec![[0.0f32; 4]; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                pixels[y * w + x][3] = (26.5 - x as f32 - y as f32).clamp(0.0, 1.0);
+            }
+        }
+        let sdf = signed_distance_field(&pixels, w, h);
+        let reference = sdf[11 * w + 19];
+        for y in 8..=18 {
+            let x = 30 - y;
+            assert!((sdf[y * w + x] - reference).abs() < 0.15, "diagonal y={y}");
+        }
+    }
+
+    #[test]
+    fn environment_sdf_measures_to_contour_segments_not_seed_centers() {
+        let (w, h) = (40usize, 32usize);
+        let mut pixels = vec![[0.0f32; 4]; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                pixels[y * w + x][3] = if x < 16 { 1.0 } else { 0.0 };
+            }
+        }
+        let sdf = signed_distance_field(&pixels, w, h);
+        for y in 5..(h - 5) {
+            assert!((sdf[y * w + 18] - 2.5).abs() < 1.0e-4, "right side: y={y}");
+            assert!((sdf[y * w + 13] + 2.5).abs() < 1.0e-4, "left side: y={y}");
+        }
+    }
     use anicraft_doc::{ElementId, LayerId, sample};
     use anicraft_geom::Path;
     use std::sync::Arc;
@@ -1511,3 +2308,217 @@ mod tests {
 #[cfg(test)]
 #[path = "warp_tests.rs"]
 mod warp_tests;
+
+#[cfg(test)]
+mod layer_fx_cpu_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn invalid_embedded_script_preserves_pixels_and_continues_other_effects() {
+        let original = [0.2, 0.3, 0.4, 1.0];
+        let mut image = Pixmap { width: 1, height: 1, data: vec![original] };
+        let fx = LayerFx { instance_id: 991, package: anicraft_doc::COMPOSECRAFT_FX_PACKAGE.into(), enabled: true, parameters: BTreeMap::new() };
+        apply_layer_fx_to_pixmap(&mut image, None, &[fx], 1.0, 1).unwrap();
+        assert_eq!(image.data[0], original);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn composecraft_effect_is_clipped_to_stage_without_changing_the_pasteboard() {
+        let mut doc = Document::default();
+        doc.stage.width = 2;
+        doc.stage.height = 2;
+        let mut script = composecraft_runtime::template(2, 2).unwrap();
+        let (mut prepared, boundaries) = composecraft_runtime::validate_script(&script).unwrap();
+        let invert = prepared.graph.add(composition_core::NodeOp::Invert, "Invert").unwrap();
+        prepared.graph.connect(boundaries.reader, invert, 0).unwrap();
+        prepared.graph.connect(invert, boundaries.writer, 0).unwrap();
+        script["graph"] = serde_json::to_value(prepared.graph).unwrap();
+        let fx = LayerFx { instance_id: 992, package: anicraft_doc::COMPOSECRAFT_FX_PACKAGE.into(), enabled: true, parameters: BTreeMap::from([("script".into(), script)]) };
+        let mut image = Pixmap { width: 4, height: 2, data: vec![[0.2, 0.3, 0.4, 1.0]; 8] };
+        let view = View { transform: Affine::translate(1.0, 0.0), width: 4, height: 2, background: None };
+        apply_layer_fx_to_pixmap_in_view(&mut image, Some(&doc), &[fx], 1.0, 1, Some(&view)).unwrap();
+        assert_eq!(image.data[0], [0.2, 0.3, 0.4, 1.0]);
+        assert_eq!(image.data[3], [0.2, 0.3, 0.4, 1.0]);
+        let middle = image.data[1];
+        for (actual, expected) in middle[..3].iter().zip([0.98530468, 0.96708974, 0.93915606]) { assert!((*actual - expected).abs() < 1e-5); }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn composecraft_rotated_stage_masks_source_pixels_outside_the_stage() {
+        let mut doc = Document::default();
+        doc.stage.width = 2;
+        doc.stage.height = 2;
+        let transform = Affine::translate(4.0, 1.0).mul(&Affine::rotate(std::f32::consts::FRAC_PI_4));
+        let view = View { transform, width: 8, height: 6, background: None };
+        let mut image = Pixmap { width: 8, height: 6, data: vec![[0.9, 0.1, 0.1, 1.0]; 48] };
+        let (x0, y0, x1, y1, inverse) = composecraft_stage_bounds(&image, &doc, &view).unwrap().unwrap();
+        let stage_mask = Some((inverse, doc.stage.width as f32, doc.stage.height as f32));
+        assert!(x0 <= 2 && x1 > 4 && y0 <= 1 && y1 > 2);
+        assert!(!composecraft_stage_contains(stage_mask, 2, 1));
+        assert!(composecraft_stage_contains(stage_mask, 4, 2));
+        let input = composecraft_stage_input(&image, x0, y0, x1, y1, stage_mask, |pixel| pixel);
+        let at = |x: u32, y: u32| ((y - y0) * (x1 - x0) + x - x0) as usize;
+        assert_eq!(input[at(2, 1)], [0.0; 4]);
+        assert_eq!(input[at(4, 2)], [0.9, 0.1, 0.1, 1.0]);
+        let mut script = composecraft_runtime::template(x1 - x0, y1 - y0).unwrap();
+        let (mut prepared, boundaries) = composecraft_runtime::validate_script(&script).unwrap();
+        let invert = prepared.graph.add(composition_core::NodeOp::Invert, "Invert").unwrap();
+        prepared.graph.connect(boundaries.reader, invert, 0).unwrap();
+        prepared.graph.connect(invert, boundaries.writer, 0).unwrap();
+        script["graph"] = serde_json::to_value(prepared.graph).unwrap();
+        render_composecraft_fx(&mut image, Some(&doc), Some(&view), &script, 1).unwrap();
+        assert_eq!(image.pixel(2, 1), Some([0.9, 0.1, 0.1, 1.0]));
+        let inside = image.pixel(4, 2).unwrap();
+        for (actual, expected) in inside[..3].iter().zip([0.49842659, 0.99558118, 0.99558118]) { assert!((*actual - expected).abs() < 1e-5); }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn composecraft_stage_accepts_smaller_upstream_output_format() {
+        // Stage is 4×2 while the selected AC_RESULT branch renders at 2×2.
+        // The embedded in-memory Writer accepts the smaller canvas without
+        // distorting its pixels or issuing a request beyond its source bounds.
+        let mut image = Pixmap::new(4, 2).unwrap();
+        image.data.fill([0.0; 4]);
+        let mut script = composecraft_runtime::template(4, 2).unwrap();
+        let (mut prepared, boundaries) = composecraft_runtime::validate_script(&script).unwrap();
+        let small = prepared.graph.add(composition_core::NodeOp::Checkerboard {
+            color_a: [0.8, 0.2, 0.1, 1.0], color_b: [0.8, 0.2, 0.1, 1.0],
+            cell_size: 1.0, width: 2, height: 2,
+        }, "smaller source").unwrap();
+        prepared.graph.connect(small, boundaries.writer, 0).unwrap();
+        script["graph"] = serde_json::to_value(prepared.graph).unwrap();
+        render_composecraft_fx(&mut image, None, None, &script, 1).unwrap();
+        assert_eq!((image.width, image.height), (4, 2));
+        for y in 0..2usize {
+            for x in 0..4usize {
+                let pixel = image.data[y * 4 + x];
+                if x < 2 {
+                    assert!(pixel[0] > 0.79 && pixel[3] > 0.99);
+                } else {
+                    assert_eq!(pixel, [0.0; 4], "do not stretch the smaller source across Stage");
+                }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn composecraft_crop_clears_outside_pixels_without_resizing_stage() {
+        let mut image = Pixmap::new(4, 3).unwrap();
+        image.data.fill([0.2, 0.3, 0.4, 1.0]);
+        let mut script = composecraft_runtime::template(4, 3).unwrap();
+        let (mut prepared, bounds) = composecraft_runtime::validate_script(&script).unwrap();
+        let crop = prepared.graph.add(composition_core::NodeOp::Crop { x: 1, y: 1, width: 2, height: 1 }, "Crop").unwrap();
+        prepared.graph.connect(bounds.reader, crop, 0).unwrap();
+        prepared.graph.connect(crop, bounds.writer, 0).unwrap();
+        script["graph"] = serde_json::to_value(&prepared.graph).unwrap();
+        render_composecraft_fx(&mut image, None, None, &script, 1).unwrap();
+        assert_eq!((image.width, image.height), (4, 3));
+        for y in 0..3 {
+            for x in 0..4 {
+                let value = image.data[y * 4 + x];
+                if (1..3).contains(&x) && y == 1 { for (actual, expected) in value.iter().zip([0.2, 0.3, 0.4, 1.0]) { assert!((*actual - expected).abs() < 1e-6); } }
+                else { assert_eq!(value, [0.0; 4]); }
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn composecraft_color_boundary_matches_srgb_reader_and_viewer() {
+        let mut script = composecraft_runtime::template(3, 1).unwrap();
+        let (mut prepared, boundaries) = composecraft_runtime::validate_script(&script).unwrap();
+        let invert = prepared.graph.add(composition_core::NodeOp::Invert, "Invert").unwrap();
+        prepared.graph.connect(boundaries.reader, invert, 0).unwrap();
+        prepared.graph.connect(invert, boundaries.writer, 0).unwrap();
+        script["graph"] = serde_json::to_value(prepared.graph).unwrap();
+        let mut image = Pixmap { width: 3, height: 1, data: vec![[0.2, 0.3, 0.4, 1.0], [0.1, 0.15, 0.2, 0.5], [0.0; 4]] };
+        render_composecraft_fx(&mut image, None, None, &script, 1).unwrap();
+        let expected = [0.98530468, 0.96708974, 0.93915606, 1.0];
+        for (actual, reference) in image.data[0].iter().zip(expected) { assert!((*actual - reference).abs() < 1e-5); }
+        for (actual, reference) in image.data[1].iter().zip(expected.map(|channel| channel * 0.5)) { assert!((*actual - reference).abs() < 1e-5); }
+        assert_eq!(image.data[2], [0.0; 4]);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn composecraft_roi_bands_keep_color_alpha_and_global_crop() {
+        // More than two default 16-row ROI bands; distinct rows and alpha expose
+        // misordered bands, wrong coordinates and straight/premultiplied mixups.
+        let (width, height) = (11, 53);
+        let mut image = Pixmap::new(width, height).unwrap();
+        for y in 0..height {
+            for x in 0..width {
+                let a = (x + 1) as f32 / width as f32;
+                image.data[(y * width + x) as usize] = [a * y as f32 / height as f32, a * 0.25, a * 0.7, a];
+            }
+        }
+        let before = image.clone();
+        let mut script = composecraft_runtime::template(width, height).unwrap();
+        let (mut prepared, bounds) = composecraft_runtime::validate_script(&script).unwrap();
+        let crop = prepared.graph.add(composition_core::NodeOp::Crop { x: 2, y: 7, width: 7, height: 38 }, "Crop").unwrap();
+        prepared.graph.connect(bounds.reader, crop, 0).unwrap();
+        prepared.graph.connect(crop, bounds.writer, 0).unwrap();
+        script["graph"] = serde_json::to_value(prepared.graph).unwrap();
+        render_composecraft_fx(&mut image, None, None, &script, 0).unwrap();
+        for y in 0..height {
+            for x in 0..width {
+                let index = (y * width + x) as usize;
+                if (2..9).contains(&x) && (7..45).contains(&y) {
+                    for (actual, expected) in image.data[index].iter().zip(before.data[index]) { assert!((*actual - expected).abs() < 1e-5); }
+                } else { assert_eq!(image.data[index], [0.0; 4]); }
+            }
+        }
+        let stats = composecraft_scheduler_stats();
+        assert!((1..=32).contains(&stats.capacity));
+        assert!(stats.peak > 0, "embedded runtime must use the CORE-R18 scheduler");
+    }
+
+    #[test]
+    fn composecraft_identity_preserves_shape_in_a_keyframe() {
+        use anicraft_doc::{ColorEffect, Element, ElementId, ElementKind, Keyframe, Layer, Shape};
+        use anicraft_geom::Path;
+        use std::sync::Arc;
+        let mut doc = Document::default();
+        doc.stage.width = 32;
+        doc.stage.height = 32;
+        let mut key = Keyframe::new(5, 1);
+        key.elements.push(Arc::new(Element {
+            id: ElementId(17), name: String::new(), transform: Affine::IDENTITY,
+            color: ColorEffect::default(),
+            kind: ElementKind::Shape(Shape::filled(Path::rect(4.0, 4.0, 20.0, 20.0), Paint::Solid(Rgba::new(0.9, 0.2, 0.1, 1.0)))),
+        }));
+        let mut layer = Layer::new(LayerId(18), "keyed artwork");
+        layer.keyframes = vec![Arc::new(key)];
+        doc.timeline_mut(0).layers = vec![Arc::new(layer)];
+        let base = render_frame(&doc, 5, 1.0).expect("unfiltered keyed artwork");
+        assert!(base.pixel(10, 10).is_some_and(|pixel| pixel[0] > 0.5));
+        let script = composecraft_runtime::template(32, 32).expect("default identity graph");
+        let layer = doc.timeline_mut(0).layer_mut(LayerId(18)).expect("artwork layer");
+        layer.fx_stack.push(LayerFx {
+            instance_id: 1, package: anicraft_doc::COMPOSECRAFT_FX_PACKAGE.into(), enabled: true,
+            parameters: BTreeMap::from([("script".into(), script)]),
+        });
+        let filtered = render_frame(&doc, 5, 1.0).expect("ComposeCraft identity graph");
+        assert_eq!(filtered.to_rgba8(), base.to_rgba8(), "a newly assigned identity FX must preserve displayed pixels");
+    }
+
+    #[test]
+    fn cpu_tint_changes_premultiplied_pixels() {
+        let mut image = Pixmap { width: 1, height: 1, data: vec![[0.2, 0.4, 0.6, 0.8]] };
+        let mut parameters = BTreeMap::new();
+        parameters.insert("tint".to_string(), serde_json::json!([1.0, 0.0, 0.0, 0.5]));
+        let fx = LayerFx { instance_id: 1, package: "anicraft.builtin.tint".into(), enabled: true, parameters };
+        apply_layer_fx_to_pixmap(&mut image, None, &[fx], 1.0, 1).unwrap();
+        let px = image.data[0];
+        assert!((px[0] - 0.4).abs() < 0.0001);
+        assert!((px[1]).abs() < 0.0001);
+        assert!((px[2]).abs() < 0.0001);
+        assert!((px[3] - 0.4).abs() < 0.0001);
+    }
+}

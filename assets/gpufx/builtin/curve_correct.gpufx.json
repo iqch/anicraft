@@ -1,0 +1,11 @@
+{
+  "id":"anicraft.builtin.curve_correct",
+  "name":"Curve Correct",
+  "shader":"curve_correct.wgsl",
+  "parameters":[
+    {"name":"Red","type":"spline","default":[[0,0],[1,1]]},
+    {"name":"Green","type":"spline","default":[[0,0],[1,1]]},
+    {"name":"Blue","type":"spline","default":[[0,0],[1,1]]},
+    {"name":"Alpha","type":"spline","default":[[0,0],[1,1]]}
+  ]
+}

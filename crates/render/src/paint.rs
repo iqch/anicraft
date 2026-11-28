@@ -14,6 +14,7 @@ pub fn premultiply(c: Rgba) -> Premul {
 
 const LUT: usize = 256;
 
+#[derive(Clone)]
 pub enum Shader {
     Solid(Premul),
     Linear { inv: Affine, start: Vec2, dir: Vec2, spread: Spread, lut: Box<[Premul; LUT]> },

@@ -40,6 +40,7 @@ mod cmds_recovery;
 mod cmds_script;
 pub mod cmds_plugin;
 mod cmds_scene;
+mod cmds_references;
 mod descriptions;
 pub mod cmds_sound;
 pub mod cmds_text;
@@ -59,6 +60,9 @@ pub mod multi;
 pub mod onion;
 pub mod recovery;
 pub mod render_service;
+pub mod sequence_eval;
+mod export_frames;
+pub mod reference_symbols;
 pub mod selection;
 pub mod snap;
 pub mod params;
@@ -153,6 +157,7 @@ pub fn commands() -> Vec<CommandSpec> {
     v.extend(cmds_ease::specs());
     v.extend(cmds_hints::specs());
     v.extend(cmds_scene::specs());
+    v.extend(cmds_references::specs());
     v.extend(descriptions::specs());
     v.extend(cmds_frames::specs());
     v.extend(onion::specs());
@@ -573,7 +578,20 @@ impl Session {
         self.style = style;
         self.revision = rev + 1;
         self.path = path;
+        let upgraded = cmds_references::refresh_open_catalogs(&mut self.doc, self.path.as_deref());
+        reference_symbols::refresh(&mut self.doc, self.path.as_deref());
+        // A legacy document acquires a persisted reference catalog: request a save.
+        if upgraded { self.mark_unsaved(); }
         self.history.budget_bytes = budget;
+    }
+
+    /// A source was reloaded without changing the authored document. Force fresh render tiles.
+    pub(crate) fn external_sources_changed(&mut self) {
+        let clean = self.saved_state == Some(self.state);
+        self.state = history::fresh_state();
+        if clean { self.saved_state = Some(self.state); }
+        self.dl_cache.replace(None);
+        self.revision = self.revision.saturating_add(1);
     }
 
     /// Runs a command by id. Mutating commands are atomic: on error the document is restored.

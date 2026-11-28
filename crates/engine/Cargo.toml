@@ -33,6 +33,11 @@ miniz_oxide = "0.8"
 wat = "1.228"
 
 # Runs tests/wasm.rs inside WebAssembly, in Node (ADR 0036; MIT OR Apache-2.0).
+# Native embedded FX fixture for fixed Stage-resolution regression tests.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+composecraft-runtime.workspace = true
+composition-core.workspace = true
+
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen-test = "0.3"
 

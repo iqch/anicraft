@@ -25,12 +25,14 @@
 pub mod binning;
 pub mod gpu_binning;
 pub mod images;
+mod custom_fx;
 mod layers;
 
-use anicraft_doc::DisplayList;
+use anicraft_doc::{DisplayItem, DisplayList, Document, LayerFx, LayerId};
 use anicraft_render::{MAX_PIXELS, NeedsFull, Pixmap, RenderStats, View, paint::premultiply, prepare_scene};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use web_time::Instant;
@@ -50,6 +52,9 @@ pub enum GpuError {
     /// Validation, out-of-memory, mapping or a lost device.
     #[error("GPU error: {0}")]
     Device(String),
+    /// An invalid or missing custom FX, not a device failure.
+    #[error("FX: {0}")]
+    Fx(String),
 }
 
 /// What the renderer reads back.
@@ -157,6 +162,12 @@ impl Timings {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct LayerFxStack {
+    pub layer: LayerId,
+    pub fx: Vec<LayerFx>,
+}
+
 /// Most work one dispatch may carry (edge pieces plus entries, summed over tiles, each walked
 /// by 256 pixels). Far above real scenes (the 10k-shape 4K stress frame is about 1M), it
 /// keeps a pathological frame from running long enough for the driver to reset the GPU, which
@@ -183,6 +194,7 @@ pub struct GpuRenderer {
     texture_pipeline: wgpu::ComputePipeline,
     texture_layout: wgpu::BindGroupLayout,
     filters: layers::FilterPipelines,
+    custom_fx: Mutex<custom_fx::Runtime>,
     bins: gpu_binning::Pipelines,
     /// [`Binning`], as its code.
     binning: AtomicU8,
@@ -253,6 +265,7 @@ struct LayerJob {
     job: Box<Job>,
     view: View,
     ops: Vec<anicraft_render::filters::FilterOp>,
+    fx: Vec<LayerFx>,
 }
 
 /// What a job tree costs, for the limits.
@@ -273,10 +286,184 @@ impl Job {
             let n = u64::from(l.view.width) * u64::from(l.view.height);
             c.layer_pixels += n;
             // Each filter pass walks the layer once (per pixel or per line).
-            c.work += n.div_ceil(256) * layers::passes(&l.ops);
+            c.work += n.div_ceil(256) * (layers::passes(&l.ops) + l.fx.len() as u64 * 2);
             l.job.cost(c);
         }
     }
+}
+
+struct CustomLayerRun {
+    item_range: std::ops::Range<usize>,
+    fill_range: std::ops::Range<usize>,
+    outer_clip: Option<u32>,
+    inner_clips: HashSet<u32>,
+    fx: Vec<LayerFx>,
+}
+
+fn layer_fx_map(layer_fx: &[LayerFxStack]) -> HashMap<LayerId, Vec<LayerFx>> {
+    layer_fx
+        .iter()
+        .filter_map(|entry| {
+            let fx: Vec<LayerFx> = entry.fx.iter().filter(|fx| fx.enabled).cloned().collect();
+            (!fx.is_empty()).then_some((entry.layer, fx))
+        })
+        .collect()
+}
+
+fn outer_clip(item: &DisplayItem, inner: &HashSet<u32>, parents: &[Option<u32>]) -> Option<u32> {
+    let mut cur = item.clip;
+    while let Some(clip) = cur {
+        if !inner.contains(&clip) {
+            return Some(clip);
+        }
+        cur = parents.get(clip as usize).copied().flatten();
+    }
+    None
+}
+
+fn collect_custom_layer_runs(dl: &DisplayList, scene: &anicraft_render::Scene, layer_fx: &[LayerFxStack]) -> Vec<CustomLayerRun> {
+    let fx = layer_fx_map(layer_fx);
+    if fx.is_empty() {
+        return Vec::new();
+    }
+    let mut item_runs: Vec<(LayerId, std::ops::Range<usize>, Option<u32>, HashSet<u32>, Vec<LayerFx>)> = Vec::new();
+    let mut start = 0usize;
+    while start < dl.items.len() {
+        let layer = dl.items[start].layer;
+        let mut end = start + 1;
+        while end < dl.items.len() && dl.items[end].layer == layer {
+            end += 1;
+        }
+        if let Some(stack) = fx.get(&layer) {
+            let slice = &dl.items[start..end];
+            let inner: HashSet<u32> = slice.iter().filter_map(|item| item.masks).collect();
+            let clip = slice.iter().find_map(|item| outer_clip(item, &inner, &dl.clip_parents));
+            item_runs.push((layer, start..end, clip, inner, stack.clone()));
+        }
+        start = end;
+    }
+    if item_runs.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut fill_cursor = 0usize;
+    for (layer, item_range, clip, inner, stack) in item_runs {
+        while fill_cursor < scene.fills.len() && scene.fills[fill_cursor].root_layer != layer {
+            fill_cursor += 1;
+        }
+        let fill_start = fill_cursor;
+        while fill_cursor < scene.fills.len() && scene.fills[fill_cursor].root_layer == layer {
+            fill_cursor += 1;
+        }
+        if fill_start == fill_cursor {
+            continue;
+        }
+        out.push(CustomLayerRun { item_range, fill_range: fill_start..fill_cursor, outer_clip: clip, inner_clips: inner, fx: stack });
+    }
+    out
+}
+
+fn rect_fill(bounds: anicraft_render::raster::IRect, clip: Option<u32>, layer: u32, root_layer: LayerId) -> anicraft_render::Fill {
+    use anicraft_geom::{FillRule, Vec2};
+    use anicraft_render::paint::Shader;
+    let (x0, y0, x1, y1) = (bounds.x0 as f32, bounds.y0 as f32, bounds.x1 as f32, bounds.y1 as f32);
+    anicraft_render::Fill {
+        polys: vec![vec![Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]],
+        rule: FillRule::NonZero,
+        shader: Shader::Solid([0.0; 4]),
+        bounds,
+        clip,
+        group: None,
+        layer: Some(layer),
+        hairline: false,
+        root_layer,
+    }
+}
+
+fn inject_custom_layers(dl: &DisplayList, view: &View, scene: &mut anicraft_render::Scene, layer_fx: &[LayerFxStack]) -> Vec<Vec<LayerFx>> {
+    let runs = collect_custom_layer_runs(dl, scene, layer_fx);
+    let mut fx_for_layer = vec![Vec::new(); scene.layers.len()];
+    if runs.is_empty() {
+        return fx_for_layer;
+    }
+    let mut replacements: Vec<(std::ops::Range<usize>, anicraft_render::Fill)> = Vec::new();
+    for run in runs {
+        let slice = &dl.items[run.item_range.clone()];
+        let mut items: Vec<DisplayItem> = Vec::with_capacity(slice.len());
+        for item in slice {
+            let mut cloned = item.clone();
+            cloned.clip = cloned.clip.filter(|clip| run.inner_clips.contains(clip));
+            items.push(cloned);
+        }
+        let mut clip_parents = dl.clip_parents.clone();
+        for parent in &mut clip_parents {
+            *parent = parent.filter(|clip| run.inner_clips.contains(clip));
+        }
+        let list = DisplayList { items, clip_parents, clip_modes: dl.clip_modes.clone(), groups: dl.groups.clone() };
+        // Render outside the requested tile as well: neighboring pixels are needed
+        // for blur, shadow, bevel and arbitrary WGSL kernels. Only the visible tile
+        // is composited into the parent; the overscan is not part of its output.
+        let tile = anicraft_render::raster::IRect { x0: 0, y0: 0, x1: view.width as i32, y1: view.height as i32 };
+        let scale = f64::from(view.transform.mean_scale().max(0.001));
+        let margin = run.fx.iter().filter(|fx| fx.enabled).map(|fx| {
+            let width = fx.parameters.get("width").and_then(serde_json::Value::as_f64).filter(|n| n.is_finite()).unwrap_or(0.0).max(0.0) * scale;
+            match fx.package.as_str() {
+                "anicraft.builtin.blur" => width * 0.5 + 2.0,
+                "anicraft.builtin.shadow" => {
+                    let dx = fx.parameters.get("offset_x").and_then(serde_json::Value::as_f64).filter(|n| n.is_finite()).unwrap_or(6.0).abs();
+                    let dy = fx.parameters.get("offset_y").and_then(serde_json::Value::as_f64).filter(|n| n.is_finite()).unwrap_or(6.0).abs();
+                    width * 0.5 + dx.max(dy).min(4096.0) * scale + 2.0
+                }
+                "anicraft.builtin.environment_mapping" => width + 2.0,
+                // An arbitrary WGSL kernel with a width parameter is conservatively
+                // assumed to reach as far as its declared width.
+                _ => width + 2.0,
+            }
+        }).sum::<f64>().ceil().clamp(0.0, 4096.0) as u32 + 2;
+        let mut bleed = margin;
+        while bleed > 0 && (u64::from(view.width) + u64::from(2 * bleed)) * (u64::from(view.height) + u64::from(2 * bleed)) > MAX_PIXELS {
+            bleed /= 2;
+        }
+        let bounds = anicraft_render::raster::IRect {
+            x0: -(bleed as i32), y0: -(bleed as i32),
+            x1: view.width as i32 + bleed as i32,
+            y1: view.height as i32 + bleed as i32,
+        };
+        if tile.is_empty() { continue; }
+        let shown = run.outer_clip.and_then(|clip| scene.clips.get(clip as usize).map(|layer| tile.intersect(&layer.bounds))).unwrap_or(tile);
+        if shown.is_empty() { continue; }
+        let sub_view = View {
+            transform: anicraft_geom::Affine::translate(bleed as f32, bleed as f32).mul(&view.transform),
+            width: bounds.width() as u32,
+            height: bounds.height() as u32,
+            background: None,
+        };
+        let layer_index = scene.layers.len() as u32;
+        scene.layers.push(anicraft_render::FilterLayer { list, view: sub_view, bounds, filters: Vec::new() });
+        fx_for_layer.push(run.fx.clone());
+        replacements.push((run.fill_range, rect_fill(shown, run.outer_clip, layer_index, dl.items[run.item_range.start].layer)));
+    }
+    if replacements.is_empty() {
+        return fx_for_layer;
+    }
+    replacements.sort_by_key(|(range, _)| range.start);
+    let old = std::mem::take(&mut scene.fills);
+    let mut cursor = 0usize;
+    let mut fills = Vec::with_capacity(old.len());
+    for (range, replacement) in replacements {
+        while cursor < range.start {
+            fills.push(old[cursor].clone());
+            cursor += 1;
+        }
+        fills.push(replacement);
+        cursor = range.end;
+    }
+    while cursor < old.len() {
+        fills.push(old[cursor].clone());
+        cursor += 1;
+    }
+    scene.fills = fills;
+    fx_for_layer
 }
 
 impl GpuRenderer {
@@ -396,6 +583,7 @@ impl GpuRenderer {
         if let Some(e) = scopes.pop() {
             return Err(GpuError::Unavailable(format!("{name}: the stage shaders did not build: {}", describe(&e))));
         }
+        let custom_fx = Mutex::new(custom_fx::Runtime::new(&device));
         let r = GpuRenderer {
             device,
             queue,
@@ -404,6 +592,7 @@ impl GpuRenderer {
             texture_pipeline,
             texture_layout,
             filters,
+            custom_fx,
             bins,
             binning: AtomicU8::new(Binning::from_env().code()),
             no_gpu_binning: Mutex::new(None),
@@ -469,14 +658,14 @@ impl GpuRenderer {
             let off = d.map_or("a wrong size".to_string(), |d| format!("{} of {} pixels off, by up to {}/255{at}", d.differing, d.pixels, d.max));
             Err(GpuError::Unavailable(format!("{}: the self-test render came back wrong {how} ({off})", self.adapter)))
         };
-        check("read back", &self.render_with(&dl, &view, Output::Premul8, Binning::Cpu)?.premul8)?;
-        let t = self.render_texture_with(&dl, &view, Binning::Cpu)?;
+        check("read back", &self.render_with(&dl, &view, Output::Premul8, Binning::Cpu, &[])?.premul8)?;
+        let t = self.render_texture_with(&dl, &view, Binning::Cpu, &[])?;
         check("through a texture", &self.read_texture(&t)?)?;
         // Binned on the GPU (the plain fills; the bitmap and the symbol bin on the CPU): if that
         // comes back wrong, only the binning stays on the CPU here.
         let plain = DisplayList { clip_modes: Vec::new(), items: dl.items.iter().take(3).cloned().collect(), ..Default::default() };
         let (want, _) = anicraft_render::render(&plain, &view).map_err(|e| GpuError::Unavailable(e.to_string()))?;
-        let why = match self.render_with(&plain, &view, Output::Premul8, Binning::Gpu) {
+        let why = match self.render_with(&plain, &view, Output::Premul8, Binning::Gpu, &[]) {
             Ok(got) => match compare_premul8(&got.premul8, &want.to_premul_rgba8()) {
                 Some(d) if got.gpu_binned && d.max <= 2 && d.mean <= 0.1 => None,
                 Some(d) if got.gpu_binned => Some(format!("{} of {} pixels off, by up to {}/255", d.differing, d.pixels, d.max)),
@@ -528,15 +717,27 @@ impl GpuRenderer {
     /// Renders a display list and reads it back. [`GpuError::NeedsFull`] means "draw this one
     /// on the CPU".
     pub fn render(&self, dl: &DisplayList, view: &View, output: Output) -> Result<GpuFrame, GpuError> {
-        self.render_with(dl, view, output, self.binning())
+        self.render_with_layer_fx(dl, view, output, &[])
+    }
+
+    pub fn render_with_layer_fx(&self, dl: &DisplayList, view: &View, output: Output, layer_fx: &[LayerFxStack]) -> Result<GpuFrame, GpuError> {
+        self.render_with(dl, view, output, self.binning(), layer_fx)
+    }
+
+    pub fn render_with_layer_fx_document(&self, dl: &DisplayList, view: &View, output: Output, layer_fx: &[LayerFxStack], doc: &Document) -> Result<GpuFrame, GpuError> {
+        self.render_with_context(dl, view, output, self.binning(), layer_fx, Some(doc))
     }
 
     /// [`GpuRenderer::render`], binned as `binning` says (tests and benchmarks).
-    pub fn render_with(&self, dl: &DisplayList, view: &View, output: Output, binning: Binning) -> Result<GpuFrame, GpuError> {
+    pub fn render_with(&self, dl: &DisplayList, view: &View, output: Output, binning: Binning, layer_fx: &[LayerFxStack]) -> Result<GpuFrame, GpuError> {
+        self.render_with_context(dl, view, output, binning, layer_fx, None)
+    }
+
+    fn render_with_context(&self, dl: &DisplayList, view: &View, output: Output, binning: Binning, layer_fx: &[LayerFxStack], doc: Option<&Document>) -> Result<GpuFrame, GpuError> {
         self.guard(|| {
-            let (job, stats, mut timings, cost) = self.prepare(dl, view, binning)?;
+            let (job, stats, mut timings, cost) = self.prepare(dl, view, binning, layer_fx)?;
             let t = Instant::now();
-            let (premul8, pixmap) = self.run_readback(&job, view, output)?;
+            let (premul8, pixmap) = self.run_readback(&job, view, output, doc)?;
             timings.gpu = ms(t);
             Ok(GpuFrame { width: view.width, height: view.height, premul8, pixmap, stats, timings, entries: cost.entries, pieces: cost.pieces, gpu_binned: job.binned.gpu.is_some() })
         })
@@ -544,13 +745,25 @@ impl GpuRenderer {
 
     /// Renders a display list into a new texture on this renderer's device (no readback).
     pub fn render_texture(&self, dl: &DisplayList, view: &View) -> Result<GpuTexture, GpuError> {
-        self.render_texture_with(dl, view, self.binning())
+        self.render_texture_with_layer_fx(dl, view, &[])
+    }
+
+    pub fn render_texture_with_layer_fx(&self, dl: &DisplayList, view: &View, layer_fx: &[LayerFxStack]) -> Result<GpuTexture, GpuError> {
+        self.render_texture_with(dl, view, self.binning(), layer_fx)
+    }
+
+    pub fn render_texture_with_layer_fx_document(&self, dl: &DisplayList, view: &View, layer_fx: &[LayerFxStack], doc: &Document) -> Result<GpuTexture, GpuError> {
+        self.render_texture_with_context(dl, view, self.binning(), layer_fx, Some(doc))
     }
 
     /// [`GpuRenderer::render_texture`], binned as `binning` says (tests and benchmarks).
-    pub fn render_texture_with(&self, dl: &DisplayList, view: &View, binning: Binning) -> Result<GpuTexture, GpuError> {
+    pub fn render_texture_with(&self, dl: &DisplayList, view: &View, binning: Binning, layer_fx: &[LayerFxStack]) -> Result<GpuTexture, GpuError> {
+        self.render_texture_with_context(dl, view, binning, layer_fx, None)
+    }
+
+    fn render_texture_with_context(&self, dl: &DisplayList, view: &View, binning: Binning, layer_fx: &[LayerFxStack], doc: Option<&Document>) -> Result<GpuTexture, GpuError> {
         self.guard(|| {
-            let (job, stats, mut timings, cost) = self.prepare(dl, view, binning)?;
+            let (job, stats, mut timings, cost) = self.prepare(dl, view, binning, layer_fx)?;
             let t = Instant::now();
             let (w, h) = (view.width, view.height);
             let max = self.limits.max_texture_dimension_2d;
@@ -570,7 +783,7 @@ impl GpuRenderer {
             });
             let tex_view = texture.create_view(&wgpu::TextureViewDescriptor::default());
             let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("anicraft-stage") });
-            let recorded = self.record(&mut enc, &job, view, Output::Premul8, Target::Texture(&tex_view));
+            let recorded = self.record(&mut enc, &job, view, Output::Premul8, Target::Texture(&tex_view), doc);
             // Pop the scopes whatever happened while recording (they are this thread's).
             if let Err(e) = recorded {
                 let _ = self.pop(scopes);
@@ -626,14 +839,14 @@ impl GpuRenderer {
 
     /// The oracle's preparation and the binning, for the scene and each filtered layer it shows
     /// (in parallel); checked against the limits and the device's.
-    fn prepare(&self, dl: &DisplayList, view: &View, binning: Binning) -> Result<(Job, RenderStats, Timings, Cost), GpuError> {
+    fn prepare(&self, dl: &DisplayList, view: &View, binning: Binning, layer_fx: &[LayerFxStack]) -> Result<(Job, RenderStats, Timings, Cost), GpuError> {
         let (w, h) = (view.width, view.height);
         if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PIXELS {
             return Err(GpuError::TooLarge(format!("image {w}×{h} is outside the GPU stage's range")));
         }
         let t0 = Instant::now();
         let mut bin_ms = 0.0;
-        let (job, stats) = self.plan(dl, view, 0, binning, &mut bin_ms)?;
+        let (job, stats) = self.plan(dl, view, 0, binning, &mut bin_ms, layer_fx)?;
         let total = ms(t0);
         let mut cost = Cost::default();
         job.cost(&mut cost);
@@ -648,8 +861,9 @@ impl GpuRenderer {
     }
 
     /// One scene: prepared and binned, then its shown layers planned the same way.
-    fn plan(&self, dl: &DisplayList, view: &View, depth: usize, binning: Binning, bin_ms: &mut f32) -> Result<(Job, RenderStats), GpuError> {
+    fn plan(&self, dl: &DisplayList, view: &View, depth: usize, binning: Binning, bin_ms: &mut f32, layer_fx: &[LayerFxStack]) -> Result<(Job, RenderStats), GpuError> {
         let (mut scene, stats) = prepare_scene(dl, view).map_err(GpuError::NeedsFull)?;
+        let custom_fx = inject_custom_layers(dl, view, &mut scene, layer_fx);
         let t = Instant::now();
         let off = self.no_gpu_binning.lock().unwrap_or_else(PoisonError::into_inner).is_some();
         let lim = match binning {
@@ -661,7 +875,12 @@ impl GpuRenderer {
         };
         let binned = binning::bin_with(&scene, view.width, view.height, lim.as_ref()).map_err(GpuError::NeedsFull)?;
         *bin_ms += ms(t);
-        let shown: Vec<(u32, anicraft_render::FilterLayer)> = std::mem::take(&mut scene.layers).into_iter().zip(&binned.layer_at).filter_map(|(l, at)| Some(((*at)?, l))).collect();
+        let shown: Vec<(u32, anicraft_render::FilterLayer, Vec<LayerFx>)> = std::mem::take(&mut scene.layers)
+            .into_iter()
+            .zip(&binned.layer_at)
+            .enumerate()
+            .filter_map(|(i, (l, at))| Some(((*at)?, l, custom_fx.get(i).cloned().unwrap_or_default())))
+            .collect();
         // Free the prepared polygons on the pool, off this frame's path (as the oracle does).
         anicraft_render::drop_in_background(scene);
         if !shown.is_empty() && depth >= MAX_FILTER_DEPTH {
@@ -675,9 +894,10 @@ impl GpuRenderer {
         #[cfg(target_arch = "wasm32")]
         let shown = shown.into_iter();
         let planned: Vec<Result<LayerJob, GpuError>> = shown
-            .map(|(at, l)| {
-                let (job, _) = self.plan(&l.list, &l.view, depth + 1, binning, &mut 0.0)?;
-                Ok(LayerJob { at, job: Box::new(job), view: l.view, ops: l.filters })
+            .map(|(at, l, fx)| {
+                let child_fx: &[LayerFxStack] = &[];
+                let (job, _) = self.plan(&l.list, &l.view, depth + 1, binning, &mut 0.0, child_fx)?;
+                Ok(LayerJob { at, job: Box::new(job), view: l.view, ops: l.filters, fx })
             })
             .collect();
         let layers = planned.into_iter().collect::<Result<Vec<_>, _>>()?;
@@ -712,7 +932,7 @@ impl GpuRenderer {
 
     /// Records a job into `enc`: each shown layer drawn, filtered and copied into the paint
     /// buffer, then the fine pass into `target`.
-    fn record(&self, enc: &mut wgpu::CommandEncoder, job: &Job, view: &View, output: Output, target: Target) -> Result<(), GpuError> {
+    fn record(&self, enc: &mut wgpu::CommandEncoder, job: &Job, view: &View, output: Output, target: Target, doc: Option<&Document>) -> Result<(), GpuError> {
         let b = &job.binned;
         // The CPU's paints, with room after them for the layers' pixels.
         let pbuf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -737,8 +957,11 @@ impl GpuRenderer {
             } else {
                 self.blank_coverage.clone()
             };
-            self.record(enc, &l.job, &l.view, Output::Float, Target::Buffer(&img, 16 * n))?;
+            self.record(enc, &l.job, &l.view, Output::Float, Target::Buffer(&img, 16 * n), doc)?;
             layers::Recorder { device: &self.device, pipes: &self.filters, img: &img, cov: &cov, w, h, no_ramp: &self.blank_ramp }.record(enc, &l.ops);
+            if !l.fx.is_empty() {
+                self.custom_fx.lock().unwrap_or_else(PoisonError::into_inner).apply(&self.device, &self.queue, &self.images, self.limits.max_texture_dimension_2d, doc, enc, &img, w, h, &l.fx, l.view.transform.mean_scale()).map_err(|e| GpuError::Fx(format!("layer GPU FX: {e}")))?;
+            }
             enc.copy_buffer_to_buffer(&img, 0, &pbuf, u64::from(l.at) * 16, 16 * n);
         }
         let views = self.images.lock().unwrap_or_else(PoisonError::into_inner).views(&self.device, &self.queue, self.limits.max_texture_dimension_2d, &b.images)?;
@@ -805,7 +1028,7 @@ impl GpuRenderer {
         pass.dispatch_workgroups(b.tiles_x, b.tiles_y, 1);
     }
 
-    fn run_readback(&self, job: &Job, view: &View, output: Output) -> Result<(Vec<u8>, Option<Pixmap>), GpuError> {
+    fn run_readback(&self, job: &Job, view: &View, output: Output, doc: Option<&Document>) -> Result<(Vec<u8>, Option<Pixmap>), GpuError> {
         let (w, h) = (view.width, view.height);
         let out_bytes = u64::from(w) * u64::from(h) * if output == Output::Float { 16 } else { 4 };
         let cap = self.limits.max_storage_buffer_binding_size.min(self.limits.max_buffer_size);
@@ -816,7 +1039,7 @@ impl GpuRenderer {
         let obuf = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("out"), size: out_bytes, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC, mapped_at_creation: false });
         let read = self.device.create_buffer(&wgpu::BufferDescriptor { label: Some("readback"), size: out_bytes, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("anicraft-fine") });
-        if let Err(e) = self.record(&mut enc, job, view, output, Target::Buffer(&obuf, out_bytes)) {
+        if let Err(e) = self.record(&mut enc, job, view, output, Target::Buffer(&obuf, out_bytes), doc) {
             let _ = self.pop(scopes);
             return Err(e);
         }

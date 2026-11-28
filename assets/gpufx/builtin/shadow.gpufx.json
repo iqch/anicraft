@@ -1,0 +1,12 @@
+{
+  "id": "anicraft.builtin.shadow",
+  "name": "Shadow",
+  "shader": "shadow.wgsl",
+  "passes": ["shadow.wgsl", "shadow_vertical.wgsl", "shadow_composite.wgsl"],
+  "parameters": [
+    {"name": "width", "type": "float", "default": 8.0},
+    {"name": "offset_x", "type": "float", "default": 6.0},
+    {"name": "offset_y", "type": "float", "default": 6.0},
+    {"name": "tint", "type": "color", "default": [0.0, 0.0, 0.0, 0.6]}
+  ]
+}

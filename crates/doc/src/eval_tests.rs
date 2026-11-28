@@ -81,7 +81,7 @@ fn nested_symbols_compose_transforms_and_cycles_terminate() {
             name: String::new(),
             transform: Affine::translate(1.0, 0.0),
             color: ColorEffect::default(),
-            kind: ElementKind::Symbol { symbol: sid, loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new() },
+            kind: ElementKind::Symbol { symbol: sid, loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new() , playback: Default::default()},
         },
     );
     tl.layers.push(Arc::new(layer));
@@ -94,7 +94,7 @@ fn nested_symbols_compose_transforms_and_cycles_terminate() {
             name: String::new(),
             transform: Affine::translate(100.0, 0.0),
             color: ColorEffect::Alpha(0.5),
-            kind: ElementKind::Symbol { symbol: sid, loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new() },
+            kind: ElementKind::Symbol { symbol: sid, loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new() , playback: Default::default()},
         },
     );
     let dl = evaluate(&d, 0);
@@ -146,7 +146,7 @@ fn masks_inside_symbols_nest_in_the_instance_clip() {
         name: String::new(),
         transform: Affine::IDENTITY,
         color: ColorEffect::default(),
-        kind: ElementKind::Symbol { symbol: sid, loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new() },
+        kind: ElementKind::Symbol { symbol: sid, loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new() , playback: Default::default()},
     };
     push(Arc::make_mut(&mut d.timeline_mut(0).layers[1]), 0, inst);
     let dl = evaluate(&d, 0);
@@ -323,7 +323,7 @@ fn movie_clips_play_their_own_timeline_graphics_keep_step_buttons_hold_up() {
         name: String::new(),
         transform: Affine::translate(x, 0.0),
         color: ColorEffect::default(),
-        kind: ElementKind::Symbol { symbol: sid, loop_mode: crate::LoopMode::Loop, first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new() },
+        kind: ElementKind::Symbol { symbol: sid, loop_mode: crate::LoopMode::Loop, first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new() , playback: Default::default()},
     };
     let (mut k0, mut k1) = (Keyframe::new(0, 5), Keyframe::new(5, 7));
     k0.elements.push(Arc::new(inst(0.0)));
@@ -561,7 +561,7 @@ fn instance_filters_tween_when_they_pair_up() {
     let mut d = Document::default();
     let sid = SymbolId(90);
     d.library.push(Arc::new(Symbol { id: sid, name: "Clip".into(), kind: SymbolKind::MovieClip, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: vec![Arc::new(Layer::new(LayerId(91), "x"))] } }));
-    let inst = |filters: Vec<Filter>| Element { id: ElementId(92), name: String::new(), transform: Affine::IDENTITY, color: ColorEffect::default(), kind: ElementKind::Symbol { symbol: sid, loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: filters.into_iter().map(Into::into).collect(), events: Vec::new() } };
+    let inst = |filters: Vec<Filter>| Element { id: ElementId(92), name: String::new(), transform: Affine::IDENTITY, color: ColorEffect::default(), kind: ElementKind::Symbol { symbol: sid, loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: filters.into_iter().map(Into::into).collect(), events: Vec::new() , playback: Default::default()} };
     let blur = |b: f32| Filter::Blur { blur_x: b, blur_y: b, quality: 1 };
     let mut tw = Tween::new(Easing::Linear, TweenKind::Classic);
     tw.set_ease(crate::EaseGroup::Filters, Some(Easing::QuadIn));
@@ -635,6 +635,51 @@ fn visibility_outside_keyed_range_is_independent_and_does_not_fill_gaps() {
 }
 
 #[test]
+fn movie_clip_continue_before_loops_backwards_from_first_instance_frame() {
+    let mut d = Document::default();
+    let symbol_id = SymbolId(820);
+    let mut inner = Layer::new(LayerId(821), "Animated movie clip");
+    inner.keyframes = (0..4u32).map(|f| {
+        let mut key = Keyframe::new(f, 1);
+        key.elements.push(Arc::new(shape_el(822 + u64::from(f), f as f32 * 10.0)));
+        Arc::new(key)
+    }).collect();
+    d.library.push(Arc::new(Symbol {
+        id: symbol_id, name: "Clip".into(), kind: SymbolKind::MovieClip, linkage: None,
+        scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: vec![Arc::new(inner)] },
+    }));
+    let mut key = Keyframe::new(5, 1);
+    key.elements.push(Arc::new(Element {
+        id: ElementId(830), name: "Instance".into(), transform: Affine::IDENTITY,
+        color: ColorEffect::default(),
+        kind: ElementKind::Symbol { symbol: symbol_id, loop_mode: crate::LoopMode::Loop, first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new() , playback: Default::default()},
+    }));
+    layer0(&mut d).keyframes = vec![Arc::new(key)];
+    Arc::make_mut(&mut d.scenes[0]).duration_frames = 12;
+    let x = |d: &Document, f| evaluate_scene(d, 0, f).items.first().map(|item| item.transform.translation().x);
+    assert_eq!(x(&d, 4), None, "Off Before hides the instance");
+    layer0(&mut d).pre_visibility = OutsideFrameMode::Hold;
+    assert_eq!(x(&d, 4), Some(0.0), "Hold Before freezes at the first instance frame");
+    layer0(&mut d).pre_visibility = OutsideFrameMode::Continue;
+    assert_eq!(x(&d, 4), Some(30.0), "Continue Before must wrap backwards by one frame");
+    let mut player = crate::player::PlayerState::default();
+    player.root.frame = 4;
+    assert_eq!(crate::evaluate_player(&d, &player).items.first().map(|item| item.transform.translation().x), Some(30.0),
+        "the interactive player must not clamp an unborn MovieClip to frame zero");
+    assert_eq!(x(&d, 3), Some(20.0));
+    assert_eq!(x(&d, 2), Some(10.0));
+    assert_eq!(x(&d, 1), Some(0.0));
+    assert_eq!(x(&d, 0), Some(30.0));
+    assert_eq!(x(&d, 5), Some(0.0));
+    // A later scene must not alter the first scene's pre-visibility computation.
+    // Give the first scene enough time to display the outside authored span.
+    d.scenes.push(d.scenes[0].clone());
+    assert_eq!(crate::evaluate(&d, 4).items.first().map(|item| item.transform.translation().x), Some(30.0));
+    layer0(&mut d).post_visibility = OutsideFrameMode::Continue;
+    assert_eq!(x(&d, 6), Some(10.0), "Continue After still advances");
+}
+
+#[test]
 fn outside_visibility_hold_freezes_graphic_time_continue_runs() {
     let mut d = Document::default();
     let sid = SymbolId(200);
@@ -651,7 +696,7 @@ fn outside_visibility_hold_freezes_graphic_time_continue_runs() {
     outer.elements.push(Arc::new(Element {
         id: ElementId(205), name: "Instance".into(), transform: Affine::IDENTITY,
         color: ColorEffect::default(),
-        kind: ElementKind::Symbol { symbol: sid, loop_mode: crate::LoopMode::Loop, first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new() },
+        kind: ElementKind::Symbol { symbol: sid, loop_mode: crate::LoopMode::Loop, first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new() , playback: Default::default()},
     }));
     layer0(&mut d).keyframes = vec![Arc::new(outer)];
     let x = |d: &Document, f| evaluate_scene(d, 0, f).items.first().map(|e| e.transform.translation().x);

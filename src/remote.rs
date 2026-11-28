@@ -24,7 +24,7 @@ impl Drop for Remote {
     fn drop(&mut self) { self.stop(); }
 }
 impl Remote {
-    fn stop(&mut self) {
+    pub(crate) fn stop(&mut self) {
         if let Some(flag) = self.stop.take() { flag.store(true, Ordering::Relaxed); }
         self.port = None;
         self.requests = None;

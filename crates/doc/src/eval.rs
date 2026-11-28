@@ -158,7 +158,7 @@ pub fn evaluate(doc: &Document, frame: u32) -> DisplayList {
 /// applied: what the stage shows while editing (and what picking and bounds use).
 pub fn evaluate_scene(doc: &Document, scene: usize, frame: u32) -> DisplayList {
     let mut out = DisplayList::default();
-    eval_timeline(doc, doc.timeline(scene), frame, &Ctx::top(Affine::IDENTITY), &mut out, None);
+    eval_timeline(doc, doc.timeline(scene), frame, &Ctx::top(Affine::IDENTITY), &mut out, None, None);
     out
 }
 
@@ -167,7 +167,7 @@ pub fn evaluate_scene(doc: &Document, scene: usize, frame: u32) -> DisplayList {
 /// top-level ones, as a scene's are in [`evaluate_scene`].
 pub fn evaluate_timeline(doc: &Document, tl: &Timeline, frame: u32) -> DisplayList {
     let mut out = DisplayList::default();
-    eval_timeline(doc, tl, frame, &Ctx::top(Affine::IDENTITY), &mut out, None);
+    eval_timeline(doc, tl, frame, &Ctx::top(Affine::IDENTITY), &mut out, None, None);
     out
 }
 
@@ -177,7 +177,7 @@ pub fn evaluate_timeline(doc: &Document, tl: &Timeline, frame: u32) -> DisplayLi
 /// skin or Edit Multiple Frames composes its frames (ADR 0051).
 pub fn evaluate_timeline_at(doc: &Document, tl: &Timeline, frame: u32, xf: Affine) -> DisplayList {
     let mut out = DisplayList::default();
-    eval_timeline(doc, tl, frame, &Ctx::top(xf), &mut out, None);
+    eval_timeline(doc, tl, frame, &Ctx::top(xf), &mut out, None, None);
     out
 }
 
@@ -187,7 +187,29 @@ pub fn evaluate_timeline_at(doc: &Document, tl: &Timeline, frame: u32, xf: Affin
 pub fn evaluate_scene_camera(doc: &Document, scene: usize, frame: u32) -> DisplayList {
     let tl = doc.timeline(scene);
     let mut out = DisplayList::default();
-    eval_timeline(doc, tl, frame, &Ctx::through(tl.camera_at(frame, &doc.stage)), &mut out, None);
+    eval_timeline(doc, tl, frame, &Ctx::through(tl.camera_at(frame, &doc.stage)), &mut out, None, None);
+    out
+}
+
+/// A scene at fractional frame time in editor-stage coordinates (without the camera).
+/// Used by temporal previews; editing and picking still use integer-frame evaluation.
+pub fn evaluate_scene_fractional(doc: &Document, scene: usize, time: f32) -> DisplayList {
+    let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+    let frame = time.floor().min(u32::MAX as f32) as u32;
+    let mut out = DisplayList::default();
+    eval_timeline(doc, doc.timeline(scene), frame, &Ctx::top(Affine::IDENTITY), &mut out, None, Some(time));
+    out
+}
+
+/// Evaluates one scene at fractional frame time for temporal shutter sampling.
+/// Classic and motion tweens interpolate at subframe time, including inside nested
+/// Graphic and MovieClip symbols. Cameras and spring simulations remain frame-quantized.
+pub fn evaluate_scene_camera_fractional(doc: &Document, scene: usize, time: f32) -> DisplayList {
+    let time = if time.is_finite() { time.max(0.0) } else { 0.0 };
+    let frame = time.floor().min(u32::MAX as f32) as u32;
+    let tl = doc.timeline(scene);
+    let mut out = DisplayList::default();
+    eval_timeline(doc, tl, frame, &Ctx::through(tl.camera_at(frame, &doc.stage)), &mut out, None, Some(time));
     out
 }
 
@@ -198,7 +220,7 @@ pub fn evaluate_player(doc: &Document, state: &PlayerState) -> DisplayList {
     let mut out = DisplayList::default();
     let play = Play { state, path: Vec::new() };
     let tl = doc.timeline(state.scene);
-    eval_timeline(doc, tl, state.root.frame, &Ctx::through(tl.camera_at(state.root.frame, &doc.stage)), &mut out, Some(&play));
+    eval_timeline(doc, tl, state.root.frame, &Ctx::through(tl.camera_at(state.root.frame, &doc.stage)), &mut out, Some(&play), None);
     out
 }
 
@@ -209,7 +231,7 @@ pub(crate) fn evaluate_symbol(doc: &Document, tl: &Timeline, frame: u32, xf: Aff
     let mut cx = Ctx::top(xf);
     cx.depth = 1;
     cx.stage = false;
-    eval_timeline(doc, tl, frame, &cx, &mut out, play);
+    eval_timeline(doc, tl, frame, &cx, &mut out, play, None);
     out
 }
 
@@ -264,7 +286,13 @@ pub fn evaluate_shown<'a>(layer: &'a Layer, frame: u32, guide: Option<&PathWalk>
 }
 
 pub(crate) fn evaluate_tweened<'a>(layer: &'a Layer, frame: u32, guide: Option<&PathWalk>) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
-    let frame = layer.displayed_frame(frame)?;
+    evaluate_tweened_at(layer, frame, frame as f32, guide)
+}
+
+fn evaluate_tweened_at<'a>(layer: &'a Layer, frame: u32, subframe: f32, guide: Option<&PathWalk>) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
+    let shown = layer.displayed_frame(frame)?;
+    let subframe = if shown == frame && subframe.is_finite() { subframe.max(shown as f32) } else { shown as f32 };
+    let frame = shown;
     let idx = layer.keyframe_index_at(frame)?;
     let kf = layer.keyframes.get(idx)?;
     // A motion tween: its target follows the property curves (and its motion path, ADR 0030);
@@ -273,16 +301,16 @@ pub(crate) fn evaluate_tweened<'a>(layer: &'a Layer, frame: u32, guide: Option<&
         let Some(i) = m.target_index(&kf.elements).filter(|_| !m.tracks.is_empty() || m.path.is_some()) else { return Some((kf.start, Cow::Borrowed(&kf.elements))) };
         let mut els = kf.elements.clone();
         if let Some(slot) = els.get_mut(i) {
-            *slot = Arc::new(m.apply(slot, (frame - kf.start) as f32));
+            *slot = Arc::new(m.apply(slot, subframe - kf.start as f32));
         }
         return Some((kf.start, Cow::Owned(els)));
     }
     let Some(tween) = &kf.tween else { return Some((kf.start, Cow::Borrowed(&kf.elements))) };
     let Some(next) = layer.keyframes.get(idx + 1) else { return Some((kf.start, Cow::Borrowed(&kf.elements))) };
-    if next.start != kf.end() || frame == kf.start {
+    if next.start != kf.end() || subframe <= kf.start as f32 {
         return Some((kf.start, Cow::Borrowed(&kf.elements)));
     }
-    let t = Progress::of(tween, (frame - kf.start) as f32 / kf.duration.max(1) as f32);
+    let t = Progress::of(tween, (subframe - kf.start as f32) / kf.duration.max(1) as f32);
     let morph = tween.kind == TweenKind::Shape;
     let path = guide.map(|g| (g, tween.orient));
     let pairs = if morph && !kf.hints.is_empty() { crate::hints::hint_pairs(kf, next) } else { Vec::new() };
@@ -296,6 +324,17 @@ pub(crate) fn evaluate_tweened<'a>(layer: &'a Layer, frame: u32, guide: Option<&
         })
         .collect();
     Some((kf.start, Cow::Owned(els)))
+}
+
+/// Fractional evaluation for shutter accumulation, without mutating authoring keyframes.
+fn evaluate_shown_fractional<'a>(layer: &'a Layer, frame: u32, subframe: f32, guide: Option<&PathWalk>, fps: f32) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
+    if layer.armature.as_ref().is_some_and(|a| a.has_springs()) { return evaluate_shown(layer, frame, guide, fps); }
+    let (start, els) = evaluate_tweened_at(layer, frame, subframe, guide)?;
+    let Some(arm) = layer.armature.as_deref().filter(|a| layer.kind == LayerKind::Armature && !a.is_empty()) else { return Some((start, els)); };
+    let pose = crate::armature::pose_at(layer, frame).unwrap_or_default();
+    let mut els = els.into_owned();
+    crate::armature::apply(arm, &mut els, &pose);
+    Some((start, Cow::Owned(els)))
 }
 
 /// How far a classic tween has gone, eased, for each property group (ADR 0081): `main` for
@@ -509,7 +548,7 @@ fn follow(g: &PathWalk, orient: bool, from: &Affine, to: &Affine, t: f32, tw: Af
     if out.is_finite() { out } else { tw }
 }
 
-fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx, out: &mut DisplayList, play: Option<&Play<'_>>) {
+fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx, out: &mut DisplayList, play: Option<&Play<'_>>, subframe: Option<f32>) {
     if cx.depth > MAX_SYMBOL_DEPTH {
         return;
     }
@@ -551,7 +590,12 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx, out: &mut 
         // A layer guided by a guide layer: its tweens follow the guide's first path.
         let walk = layer.parent.and_then(|p| tl.layer(p)).filter(|g| g.kind == LayerKind::Guide).and_then(|g| guide_walk(g, frame));
         let Some(drawn_frame) = layer.displayed_frame(frame) else { continue };
-        let Some((kf_start, elements)) = evaluate_shown(layer, drawn_frame, walk.as_ref(), doc.stage.fps) else { continue };
+        let sampled = subframe.and_then(|t| (drawn_frame == frame).then_some(t));
+        let rendered = match sampled {
+            Some(t) => evaluate_shown_fractional(layer, drawn_frame, t, walk.as_ref(), doc.stage.fps),
+            None => evaluate_shown(layer, drawn_frame, walk.as_ref(), doc.stage.fps),
+        };
+        let Some((kf_start, elements)) = rendered else { continue };
         let layer_outline = cx.outline.or(if layer.outline && cx.stage { Some(layer.color) } else { None });
         // Through a camera, each layer is placed by the camera and its own depth (an attached
         // layer stays put); a layer the camera has passed isn't drawn.
@@ -565,7 +609,10 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx, out: &mut 
         // Sample artwork at the boundary. Hold also freezes nested symbol time there;
         // Continue keeps the scene clock, including a backwards-running pre-span loop.
         let clock = layer.display_clock(frame).unwrap_or(frame);
-        let lc = LayerCtx { layer, frame: clock, kf_start, clip, masks, guide, outline: layer_outline, xf: layer_xf };
+        // Carry the fractional offset with the layer's display clock into nested symbols.
+        // Hold freezes its clock, whereas Continue retains the fractional scene clock.
+        let sample_time = subframe.filter(|_| clock == frame).map(|t| clock as f32 + (t - frame as f32));
+        let lc = LayerCtx { layer, frame: clock, sample_time, kf_start, clip, masks, guide, outline: layer_outline, xf: layer_xf };
         for el in elements.iter() {
             eval_element(doc, cx, &lc, el, out, play);
         }
@@ -590,6 +637,8 @@ pub(crate) fn graphic_frame(mode: crate::LoopMode, frame: u32, start: u32, first
 struct LayerCtx<'a> {
     layer: &'a Layer,
     frame: u32,
+    /// Fractional display clock, only while rendering temporal shutter samples.
+    sample_time: Option<f32>,
     /// The first frame of the keyframe the element is on.
     kf_start: u32,
     clip: Option<u32>,
@@ -601,7 +650,7 @@ struct LayerCtx<'a> {
 }
 
 fn eval_element(doc: &Document, cx: &Ctx, lc: &LayerCtx<'_>, el: &Element, out: &mut DisplayList, play: Option<&Play<'_>>) {
-    let LayerCtx { layer, frame, kf_start, clip, masks, guide, outline: layer_outline, xf: layer_xf } = *lc;
+    let LayerCtx { layer, frame, sample_time, kf_start, clip, masks, guide, outline: layer_outline, xf: layer_xf } = *lc;
     // In the player, a symbol instance has its own path, and maybe properties a script set.
     let child = match (&el.kind, play) {
         (ElementKind::Symbol { .. }, Some(p)) => Some(p.child(el.id)),
@@ -714,20 +763,44 @@ fn eval_element(doc: &Document, cx: &Ctx, lc: &LayerCtx<'_>, el: &Element, out: 
                 eval_element(doc, &inner, &lc, m, out, play);
             }
         }
-        ElementKind::Symbol { symbol, loop_mode, first_frame, blend, filters, .. } => {
-            let Some(sym) = doc.symbol(*symbol) else { return };
+        ElementKind::Symbol { symbol, loop_mode, first_frame, playback, blend, filters, .. } => {
+            let Some(sym) = doc.symbol(*symbol) else {
+                if let Some(binding) = doc.references.linked_symbol(*symbol) {
+                    if doc.references.source(binding.source_kind, &binding.namespace).is_some_and(|source| !source.enabled) { return; }
+                    let mut stroke = Stroke::new(Rgba::hex(0xdf2828), 1.0);
+                    stroke.style.dash = crate::Dash::dashed(4.0, 4.0);
+                    stroke.style.cap = crate::Cap::Butt;
+                    out.items.push(DisplayItem {
+                        path: Arc::new(Path::rect(-25.0, -25.0, 50.0, 50.0)),
+                        transform: xf,
+                        fill: Some(Paint::Solid(Rgba::new(1.0, 1.0, 1.0, 0.001))),
+                        stroke: Some(stroke),
+                        fill_rule: FillRule::NonZero,
+                        color: crate::ColorTransform::default(),
+                        layer: root_layer, element: root_el, outline: None, clip,
+                        masks, guide, group: cx.group, image: None, smooth: true, warp: None,
+                    });
+                }
+                return;
+            };
             let len = sym.timeline.frame_count();
+            // Keep source time as a float: trimming and speed must also follow subframe
+            // sampling (Motion Blur) rather than snapping to integer MovieClip frames.
+            let elapsed = match (sym.kind, &child) {
+                (SymbolKind::MovieClip, Some(_)) if layer.pre_visibility == crate::OutsideFrameMode::Continue
+                    && layer.keyframes.first().is_some_and(|key| frame < key.start) =>
+                    Some(frame as f32 - instance_start(layer, frame, el.id, *symbol) as f32),
+                (SymbolKind::MovieClip, Some(c)) => Some(c.state.clip_frame(&c.path, len) as f32),
+                (SymbolKind::MovieClip, None) => Some(frame as f32 - instance_start(layer, frame, el.id, *symbol) as f32),
+                _ => None,
+            };
+            let clip_time = elapsed.and_then(|offset| playback.sample(offset + sample_time.map_or(0.0, f32::fract), len));
+            if elapsed.is_some() && clip_time.is_none() { return; }
             let local = match (sym.kind, &child) {
-                // A graphic keeps step with this timeline: loop mode and first frame apply.
                 (SymbolKind::Graphic, _) => graphic_frame(*loop_mode, frame, kf_start, *first_frame, len),
-                // In the player, movie clips and buttons are where it has them.
-                (SymbolKind::MovieClip, Some(c)) => c.state.clip_frame(&c.path, len),
                 (SymbolKind::Button, Some(c)) => c.state.button_frame(&c.path, len),
-                // A movie clip plays its own timeline on a loop from when the instance
-                // appeared, carrying on across keyframes that hold the same instance.
-                (SymbolKind::MovieClip, None) => frame.saturating_sub(instance_start(layer, frame, el.id, *symbol)) % len.max(1),
-                // While editing, a button shows its Up frame.
                 (SymbolKind::Button, None) => 0,
+                (SymbolKind::MovieClip, _) => clip_time.unwrap_or(0.0).floor() as u32,
             };
             // An instance below full opacity fades as one: its contents composite in a
             // group at full opacity, and the group blends at the instance's alpha. (Mask
@@ -747,7 +820,16 @@ fn eval_element(doc: &Document, cx: &Ctx, lc: &LayerCtx<'_>, el: &Element, out: 
             // A symbol with 9-slice guides, scaled: its shapes are sliced (ADR 0055).
             let slice = crate::nine_slice::slicing(doc, sym, &el.transform).map(|s| Slicing { post: layer_xf.mul(&s.post), ..s });
             let inner = Ctx { xf, color, depth: cx.depth + 1, root: Some((root_layer, root_el)), outline: layer_outline, stage: cx.stage, clip, masks, guide, group, camera: None, slice };
-            eval_timeline(doc, &sym.timeline, local, &inner, out, child.as_ref());
+            // A symbol is not a still image: its own tween phase must follow the
+            // shutter sample. The integer local frame keeps looping/instance-start
+            // semantics; only its fractional remainder is carried into the child.
+            // Single Frame graphics and Buttons intentionally remain frozen.
+            let inner_time = match (sym.kind, sample_time) {
+                (SymbolKind::Graphic, Some(t)) if *loop_mode != crate::LoopMode::SingleFrame => Some(local as f32 + t.fract()),
+                (SymbolKind::MovieClip, Some(_)) => clip_time,
+                _ => None,
+            };
+            eval_timeline(doc, &sym.timeline, local, &inner, out, child.as_ref(), inner_time);
         }
     }
 }
@@ -845,6 +927,30 @@ fn sliced_shape(s: &Shape, own: &Affine, sl: &Slicing) -> (Arc<Path>, Affine, Op
         f
     });
     (path, sl.post, fill, stroke)
+}
+
+#[cfg(test)]
+mod fractional_symbol_tests {
+    use super::*;
+
+    #[test]
+    fn graphic_symbol_tween_advances_inside_one_parent_frame() {
+        let doc = crate::sample::demo();
+        let id = doc.timeline(0).layers.iter().find(|layer| layer.name == "Star").map(|layer| layer.id).expect("demo Star layer");
+        let at = |t| evaluate_scene_fractional(&doc, 0, t).items.iter().find(|item| item.layer == id).map(|item| item.transform);
+        let a = at(3.2).expect("visible star at 3.2");
+        let b = at(3.8).expect("visible star at 3.8");
+        assert_ne!(a.m, b.m, "nested Graphic Symbol must advance between temporal shutter samples");
+    }
+
+    #[test]
+    fn movieclip_tween_advances_inside_one_parent_frame() {
+        let doc = crate::sample::interactive();
+        let layer = doc.timeline(0).layers.iter().find(|layer| layer.name == "Show").expect("demo Show layer");
+        let instance_id = layer.keyframe_at(6).and_then(|key| key.elements.iter().find(|element| element.name == "spinner")).map(|element| element.id).expect("animated MovieClip instance");
+        let at = |t| evaluate_scene_fractional(&doc, 0, t).items.iter().filter(|item| item.element == instance_id).map(|item| item.transform).collect::<Vec<_>>();
+        assert_ne!(at(6.2), at(6.8), "MovieClip's own tween must advance between shutter samples");
+    }
 }
 
 #[cfg(test)]

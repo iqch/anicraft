@@ -319,3 +319,31 @@ fn boundary_visibility_is_command_editable_and_undoable() {
     assert_eq!(layer(&s, bottom).pre_visibility, OutsideFrameMode::Off);
     assert_eq!(layer(&s, bottom).post_visibility, OutsideFrameMode::Off);
 }
+
+#[test]
+fn layer_fx_stack_is_ordered_undoable_and_validated() {
+    let mut s = Session::default();
+    let layer_id = s.layer;
+    let stack = json!([
+        {"instance_id": 1, "package": "tint", "enabled": true, "parameters": {"strength": 0.5}},
+        {"instance_id": 2, "package": "tint", "enabled": false, "parameters": {"strength": 0.1}}
+    ]);
+    let result = run(&mut s, "layer.set_properties", json!({"fx_stack": stack}));
+    assert_eq!(result["fx_stack"], stack);
+    assert_eq!(layer(&s, layer_id).fx_stack.len(), 2);
+    let reversed = json!([
+        {"instance_id": 2, "package": "tint", "enabled": false, "parameters": {"strength": 0.1}},
+        {"instance_id": 1, "package": "tint", "enabled": true, "parameters": {"strength": 0.5}}
+    ]);
+    run(&mut s, "layer.set_properties", json!({"fx_stack": reversed}));
+    assert_eq!(layer(&s, layer_id).fx_stack[0].instance_id, 2);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(layer(&s, layer_id).fx_stack[0].instance_id, 1);
+    assert!(s.execute("layer.set_properties", &json!({"fx_stack": [
+        {"instance_id": 1, "package": "tint"}, {"instance_id": 1, "package": "glow"}
+    ]})).is_err());
+    assert_eq!(layer(&s, layer_id).fx_stack.len(), 2);
+    let encoded = serde_json::to_value(&s.doc).unwrap();
+    let decoded: anicraft_doc::Document = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.timeline(0).layers[0].fx_stack.len(), 2);
+}
