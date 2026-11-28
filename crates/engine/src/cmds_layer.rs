@@ -224,6 +224,13 @@ fn set_properties(s: &mut Session, p: &Value) -> Result<Value> {
 fn properties(s: &Session, id: LayerId) -> Result<Value> {
     let l = s.timeline().layer(id).ok_or_else(|| EngineError::State(format!("no layer with id {}", id.0)))?;
     let ty = crate::cmds_timeline::layer_type_json(s, id).get("type").cloned().unwrap_or(Value::Null);
+    // The command API reports explicit values, unlike the compact document format.
+    let fx_stack: Vec<Value> = l.fx_stack.iter().map(|fx| json!({
+        "instance_id": fx.instance_id,
+        "package": fx.package,
+        "enabled": fx.enabled,
+        "parameters": fx.parameters,
+    })).collect();
     Ok(json!({
         "layer": id.0,
         "name": l.name,
@@ -236,7 +243,7 @@ fn properties(s: &Session, id: LayerId) -> Result<Value> {
         "pre_visibility": l.pre_visibility.key(),
         "post_visibility": l.post_visibility.key(),
         "motion_blur": l.motion_blur,
-        "fx_stack": l.fx_stack,
+        "fx_stack": fx_stack,
         "locked": l.locked,
         "onion": l.onion,
     }))

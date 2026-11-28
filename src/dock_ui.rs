@@ -690,8 +690,9 @@ pub(crate) fn icon_button(ui: &mut egui::Ui, r: Rect, id: Id, icon: Icon, name: 
     resp.on_hover_text(name)
 }
 
-/// A top or bottom dock's group header: its tabs in a row (and the timeline's own tools beside
-/// them, as in Animate), the panel menu at the end. Returns the header's rect.
+/// A top or bottom dock's group header: tabs and panel menu on the first row.
+/// Timeline transport uses a second row so additional editor tabs cannot consume its width.
+/// Returns the full header rect.
 fn row_header(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, group: Rect, layout: &Layout, acts: &mut Vec<Act>) -> Rect {
     let shown = g.shown();
     let at = Where::Docked { side, folded: g.folded, tabs: g.tabs.len() };
@@ -703,13 +704,21 @@ fn row_header(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, group: Re
             if let (Some(p), Some(r)) = (shown, &anchor) {
                 a11y::anchor(ui, region(p), group, r);
             }
-            if shown == Some(Panel::Timeline) {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(MENU_W - 2.0, 24.0), Sense::hover());
+                if let Some(p) = shown {
+                    menu_button(ui, at, p, r, layout, acts);
+                }
+            });
+        });
+        if shown == Some(Panel::Timeline) {
+            ui.horizontal(|ui| {
                 const SCENE_W: f32 = 142.0;
                 const PREVIEW_W: f32 = 61.0;
                 ui.add_space(4.0);
-                // The dropdown and the panel menu stay pinned to the right of the transport.
+                // Scene selection and preview toggles stay pinned to the right of the transport.
                 // The transport alone scrolls horizontally when the dock is narrow.
-                let w = (ui.available_width() - MENU_W - SCENE_W - PREVIEW_W - 14.0).max(40.0);
+                let w = (ui.available_width() - SCENE_W - PREVIEW_W - 14.0).max(40.0);
                 ui.allocate_ui_with_layout(egui::vec2(w, 25.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     crate::timeline::header_tools(app, ui, w);
                 });
@@ -720,14 +729,8 @@ fn row_header(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, group: Re
                 ui.allocate_ui_with_layout(egui::vec2(SCENE_W, 25.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     crate::reference_scene_view::scene_dropdown_compact(app, ui, "timeline", SCENE_W - 4.0);
                 });
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let (r, _) = ui.allocate_exact_size(vec2(MENU_W - 2.0, 24.0), Sense::hover());
-                if let Some(p) = shown {
-                    menu_button(ui, at, p, r, layout, acts);
-                }
             });
-        });
+        }
     });
     out.response.rect
 }
@@ -741,6 +744,8 @@ pub(crate) fn tab_row(app: &mut App, ui: &mut egui::Ui, at: Where, tabs: &[Panel
         // Dragged, the tab moves its panel (a drag begins only once the pointer moves, so a
         // click still shows it).
         let r = ui.selectable_label(on, text(Type::Heading, crate::i18n::t(tab.label()))).interact(Sense::drag());
+        #[cfg(test)]
+        ui.ctx().data_mut(|data| data.insert_temp(Id::new(("dock_row_tab_rect", tab.id())), r.rect));
         if r.drag_started() && app.dock_view.drag.is_none() {
             app.dock_view.drag = Some(Drag::Panel(*tab));
             let vp = ui.ctx().viewport_id();
@@ -966,7 +971,7 @@ pub fn panel_body(app: &mut App, ui: &mut egui::Ui, p: Panel) {
             #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
             crate::python::console(app, ui);
             #[cfg(not(all(feature = "python", not(target_arch = "wasm32"))))]
-            ui.label("Python support is not enabled in this build");
+            ui.label(tr!("Python support is not enabled in this build"));
         }
         Panel::Timeline => crate::timeline::show(app, ui),
         Panel::MotionEditor => crate::motion_editor::show(app, ui),
@@ -1501,7 +1506,7 @@ mod tests {
     fn dragging_the_timeline_tab_docks_it_above_the_stage() {
         let (mut app, ctx) = app();
         settle(&ctx, &mut app);
-        let tab = drawn(&app, Over::Group(Side::Bottom)).map(|d| d.header.left_center() + vec2(40.0, 0.0));
+        let tab = ctx.data(|data| data.get_temp::<Rect>(Id::new(("dock_row_tab_rect", Panel::Timeline.id())))).map(|r| r.center());
         let stage = app.dock_view.stage;
         let (Some(tab), Some(stage)) = (tab, stage) else { panic!("drawn") };
         drag(&ctx, &mut app, tab, pos2(stage.center().x, stage.top() + 20.0));
@@ -1510,7 +1515,7 @@ mod tests {
         assert_eq!(app.prefs.workspaces.live.get("essentials"), Some(&app.dock), "kept as the arrangement of Essentials");
         // Dropped on the right dock's Library header: stacked there as a tab.
         let library = app.dock_view.drawn.iter().find(|d| d.first == Panel::Library).map(|d| d.header.center());
-        let tab = drawn(&app, Over::Group(Side::Top)).map(|d| d.header.left_center() + vec2(40.0, 0.0));
+        let tab = ctx.data(|data| data.get_temp::<Rect>(Id::new(("dock_row_tab_rect", Panel::Timeline.id())))).map(|r| r.center());
         let (Some(library), Some(tab)) = (library, tab) else { panic!("drawn") };
         drag(&ctx, &mut app, tab, library);
         let Some(Place::Docked { side: Side::Right, group, .. }) = app.dock.place(Panel::Timeline) else { panic!("{:?}", app.dock.place(Panel::Timeline)) };

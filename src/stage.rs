@@ -1024,7 +1024,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             #[cfg(not(target_arch = "wasm32"))]
             for message in anicraft_engine::render::drain_composecraft_fx_errors() {
                 app.fx_panel.diagnostics.error(&message);
-                if error.is_none() { error = Some(format!("ComposeCraft FX: {message}")); }
+                if error.is_none() { error = Some(tr!("ComposeCraft FX: {message}", message = message)); }
             }
             if ms > 0.0 {
                 // Wall-clock cost of showing the whole view (tiles render in parallel, so the

@@ -2,6 +2,7 @@
 //! Each line is {"id":1,"method":"engine.execute","params":{"command":"...","params":{}}}.
 //! Responses are one JSON line. The UI thread alone touches the engine session.
 use crate::app::App;
+use crate::a11y::Named;
 use serde_json::{Value, json};
 use std::{io::{self, BufRead, BufReader, Write}, net::{TcpListener, TcpStream}, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}, thread, time::Duration};
 
@@ -37,7 +38,7 @@ impl Remote {
         self.start(ctx)
     }
     fn start(&mut self, ctx: egui::Context) -> Result<(), String> {
-        if self.port.is_some() { return Err("Already listening".into()); }
+        if self.port.is_some() { return Err(tr!("Already listening").into()); }
         let listener = TcpListener::bind(("127.0.0.1", self.chosen)).map_err(|e| e.to_string())?;
         let port = listener.local_addr().map_err(|e| e.to_string())?.port();
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
@@ -51,7 +52,7 @@ impl Remote {
                         // Windows can inherit a non-blocking accepted socket from the listener.
                         // The per-client BufReader below expects blocking reads with timeouts.
                         if let Err(error) = stream.set_nonblocking(false) {
-                            trace(&format!("accepted socket could not enter blocking mode: {error}"));
+                            trace(&format!("accepted socket could not enter blocking mode: {error}")); // i18n-exempt: English remote protocol response or diagnostic trace
                             continue;
                         }
                         let tx = tx.clone(); let ctx = ctx.clone();
@@ -80,19 +81,19 @@ impl Remote {
             let start = std::time::Instant::now();
             if is_bridge {
                 crate::freeze_diag::mark(crate::freeze_diag::Phase::BridgeBegin);
-                trace("bridge.import_svg begin on UI thread");
+                trace("bridge.import_svg begin on UI thread"); // i18n-exempt: English remote protocol response or diagnostic trace
             }
             let result: Result<Value, String> = match method {
                 "automation.status" => Ok(json!({"port":self.port, "maxRequestBytes":MAX_REQUEST_BYTES, "maxSvgBytes":MAX_SVG_BYTES, "supportsEmbeddedImages":true})),
                 "engine.execute" => {
                     match params.get("command").and_then(Value::as_str) {
                         Some(command) => app.s.execute(command, params.get("params").unwrap_or(&Value::Null)).map_err(|e| e.to_string()),
-                        None => Err("Missing command".into()),
+                        None => Err("Missing command".into()), // i18n-exempt: English remote protocol response or diagnostic trace
                     }
                 },
                 #[cfg(feature="python")]
                 "python.info" => Ok(crate::python::info()),
-                _ => Err("Unknown method".into()),
+                _ => Err("Unknown method".into()), // i18n-exempt: English remote protocol response or diagnostic trace
             };
             let answer = match result {
                 Ok(value) => json!({"id":id,"result":value}),
@@ -102,7 +103,7 @@ impl Remote {
             if is_bridge {
                 imported = true;
                 crate::freeze_diag::mark(crate::freeze_diag::Phase::BridgeDone);
-                trace(&format!("bridge.import_svg done on UI thread in {} ms", start.elapsed().as_millis()));
+                trace(&format!("bridge.import_svg done on UI thread in {} ms", start.elapsed().as_millis())); // i18n-exempt: English remote protocol response or diagnostic trace
                 // Process only one potentially expensive SVG/bitmap import per frame.
                 // Remaining requests are picked up on the next frame.
                 break;
@@ -122,10 +123,10 @@ fn trace(message: &str) {
 fn read_request(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     loop {
-        let available = reader.fill_buf().map_err(|error| io::Error::new(error.kind(), format!("read failed after {} bytes: {error}", line.len())))?;
+        let available = reader.fill_buf().map_err(|error| io::Error::new(error.kind(), format!("read failed after {} bytes: {error}", line.len())))?; // i18n-exempt: English remote protocol response or diagnostic trace
         if available.is_empty() {
             if line.is_empty() { return Ok(None); }
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "JSON request ended before newline"));
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "JSON request ended before newline")); // i18n-exempt: English remote protocol response or diagnostic trace
         }
         let take = available.iter().position(|c| *c == b'\n').map_or(available.len(), |index| index + 1);
         let too_large = line.len().saturating_add(take) > MAX_REQUEST_BYTES;
@@ -133,7 +134,7 @@ fn read_request(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
         let completed = available.get(take.saturating_sub(1)) == Some(&b'\n');
         reader.consume(take);
         if too_large {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "JSON request exceeds 64 MiB"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "JSON request exceeds 64 MiB")); // i18n-exempt: English remote protocol response or diagnostic trace
         }
         if completed { return Ok(Some(line)); }
     }
@@ -144,25 +145,25 @@ fn client(mut stream: TcpStream, tx: mpsc::SyncSender<Request>, ctx: egui::Conte
     let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
     let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "unknown".into());
-    trace(&format!("accepted {peer}"));
-    let cloned = match stream.try_clone() { Ok(c) => c, Err(error) => { trace(&format!("clone failed {peer}: {error}")); return } };
+    trace(&format!("accepted {peer}")); // i18n-exempt: English remote protocol response or diagnostic trace
+    let cloned = match stream.try_clone() { Ok(c) => c, Err(error) => { trace(&format!("clone failed {peer}: {error}")); return } }; // i18n-exempt: English remote protocol response or diagnostic trace
     let mut reader = BufReader::new(cloned);
     loop {
         let line = match read_request(&mut reader) {
             Ok(Some(line)) => line,
-            Ok(None) => { trace(&format!("closed by peer {peer}")); return },
+            Ok(None) => { trace(&format!("closed by peer {peer}")); return }, // i18n-exempt: English remote protocol response or diagnostic trace
             Err(error) => {
-                trace(&format!("read error {peer}: {error}"));
+                trace(&format!("read error {peer}: {error}")); // i18n-exempt: English remote protocol response or diagnostic trace
                 let answer = json!({"id":null,"error":{"message":error.to_string()}});
                 let _ = writeln!(stream, "{answer}");
                 return;
             }
         };
-        trace(&format!("received {peer}: {} bytes", line.len()));
+        trace(&format!("received {peer}: {} bytes", line.len())); // i18n-exempt: English remote protocol response or diagnostic trace
         let request: Value = match serde_json::from_slice(&line) {
             Ok(v) => v,
             Err(error) => {
-                trace(&format!("invalid JSON {peer}: {error}"));
+                trace(&format!("invalid JSON {peer}: {error}")); // i18n-exempt: English remote protocol response or diagnostic trace
                 let answer = json!({"id":null,"error":{"message":format!("Invalid JSON request: {error}")}});
                 let _ = writeln!(stream, "{answer}");
                 return;
@@ -178,18 +179,18 @@ fn client(mut stream: TcpStream, tx: mpsc::SyncSender<Request>, ctx: egui::Conte
                 "result":{"port":port,"maxRequestBytes":MAX_REQUEST_BYTES,
                 "maxSvgBytes":MAX_SVG_BYTES,"supportsEmbeddedImages":true}});
             if let Err(error) = writeln!(stream, "{answer}") {
-                trace(&format!("status response failed {peer}: {error}"));
+                trace(&format!("status response failed {peer}: {error}")); // i18n-exempt: English remote protocol response or diagnostic trace
                 return;
             }
-            trace(&format!("status response {peer}"));
+            trace(&format!("status response {peer}")); // i18n-exempt: English remote protocol response or diagnostic trace
             continue;
         }
         let command = request.get("params").and_then(|v| v.get("command")).and_then(Value::as_str).unwrap_or("?").to_owned();
-        trace(&format!("enqueue {peer} method={method} command={command}"));
+        trace(&format!("enqueue {peer} method={method} command={command}")); // i18n-exempt: English remote protocol response or diagnostic trace
         let request_id = request.get("id").cloned().unwrap_or(Value::Null);
         let (reply, rx) = mpsc::sync_channel(1);
         if tx.try_send(Request {value:request, reply}).is_err() {
-            trace(&format!("queue full {peer}"));
+            trace(&format!("queue full {peer}")); // i18n-exempt: English remote protocol response or diagnostic trace
             let answer = json!({"id":request_id,"error":{"message":"AniCraft command queue is busy"}});
             let _ = writeln!(stream, "{answer}");
             return;
@@ -198,27 +199,27 @@ fn client(mut stream: TcpStream, tx: mpsc::SyncSender<Request>, ctx: egui::Conte
         let answer = match rx.recv_timeout(Duration::from_secs(120)) {
             Ok(answer) => answer,
             Err(error) => {
-                trace(&format!("response timeout {peer} command={command}: {error}"));
+                trace(&format!("response timeout {peer} command={command}: {error}")); // i18n-exempt: English remote protocol response or diagnostic trace
                 json!({"id":request_id,"error":{"message":"AniCraft timed out while executing the command"}})
             }
         };
-        trace(&format!("response {peer} command={command} error={}", answer.get("error").is_some()));
+        trace(&format!("response {peer} command={command} error={}", answer.get("error").is_some())); // i18n-exempt: English remote protocol response or diagnostic trace
         if let Err(error) = writeln!(stream, "{answer}") {
-            trace(&format!("write error {peer}: {error}"));
+            trace(&format!("write error {peer}: {error}")); // i18n-exempt: English remote protocol response or diagnostic trace
             return;
         }
     }
 }
 pub(crate) fn button(app: &mut App, ui: &mut egui::Ui) {
-    let label = app.remote.port.map_or_else(|| "API off".to_owned(), |p| format!("API :{p}"));
+    let label = app.remote.port.map_or_else(|| tr!("API off").to_owned(), |p| tr!("API :{port}", port = p));
     ui.menu_button(label, |ui| {
-        ui.label("Automation · localhost JSON TCP");
+        ui.label(tr!("Automation · localhost JSON TCP"));
         if let Some(p) = app.remote.port {
             ui.label(format!("127.0.0.1:{p}"));
-            if ui.button("Disable access").clicked() { app.remote.stop(); ui.close(); }
+            if ui.button(tr!("Disable access")).clicked() { app.remote.stop(); ui.close(); }
         } else {
-            ui.add(egui::DragValue::new(&mut app.remote.chosen).range(1..=65535).prefix("Port "));
-            if ui.button("Enable access").clicked() {
+            ui.add(egui::DragValue::new(&mut app.remote.chosen).range(1..=65535).prefix(tr!("Port "))).named(tr!("API port"));
+            if ui.button(tr!("Enable access")).clicked() {
                 if let Err(e) = app.remote.start(ui.ctx().clone()) { app.remote.error = e; }
                 else { app.remote.error.clear(); }
             }

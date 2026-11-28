@@ -81,7 +81,7 @@ impl Panel {
             Panel::Actions => tr_noop!("Actions"),
             Panel::Output => tr_noop!("Output"),
             Panel::Swatches => tr_noop!("Swatches"),
-            Panel::PythonConsole => "Python Console",
+            Panel::PythonConsole => tr_noop!("Python Console"),
             Panel::Tools => tr_noop!("Tools"),
         }
     }

@@ -83,19 +83,19 @@ pub fn valid_spline(value: &serde_json::Value) -> bool {
 
 fn read_package(manifest_path: &Path) -> Result<FxPackage, String> {
     let bytes = std::fs::read(manifest_path).map_err(|e| e.to_string())?;
-    if bytes.len() > 65_536 { return Err("manifest exceeds 64 KiB".to_string()); }
+    if bytes.len() > 65_536 { return Err(tr!("manifest exceeds 64 KiB").to_string()); }
     let manifest: FxManifest = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
     if manifest.id.is_empty() || manifest.id.len() > 128 || manifest.name.is_empty() || manifest.name.len() > 128
         || manifest.parameters.len() > 64 || !safe_shader_name(&manifest.shader)
         || !manifest.parameters.iter().all(valid_param)
         || manifest.parameters.iter().map(|p| p.name.as_str()).collect::<BTreeSet<_>>().len() != manifest.parameters.len()
-    { return Err("invalid metadata, parameter or shader filename".to_string()); }
-    let dir = manifest_path.parent().ok_or("manifest has no parent")?;
+    { return Err(tr!("invalid metadata, parameter or shader filename").to_string()); }
+    let dir = manifest_path.parent().ok_or(tr!("manifest has no parent"))?;
     let source = dir.join(&manifest.shader);
     let metadata = std::fs::metadata(&source).map_err(|e| e.to_string())?;
-    if !metadata.is_file() || metadata.len() > MAX_SHADER_BYTES { return Err("WGSL file missing or over 1 MiB".to_string()); }
+    if !metadata.is_file() || metadata.len() > MAX_SHADER_BYTES { return Err(tr!("WGSL file missing or over 1 MiB").to_string()); }
     if source.canonicalize().ok().zip(dir.canonicalize().ok()).is_none_or(|(file, folder)| !file.starts_with(folder)) {
-        return Err("shader must stay in its package directory".to_string());
+        return Err(tr!("shader must stay in its package directory").to_string());
     }
     Ok(FxPackage { manifest, path: manifest_path.to_path_buf(), source })
 }
@@ -112,11 +112,11 @@ pub fn scan() -> (Vec<FxPackage>, Vec<String>) {
             for entry in items.flatten() {
                 let path = entry.path();
                 if !path.file_name().is_some_and(|n| n.to_string_lossy().ends_with(".gpufx.json")) { continue; }
-                if packages.len() >= MAX_PACKAGES { errors.push("GPU FX package limit reached".to_string()); return (packages, errors); }
+                if packages.len() >= MAX_PACKAGES { errors.push(tr!("GPU FX package limit reached").to_string()); return (packages, errors); }
                 match read_package(&path) {
                     Ok(package) if packages.iter().any(|p: &FxPackage| p.manifest.id == package.manifest.id && p.source.canonicalize().ok() == package.source.canonicalize().ok()) => {},
                     Ok(package) if ids.insert(package.manifest.id.clone()) => packages.push(package),
-                    Ok(_) => errors.push(format!("{}: duplicate FX id", path.display())),
+                    Ok(_) => errors.push(tr!("{path}: duplicate FX id", path = path.display())),
                     Err(reason) => errors.push(format!("{}: {reason}", path.display())),
                 }
             }
@@ -136,7 +136,7 @@ pub fn catalog_menu(ui: &mut egui::Ui) {
     let (packages, errors) = scan();
     if packages.is_empty() { ui.label(tr!("No WGSL packages discovered")); }
     for item in packages {
-        ui.collapsing(&item.manifest.name, |ui| {
+        crate::theme::section_closed(ui, &item.manifest.id, crate::theme::Section::Rule, &item.manifest.name, None, |ui| {
             ui.label(format!("ID: {}", item.manifest.id));
             ui.label(item.source.display().to_string());
             ui.label(item.path.display().to_string());

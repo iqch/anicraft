@@ -47,7 +47,7 @@ pub fn missing_at(app: &App, layer: LayerId, element: ElementId) -> bool {
 
 fn picked_file(dst: &mut String, app: &App) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(p) = rfd::FileDialog::new().add_filter("AniCraft", &["anicraft"]).pick_file() {
+    if let Some(p) = crate::platform::native_file_dialog(|| rfd::FileDialog::new().add_filter("AniCraft", &["anicraft"]).pick_file()) {
         let parent = app.s.path.as_ref().and_then(|p| p.parent());
         *dst = parent.and_then(|base| p.strip_prefix(base).ok()).unwrap_or(p.as_path()).display().to_string();
         return true;
@@ -145,7 +145,7 @@ impl ReferencesEditor {
             .selected_text(selected_text).show_ui(ui, |ui| {
                 for (kind, source) in &choices {
                     let selected = self.selection.as_ref().is_some_and(|(k, ns)| k == kind && ns == &source.namespace);
-                    let status = if source.enabled { "" } else { " (disabled)" };
+                    let status = if source.enabled { String::new() } else { format!(" {}", tr!("(disabled)")) };
                     if ui.selectable_label(selected, format!("{}  {}{status} — {}", kind.mark(), source.namespace, source.path)).clicked() {
                         self.choose(*kind, &source.namespace, &source.path);
                     }
@@ -200,7 +200,7 @@ impl ReferencesEditor {
                         self.rebuild_catalog(app);
                     }
                 }
-                ui.label(text(Type::Caption, format!("{} symbols · {} scenes · {} folders", source.symbols.len(), source.scenes.len(), source.folders.len())));
+                ui.label(text(Type::Caption, tr!("{symbols} · {scenes} · {folders}", symbols = trn!("{n} symbol", "{n} symbols", source.symbols.len()), scenes = trn!("{n} scene", "{n} scenes", source.scenes.len()), folders = trn!("{n} folder", "{n} folders", source.folders.len()))));
                 ui.horizontal_wrapped(|ui| {
                     if ui.button(tr!("Apply namespace and path")).clicked() {
                         if app.run("reference.update", json!({"kind":kind.key(),"namespace":old_namespace,"new_namespace":self.edit_namespace,"path":self.edit_path})).is_some() {

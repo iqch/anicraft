@@ -185,7 +185,7 @@ fn run(attempt: startup::Attempt, file: Option<&Path>, shot: Option<PathBuf>, op
             let mut a = app::App::new(cc, session, shot);
             if let Some(port) = control {
                 if let Err(error) = a.remote.activate(port, cc.egui_ctx.clone()) {
-                    a.status_err(format!("API Control could not start on 127.0.0.1:{port}: {error}"));
+                    a.status_err(tr!("API Control could not start on 127.0.0.1:{port}: {error}", port = port, error = error));
                 }
             }
             if let Some(s) = a.shot.as_mut() {
@@ -245,7 +245,7 @@ enum Print {
 #[cfg(not(target_arch = "wasm32"))]
 fn control_port(value: &str) -> Result<u16, String> {
     value.parse::<u16>().ok().filter(|p| *p != 0)
-        .ok_or_else(|| format!("--control needs a port number from 1 to 65535, not `{value}`"))
+        .ok_or_else(|| format!("--control needs a port number from 1 to 65535, not `{value}`")) // i18n-exempt: English CLI argument error
 }
 
 /// Reads the arguments (without the program name). `Err` is the message for a bad one.
@@ -259,12 +259,12 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--open" => out.open = args.next(),
             "--renderer" => out.renderer = args.next(),
             "--control" => {
-                if out.control.is_some() { return Err("--control given twice".into()); }
-                let value = args.next().ok_or("--control needs a port number from 1 to 65535")?;
+                if out.control.is_some() { return Err("--control given twice".into()); } // i18n-exempt: English CLI argument error
+                let value = args.next().ok_or("--control needs a port number from 1 to 65535")?; // i18n-exempt: English CLI argument error
                 out.control = Some(control_port(&value)?);
             },
             other if other.starts_with("--control=") => {
-                if out.control.is_some() { return Err("--control given twice".into()); }
+                if out.control.is_some() { return Err("--control given twice".into()); } // i18n-exempt: English CLI argument error
                 out.control = Some(control_port(&other["--control=".len()..])?);
             },
             "--shot-width" => match args.next().and_then(|s| s.parse::<u32>().ok()) {

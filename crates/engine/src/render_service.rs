@@ -362,6 +362,15 @@ fn sample_fixed_fx(stage: &Pixmap, point: Vec2) -> [f32; 4] {
         || point.x < 0.0 || point.y < 0.0 || point.x >= stage.width as f32 || point.y >= stage.height as f32 {
         return [0.0; 4];
     }
+    // Native pixel cells define the support of the completed Stage raster.
+    // Do not let the presentation filter resurrect pixels in transparent cells
+    // (e.g. the first pixel immediately outside a hard ComposeCraft Crop).
+    // Keep bilinear premultiplied filtering inside that support.
+    let cell_x = point.x.floor() as usize;
+    let cell_y = point.y.floor() as usize;
+    if stage.data[cell_y * stage.width as usize + cell_x][3] <= 0.0 {
+        return [0.0; 4];
+    }
     // Pixel centres in Stage space are (x + 0.5, y + 0.5). Interpolate
     // premultiplied RGBA; interpolating straight-alpha colours causes halos.
     let sx = (point.x - 0.5).clamp(0.0, stage.width.saturating_sub(1) as f32);
@@ -949,7 +958,7 @@ mod tests {
         let first = job(&doc, 1, 0);
         let mut alternate_view = first.view;
         alternate_view.transform = Affine::translate(1.0, 0.0);
-        let same_stage = make_job(1, &doc, 0, &alternate_view, None);
+        let same_stage = make_job(1, &doc, 0, alternate_view, None);
         let old = job(&doc, 2, 0);
         let latest = job(&doc, 3, 0);
         let future = job(&doc, 4, 1);
@@ -1001,6 +1010,8 @@ mod tests {
         assert!(image.error.is_none(), "Stage may display the unfiltered preview: {:?}", image.error);
         assert_eq!(image.rgba_premul, expected.rgba_premul, "unrelated keyed shapes must survive an invalid effect");
         assert!(image.fallback.as_deref().is_some_and(|message| message.starts_with("ComposeCraft FX error:")));
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(matches!(anicraft_render::render_frame(&with_fx, 9, 0.25), Err(anicraft_render::RenderError::Composition(_))), "export must not silently omit a failed effect");
     }
 
     /// The composition's Crop coordinates are native Stage pixels. A 4px-wide
@@ -1058,6 +1069,16 @@ mod tests {
         let zoomed_image = render_job(&make_job(101, &doc, 1, zoomed_right, None));
         assert!(zoomed_image.error.is_none());
         assert!(zoomed_image.rgba_premul.chunks_exact(4).all(|pixel| pixel[3] == 0), "zooming cannot change Crop output bounds");
+    }
+
+    #[test]
+    fn fixed_stage_sampling_respects_native_transparent_cells() {
+        let mut stage = Pixmap::new(3, 1).expect("small test raster");
+        stage.data = vec![[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0; 4]];
+        assert_eq!(sample_fixed_fx(&stage, Vec2::new(1.0, 0.5)), [0.5, 0.5, 0.0, 1.0], "interior filtering remains bilinear");
+        assert_eq!(sample_fixed_fx(&stage, Vec2::new(2.0, 0.5)), [0.0; 4], "native crop edge");
+        assert_eq!(sample_fixed_fx(&stage, Vec2::new(2.25, 0.5)), [0.0; 4], "no alpha outside native support");
+        assert!(sample_fixed_fx(&stage, Vec2::new(1.75, 0.5))[3] > 0.0);
     }
 
     #[test]

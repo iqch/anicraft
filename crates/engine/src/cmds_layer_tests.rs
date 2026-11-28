@@ -154,7 +154,15 @@ fn layer_properties_set_everything_as_one_step_or_nothing() {
     let (mut s, top, bottom) = two_walks();
     let undo = s.history.undo_len();
     let r = run(&mut s, "layer.set_properties", json!({"layer": bottom.0, "name": "Sky", "color": "#123456", "outline": true, "height": 200, "locked": true, "visible": false, "onion": false, "type": "guide", "pre_visibility": "hold", "post_visibility": "off"}));
-    assert_eq!(r, json!({"layer": bottom.0, "name": "Sky", "type": "guide", "mask": null, "color": "#123456", "outline": true, "height": 200, "visible": false, "locked": true, "onion": false, "pre_visibility": "hold", "post_visibility": "off"}));
+    assert_eq!(r, json!({
+        "layer": bottom.0, "name": "Sky", "type": "guide", "mask": null,
+        "color": "#123456", "outline": true, "height": 200, "visible": false,
+        "locked": true, "onion": false, "pre_visibility": "hold", "post_visibility": "off",
+        "motion_blur": {"enabled": false, "shutter": 1.0, "samples": 8,
+            "sampling": "grid", "filter": "box", "subpixel_x": 1, "subpixel_y": 1,
+            "curve": [{"phase": 0.0, "visibility": 1.0}, {"phase": 1.0, "visibility": 1.0}]},
+        "fx_stack": []
+    }));
     assert_eq!(s.history.undo_len(), undo + 1, "one undo step");
     assert_eq!(run(&mut s, "layer.properties", json!({"layer": bottom.0})), r);
     // The same type again changes nothing (a masked layer stays masked by the same mask).
@@ -346,4 +354,14 @@ fn layer_fx_stack_is_ordered_undoable_and_validated() {
     let encoded = serde_json::to_value(&s.doc).unwrap();
     let decoded: anicraft_doc::Document = serde_json::from_value(encoded).unwrap();
     assert_eq!(decoded.timeline(0).layers[0].fx_stack.len(), 2);
+    assert!(decoded.timeline(0).layers[0].fx_stack[0].enabled);
+    assert!(!decoded.timeline(0).layers[0].fx_stack[1].enabled);
+    // Omitted defaults remain accepted, but the command response is explicit.
+    let result = run(&mut s, "layer.set_properties", json!({"fx_stack": [
+        {"instance_id": 3, "package": "tint"}
+    ]}));
+    assert_eq!(result["fx_stack"], json!([
+        {"instance_id": 3, "package": "tint", "enabled": true, "parameters": {}}
+    ]));
+    assert_eq!(run(&mut s, "layer.properties", json!({})), result);
 }

@@ -5,7 +5,7 @@ use egui::{self, Color32, DragValue, Id, Pos2, Rect, Sense, Stroke, StrokeKind, 
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
-const RGBA_NAMES: [&str; 4] = ["Red", "Green", "Blue", "Alpha"];
+const RGBA_NAMES: [&str; 4] = ["Red", "Green", "Blue", "Alpha"]; // i18n-exempt: serialized FX parameter keys
 const RGBA_COLORS: [Color32; 4] = [
     Color32::from_rgb(242, 82, 89),
     Color32::from_rgb(89, 212, 115),
@@ -79,7 +79,7 @@ fn canvas(ui: &mut egui::Ui, key: Id, curve: &mut FxCurve, overlays: &[(FxCurve,
     }
     response.on_hover_text(tr!("Double-click to insert a control vertex without changing the spline; right-click a control vertex to remove it"));
     ui.horizontal_wrapped(|ui| {
-        ui.label(format!("Point {} / {} · degree {}", selected + 1, curve.points.len(), curve.degree));
+        ui.label(tr!("Point {point} / {count} · degree {degree}", point = selected + 1, count = curve.points.len(), degree = curve.degree));
         let edge = selected == 0 || selected + 1 == curve.points.len();
         let lo = if edge { curve.points[selected][0] } else { curve.points[selected - 1][0] + 0.0001 };
         let hi = if edge { curve.points[selected][0] } else { curve.points[selected + 1][0] - 0.0001 };
@@ -126,7 +126,7 @@ pub fn edit_rgba(ui: &mut egui::Ui, instance: u64, values: &mut BTreeMap<String,
     ui.horizontal(|ui| {
         ui.label(tr!("Channel"));
         let colors = [Color32::WHITE, RGBA_COLORS[0], RGBA_COLORS[1], RGBA_COLORS[2], RGBA_COLORS[3]];
-        let names = ["RGB linked", "Red", "Green", "Blue", "Alpha"];
+        let names = [tr!("RGB linked"), tr!("Red"), tr!("Green"), tr!("Blue"), tr!("Alpha")];
         for (i, &color) in colors.iter().enumerate() {
             let response = ui.add(egui::Button::new("  ").fill(color).min_size(Vec2::new(24.0, 24.0))).on_hover_text(names[i]);
             if response.clicked() {

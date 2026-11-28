@@ -136,6 +136,41 @@ mod tests {
     }
 
     #[test]
+    fn publish_command_plan_uses_same_source_for_confirmation_and_execution() {
+        use anicraft_doc::publish::PublishFormat;
+        let mut d = anicraft_doc::sample::demo();
+        let path = Some(Path::new("edit.anicraft"));
+        let params = json!({"source":"sequence", "formats":["png", "svg", "apng", "webp", "sprite_sheet", "png_sequence", "lottie", "audio"]});
+        assert!(crate::publish::plan_from_params(&d, path, &params).is_err());
+        d.sequence.clips.push(SequenceClip { id: 9004, name: "edit".into(), source: SceneSource::Local { scene: 0 }, track: 0, start: 48, length: 12, source_in: 0.0, source_out: 12.0, speed: 1.0, retime: Vec::new(), opacity: 1.0 });
+        let profile = std::sync::Arc::make_mut(&mut d.publish);
+        profile.png.frame = 100;
+        profile.svg.frame = 100;
+        let steps = crate::publish::plan_from_params(&d, path, &params).unwrap();
+        assert_eq!(steps.len(), 8);
+        for step in &steps {
+            assert_eq!(step.params["source"], "sequence");
+            match step.format {
+                PublishFormat::Png | PublishFormat::Svg => {
+                    assert_eq!(step.params["frame"], 59);
+                    assert_eq!(step.scene, 0);
+                    assert_eq!(step.frames, 1);
+                }
+                PublishFormat::Apng | PublishFormat::Webp | PublishFormat::SpriteSheet | PublishFormat::PngSequence => {
+                    assert_eq!(step.frames, 60);
+                    assert!(step.skip.is_none());
+                }
+                PublishFormat::Lottie | PublishFormat::Audio => assert!(step.skip.is_some()),
+                _ => panic!("unexpected format"),
+            }
+        }
+        assert!(crate::publish::plan_from_params(&d, path, &json!({"source": 7})).is_err());
+        let movie = crate::publish::plan_from_params(&d, path, &json!({"formats":["gif"]})).unwrap();
+        assert!(movie[0].params.get("source").is_none());
+        assert_eq!(movie[0].frames, u64::from(d.frame_count()));
+    }
+
+    #[test]
     fn unresolved_external_shot_fails_instead_of_exporting_empty_frame() {
         let mut d = anicraft_doc::sample::demo();
         d.sequence.clips.push(SequenceClip { id: 9002, name: "missing".into(), source: SceneSource::Referenced { namespace: "lost".into(), scene: "shot".into() }, track: 0, start: 0, length: 3, source_in: 0.0, source_out: 3.0, speed: 1.0, retime: Vec::new(), opacity: 1.0 });

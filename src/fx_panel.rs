@@ -30,7 +30,7 @@ impl FxDiagnostics {
         let start = *self.started.get_or_insert_with(Instant::now);
         let elapsed = start.elapsed().as_secs_f64();
         if self.entries.len() == Self::LIMIT { self.entries.pop_front(); }
-        self.entries.push_back(format!("[+{elapsed:09.3}s] {severity} {}", message.as_ref()));
+        self.entries.push_back(format!("[+{elapsed:09.3}s] {severity} {}", message.as_ref())); // i18n-exempt: English diagnostic report for bug reports
         if severity == "ERROR" { self.errors = self.errors.saturating_add(1); }
     }
 
@@ -44,12 +44,12 @@ impl FxDiagnostics {
         if self.capture_paused { return; }
         let problem = image.error.as_deref().or_else(|| image.fallback.as_deref().filter(|why| why.starts_with("ComposeCraft FX error:")));
         let status = if problem.is_some() { "ERROR" } else { "OK" };
-        let reason = problem.unwrap_or("embedded CPU graph finished");
+        let reason = problem.unwrap_or("embedded CPU graph finished"); // i18n-exempt: English diagnostic report for bug reports
         let signature = format!("{revision}:{scene}:{frame}:{layers}:{status}:{reason}");
         if self.last_stage_signature.as_deref() == Some(signature.as_str()) { return; }
         self.last_stage_signature = Some(signature);
         let (sampled, nonzero_alpha, nonzero_rgb) = sample_rgba8(&image.rgba_premul);
-        let message = format!("Stage scene={} frame={} picture_key={} FX=[{}] tile={}x{} time={:.2}ms renderer={} result={} sampled_rgba8={} alpha_nonzero={} rgb_nonzero={} native_gpu={} fallback={} error={}",
+        let message = format!("Stage scene={} frame={} picture_key={} FX=[{}] tile={}x{} time={:.2}ms renderer={} result={} sampled_rgba8={} alpha_nonzero={} rgb_nonzero={} native_gpu={} fallback={} error={}", // i18n-exempt: English diagnostic report for bug reports
             scene + 1, frame + 1, revision, layers, image.width, image.height, image.ms,
             if image.gpu { "GPU" } else { "CPU" }, status, sampled, nonzero_alpha, nonzero_rgb, image.native.is_some(),
             image.fallback.as_deref().unwrap_or("none"), image.error.as_deref().unwrap_or("none"));
@@ -64,7 +64,7 @@ impl FxDiagnostics {
     }
 
     fn report(&self) -> String {
-        format!("AniCraft source revision: {}\nEmbedded ComposeCraft runtime: {}\n{}\n{}", crate::app::SOURCE_REVISION, crate::app::COMPOSECRAFT_RUNTIME_REVISION, compositor_pool_status(), self.entries.iter().cloned().collect::<Vec<_>>().join("\n"))
+        format!("AniCraft source revision: {}\nEmbedded ComposeCraft runtime: {}\n{}\n{}", crate::app::SOURCE_REVISION, crate::app::COMPOSECRAFT_RUNTIME_REVISION, compositor_pool_status(), self.entries.iter().cloned().collect::<Vec<_>>().join("\n")) // i18n-exempt: English diagnostic report for bug reports
     }
 }
 
@@ -72,10 +72,10 @@ fn compositor_pool_status() -> String {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let stats = anicraft_engine::render::composecraft_scheduler_stats();
-        format!("ROI pool: active={} / {} peak={} in-flight={} reserved={} bytes; CORE-R18 embedded default=4", stats.active, stats.capacity, stats.peak, stats.in_flight, stats.reserved_pixel_bytes)
+        format!("ROI pool: active={} / {} peak={} in-flight={} reserved={} bytes; CORE-R18 embedded default=4", stats.active, stats.capacity, stats.peak, stats.in_flight, stats.reserved_pixel_bytes) // i18n-exempt: English diagnostic report for bug reports
     }
     #[cfg(target_arch = "wasm32")]
-    { "ROI pool: native runtime unavailable".to_owned() }
+    { "ROI pool: native runtime unavailable".to_owned() } // i18n-exempt: English diagnostic report for bug reports
 }
 
 /// A deterministic, bounded sample rather than an O(whole-frame) scan per tile.
@@ -134,6 +134,19 @@ pub fn open(app: &mut App) {
 #[derive(Clone, Copy)]
 enum RowAction { Up, Down, Remove }
 
+// Bundled packages are application UI. Third-party package names remain author data.
+fn package_label(manifest: &gpu_fx::FxManifest) -> &str {
+    match manifest.id.as_str() {
+        "anicraft.builtin.blur" => tr!("Blur"),
+        "anicraft.builtin.curve_correct" => tr!("Curve Correct"),
+        "anicraft.builtin.environment_mapping" => tr!("Environment Mapping"),
+        "anicraft.builtin.shadow" => tr!("Shadow"),
+        "anicraft.builtin.tint" => tr!("Tint"),
+        "anicraft.example.tint" => tr!("Tint Example (template only)"),
+        _ => &manifest.name,
+    }
+}
+
 fn add_fx(stack: &mut Vec<LayerFx>, package: &FxPackage) -> bool {
 	if stack.len() >= MAX_LAYER_FX { return false; }
 	let id = stack.iter().map(|entry| entry.instance_id).max().unwrap_or(0).saturating_add(1);
@@ -152,7 +165,7 @@ fn parameter(ui: &mut egui::Ui, entry: &mut LayerFx, descriptor: &Parameter, bit
             ui.label(&descriptor.name);
             #[cfg(not(target_arch = "wasm32"))]
             if ui.small_button("…").on_hover_text(tr!("Choose environment image file")).clicked() {
-                if let Some(chosen) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "exr"]).pick_file() {
+                if let Some(chosen) = crate::platform::native_file_dialog(|| rfd::FileDialog::new().add_filter(tr!("Images"), &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "exr"]).pick_file()) {
                     path = chosen.to_string_lossy().into_owned(); changed = true;
                 }
             }
@@ -192,7 +205,7 @@ fn parameter(ui: &mut egui::Ui, entry: &mut LayerFx, descriptor: &Parameter, bit
                     for (i, value) in a.iter().take(4).enumerate() { rgba[i] = value.as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32; }
                 }
                 let mut rgba8 = rgba.map(|n| (n.clamp(0.0, 1.0) * 255.0).round() as u8);
-                if crate::colour::button_alpha(ui, &mut rgba8).on_hover_text("Edit FX color and alpha").changed() {
+                if crate::colour::button_alpha(ui, &mut rgba8).on_hover_text(tr!("Edit FX color and alpha")).changed() {
                     rgba = rgba8.map(|n| f32::from(n) / 255.0);
                     *item = json!(rgba);
                     changed = true;
@@ -212,15 +225,15 @@ fn parameter(ui: &mut egui::Ui, entry: &mut LayerFx, descriptor: &Parameter, bit
                 let mut path = item.as_str().unwrap_or_default().to_string();
                 changed |= ui.add(egui::TextEdit::singleline(&mut path).hint_text("File path or bitmap:<id>").desired_width(205.0)).changed();
                 #[cfg(not(target_arch = "wasm32"))]
-                if ui.small_button("…").on_hover_text("Select PNG, JPEG, BMP, TIFF or EXR").clicked() {
-                    if let Some(chosen) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "exr"]).pick_file() {
+                if ui.small_button("…").on_hover_text(tr!("Select PNG, JPEG, BMP, TIFF or EXR")).clicked() {
+                    if let Some(chosen) = crate::platform::native_file_dialog(|| rfd::FileDialog::new().add_filter(tr!("Images"), &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "exr"]).pick_file()) {
                         path = chosen.to_string_lossy().into_owned();
                         changed = true;
                     }
                 }
                 if !bitmaps.is_empty() {
                     egui::ComboBox::from_id_salt(("fx_bitmap", entry.instance_id, &descriptor.name))
-                        .selected_text("Bitmap Symbol")
+                        .selected_text(tr!("Bitmap Symbol"))
                         .show_ui(ui, |ui| {
                             for &(id, ref label) in bitmaps {
                                 changed |= ui.selectable_value(&mut path, format!("bitmap:{id}"), label).changed();
@@ -248,7 +261,7 @@ pub fn show_diagnostics(app: &mut App, ctx: &egui::Context) {
         .default_size([790.0, 410.0])
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(format!("Revision: {}", crate::app::SOURCE_REVISION));
+                ui.label(tr!("Revision: {revision}", revision = crate::app::SOURCE_REVISION));
                 ui.separator();
                 ui.label(tr!("{count} entries / {errors} errors", count = log.entries.len(), errors = log.errors));
                 let mut capture = !log.capture_paused;
@@ -274,10 +287,11 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         let previous_message = app.fx_panel.editors.message.clone();
+        let previous_error = app.fx_panel.editors.message_is_error;
         let changes = app.fx_panel.editors.poll();
         let next_message = app.fx_panel.editors.message.clone();
-        if next_message != previous_message && !next_message.is_empty() {
-            if next_message.contains("error") || next_message.contains("failed") || next_message.contains("Invalid") || next_message.contains("Cannot") || next_message.contains("exited") {
+        if (next_message != previous_message || previous_error != app.fx_panel.editors.message_is_error) && !next_message.is_empty() {
+            if app.fx_panel.editors.message_is_error {
                 app.fx_panel.diagnostics.error(&next_message);
             } else { app.fx_panel.diagnostics.event(&next_message); }
         }
@@ -286,10 +300,10 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
             let valid = app.s.doc.scenes.get(change.scene).and_then(|_| app.s.doc.timeline(change.scene).layer(anicraft_engine::doc::LayerId(change.layer))).is_some_and(|layer| layer.fx_stack.iter().any(|fx| fx.instance_id == change.instance && fx.package == anicraft_engine::doc::COMPOSECRAFT_FX_PACKAGE));
             if valid {
                 let node_count = change.script.pointer("/graph/nodes").and_then(Value::as_array).map_or(0, Vec::len);
-                app.fx_panel.diagnostics.event(format!("Editor sync: scene={} layer={} FX={} nodes={} script published", change.scene + 1, change.layer, change.instance, node_count));
+                app.fx_panel.diagnostics.event(format!("Editor sync: scene={} layer={} FX={} nodes={} script published", change.scene + 1, change.layer, change.instance, node_count)); // i18n-exempt: English diagnostic report for bug reports
                 app.run("layer.fx.script.set", json!({ "scene": change.scene, "layer": change.layer, "fx": change.instance, "script": change.script }));
             } else {
-                app.fx_panel.diagnostics.error(format!("Editor sync ignored: scene={} layer={} FX={} is no longer present", change.scene + 1, change.layer, change.instance));
+                app.fx_panel.diagnostics.error(format!("Editor sync ignored: scene={} layer={} FX={} is no longer present", change.scene + 1, change.layer, change.instance)); // i18n-exempt: English diagnostic report for bug reports
             }
         }
         // Apply incoming graph changes before checking the source snapshot revision.
@@ -333,7 +347,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 ui.colored_label(egui::Color32::YELLOW, tr!("Stage FX preview is bypassed. Turn FX on in the Timeline header."));
             } else if !drawn_on_gpu {
                 ui.label(tr!("Stage currently renders on CPU: built-in FX are supported, but custom WGSL FX need a working GPU Stage."));
-                if let Some(reason) = &fallback_reason { ui.small(format!("GPU fallback: {reason}")); }
+                if let Some(reason) = &fallback_reason { ui.small(tr!("GPU fallback: {reason}", reason = reason)); }
                 if let crate::gpu_stage::State::Failed(reason) | crate::gpu_stage::State::Stopped { why: reason, .. } = &gpu_state { ui.small(reason); }
             }
             ui.horizontal(|ui| {
@@ -357,7 +371,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                 changed = true;
                             }
                         }
-                        Err(error) => panel.editors.message = format!("Cannot create ComposeCraft FX: {error}"),
+                        Err(error) => { panel.editors.message_is_error = true; panel.editors.message = tr!("Cannot create ComposeCraft FX: {error}", error = error); },
                     }
                 }
             });
@@ -375,11 +389,11 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 let mut requested: Option<String> = None;
                 egui::ComboBox::from_id_salt("anicraft_fx_catalog_select")
                     .width(225.0)
-                    .selected_text(panel.packages.iter().find(|p| p.manifest.id == panel.selected_package).map(|p| p.manifest.name.clone()).unwrap_or_else(|| tr!("Choose FX").to_string()))
+                    .selected_text(panel.packages.iter().find(|p| p.manifest.id == panel.selected_package).map(|p| package_label(&p.manifest).to_owned()).unwrap_or_else(|| tr!("Choose FX").to_string()))
                     .show_ui(ui, |ui| {
                         for package in &panel.packages {
                             ui.horizontal(|ui| {
-                                ui.selectable_value(&mut panel.selected_package, package.manifest.id.clone(), &package.manifest.name);
+                                ui.selectable_value(&mut panel.selected_package, package.manifest.id.clone(), package_label(&package.manifest));
                                 if ui.add_enabled(stack.len() < MAX_LAYER_FX, egui::Button::new("+")).on_hover_text(tr!("Add this FX")).clicked() {
                                     requested = Some(package.manifest.id.clone());
                                     ui.close();
@@ -466,7 +480,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                     ui.push_id(uid, |ui| {
                         let entry = &mut stack[i];
                         let manifest = panel.packages.iter().find(|p| p.manifest.id == entry.package).map(|p| &p.manifest);
-                        let caption = if entry.package == anicraft_engine::doc::COMPOSECRAFT_FX_PACKAGE { "ComposeCraft Composition".to_string() } else { manifest.map_or(entry.package.as_str(), |m| m.name.as_str()).to_string() };
+                        let caption = if entry.package == anicraft_engine::doc::COMPOSECRAFT_FX_PACKAGE { tr!("ComposeCraft Composition").to_string() } else { manifest.map_or(entry.package.as_str(), package_label).to_string() };
                         let collapsed = panel.collapsed.contains(&fold_key);
                         let mut toggle = false;
                         ui.horizontal(|ui| {
@@ -572,14 +586,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     if changed { app.run("layer.set_properties", json!({"layer": layer_id.0, "fx_stack": stack})); }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((fx_id, script)) = edit_request {
-        let scene_name = app.s.doc.scenes.get(scene_id).map(|scene| scene.name.as_str()).unwrap_or("Scene");
-        let title = format!("{} / {} / ComposeCraft FX {}", scene_name, layer_name, fx_id);
+        let scene_name = app.s.doc.scenes.get(scene_id).map(|scene| scene.name.as_str()).unwrap_or(tr!("Scene"));
+        let title = tr!("{scene} / {layer} / ComposeCraft FX {id}", scene = scene_name, layer = layer_name, id = fx_id);
         let source_raster = crate::composecraft_fx::source_raster(&app.s.doc, scene_id, app.s.frame, layer_id.0, fx_id);
         let launch = source_raster.and_then(|raster| app.fx_panel.editors.launch(scene_id, layer_id.0, fx_id, doc_path, title.clone(), script, &raster));
         match launch {
-            Ok(()) => app.fx_panel.diagnostics.event(format!("Editor launch: {title}")),
+            Ok(()) => app.fx_panel.diagnostics.event(format!("Editor launch: {title}")), // i18n-exempt: English diagnostic report for bug reports
             Err(error) => {
-                app.fx_panel.diagnostics.error(format!("Editor launch: {title}: {error}"));
+                app.fx_panel.diagnostics.error(format!("Editor launch: {title}: {error}")); // i18n-exempt: English diagnostic report for bug reports
                 app.status_err(error);
             }
         }

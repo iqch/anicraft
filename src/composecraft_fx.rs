@@ -77,6 +77,7 @@ struct PendingRefresh {
 pub struct Editors {
     active: HashMap<EditorKey, Editor>,
     pub message: String,
+    pub message_is_error: bool,
     last_poll: Option<Instant>,
     pending_refresh: Option<PendingRefresh>,
 }
@@ -86,18 +87,18 @@ fn semantic(data: &Value) -> String {
 }
 
 fn editor_executable() -> Result<PathBuf, String> {
-    let path = std::env::var_os("COMPOSECRAFT_EDITOR_EXE").filter(|path| !path.is_empty()).ok_or("Set COMPOSECRAFT_EDITOR_EXE to the ComposeCraft GUI executable")?;
+    let path = std::env::var_os("COMPOSECRAFT_EDITOR_EXE").filter(|path| !path.is_empty()).ok_or_else(|| tr!("Set COMPOSECRAFT_EDITOR_EXE to the ComposeCraft GUI executable").to_owned())?;
     let path = PathBuf::from(path);
-    if !path.is_file() { return Err(format!("ComposeCraft editor not found: {}", path.display())); }
+    if !path.is_file() { return Err(tr!("ComposeCraft editor not found: {path}", path = path.display())); }
     Ok(path)
 }
 
 fn source_document(doc: &anicraft_engine::doc::Document, scene: usize, layer: u64, instance: u64) -> Result<anicraft_engine::doc::Document, String> {
-    if scene >= doc.scenes.len() { return Err("source scene no longer exists".into()); }
+    if scene >= doc.scenes.len() { return Err(tr!("source scene no longer exists").into()); }
     let mut source = doc.clone();
     let timeline = source.timeline_mut(scene);
-    let target = timeline.layer_mut(anicraft_engine::doc::LayerId(layer)).ok_or("source layer no longer exists")?;
-    let fx_position = target.fx_stack.iter().position(|effect| effect.instance_id == instance && effect.package == anicraft_engine::doc::COMPOSECRAFT_FX_PACKAGE).ok_or("source FX no longer exists")?;
+    let target = timeline.layer_mut(anicraft_engine::doc::LayerId(layer)).ok_or(tr!("source layer no longer exists"))?;
+    let fx_position = target.fx_stack.iter().position(|effect| effect.instance_id == instance && effect.package == anicraft_engine::doc::COMPOSECRAFT_FX_PACKAGE).ok_or(tr!("source FX no longer exists"))?;
     target.fx_stack.truncate(fx_position);
     let mut included = HashSet::from([anicraft_engine::doc::LayerId(layer)]);
     loop {
@@ -141,9 +142,9 @@ pub fn source_raster(doc: &anicraft_engine::doc::Document, scene: usize, local_f
     let _trace = anicraft_render::lifecycle_trace::span("ipc.source_raster");
     let source = source_document(doc, scene, layer, instance)?;
     let absolute_frame = source.scene_start(scene).saturating_add(local_frame.min(source.scenes[scene].frame_count().saturating_sub(1)));
-    let image = anicraft_render::render_frame_with_background(&source, absolute_frame, 1.0, None).map_err(|error| format!("source frame render: {error}"))?;
+    let image = anicraft_render::render_frame_with_background(&source, absolute_frame, 1.0, None).map_err(|error| tr!("source frame render: {error}", error = error))?;
     let content_bounds = pixel_bounds(image.width, image.height, image.data.iter().map(|pixel| pixel[3]));
-    let png = image.encode_png().map_err(|error| format!("source PNG encoding: {error}"))?;
+    let png = image.encode_png().map_err(|error| tr!("source PNG encoding: {error}", error = error))?;
     let float_raster = composecraft_runtime::encode_float_raster(image.width, image.height, i32::try_from(absolute_frame).unwrap_or(i32::MAX).saturating_add(1), &image.data)?;
     Ok(SourceRaster { png, float_raster, canvas: [image.width, image.height], layer_bounds: [0, 0, image.width, image.height], content_bounds })
 }
@@ -155,7 +156,8 @@ impl Editors {
         let key = (document.clone(), scene, layer, instance);
         if let Some(existing) = self.active.get_mut(&key) {
             if existing.child.try_wait().map_err(|error| error.to_string())?.is_none() {
-                self.message = format!("This FX is already being edited: {title}");
+                self.message_is_error = false;
+                self.message = tr!("This FX is already being edited: {title}", title = title);
                 return Ok(());
             }
         }
@@ -167,7 +169,7 @@ impl Editors {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos();
         let path = root.join(format!("fx-{}-{scene}-{layer}-{instance}-{stamp}.json", std::process::id()));
         let contents = serde_json::to_string_pretty(&script).map_err(|error| error.to_string())?;
-        std::fs::write(&path, &contents).map_err(|error| format!("cannot create ComposeCraft script session: {error}"))?;
+        std::fs::write(&path, &contents).map_err(|error| tr!("cannot create ComposeCraft script session: {error}", error = error))?;
         let raster_file = path.with_extension("png");
         let bounds_file = raster_file.with_extension("bounds.json");
         let request_file = path.with_extension("request");
@@ -176,14 +178,15 @@ impl Editors {
             let _ = std::fs::remove_file(raster_file.with_extension("rgba32f"));
             let _ = std::fs::remove_file(&raster_file);
             let _ = std::fs::remove_file(&bounds_file);
-            return Err(format!("cannot send initial FX raster and bounds: {error}"));
+            return Err(tr!("cannot send initial FX raster and bounds: {error}", error = error));
         }
         let process = Command::new(&executable).arg("--anicraft-effect-file").arg(&path).arg("--anicraft-effect-raster").arg(&raster_file).arg("--anicraft-effect-title").arg(&title).spawn();
         match process {
             Ok(child) => {
                 let last_semantic = semantic(&script);
                 self.active.insert(key, Editor { child, file: path, raster_file, bounds_file, request_file, scene, layer, instance, document, last_text: contents, last_semantic, pending: None, refresh_requested: false });
-                self.message = format!("Editing {title}");
+                self.message_is_error = false;
+                self.message = tr!("Editing {title}", title = title);
                 Ok(())
             }
             Err(error) => {
@@ -191,7 +194,7 @@ impl Editors {
                 let _ = std::fs::remove_file(raster_file.with_extension("rgba32f"));
                 let _ = std::fs::remove_file(raster_file);
                 let _ = std::fs::remove_file(bounds_file);
-                Err(format!("cannot start ComposeCraft: {error}"))
+                Err(tr!("cannot start ComposeCraft: {error}", error = error))
             }
         }
     }
@@ -213,10 +216,10 @@ impl Editors {
                     if let Some(editor) = self.active.get_mut(&pending.stamp.key).filter(|editor| editor.file == pending.stamp.session_file && &editor.document == current_document) {
                         if pending.stamp.is_current(&editor.file, state, local_frame, current_document) {
                             editor.refresh_requested = false;
-                            let result = received.unwrap_or_else(|_| Err("source raster worker disconnected".into()));
+                            let result = received.unwrap_or_else(|_| Err(tr!("source raster worker disconnected").into()));
                             match result.and_then(|raster| publish_refresh(editor, &raster)) {
-                                Ok(()) => messages.push(format!("FX source raster and bounds refreshed: scene={} layer={} fx={}", editor.scene + 1, editor.layer, editor.instance)),
-                                Err(error) => messages.push(format!("FX source raster refresh failed: {error}")),
+                                Ok(()) => messages.push(format!("FX source raster and bounds refreshed: scene={} layer={} fx={}", editor.scene + 1, editor.layer, editor.instance)), // i18n-exempt: English diagnostic event
+                                Err(error) => messages.push(format!("FX source raster refresh failed: {error}")), // i18n-exempt: English diagnostic event
                             }
                         } else {
                             // A changed frame or document state invalidates this
@@ -245,7 +248,7 @@ impl Editors {
                         drop(worker);
                         self.pending_refresh = Some(PendingRefresh { stamp, result: rx });
                     }
-                    Err(error) => messages.push(format!("FX source raster refresh failed: {error}")),
+                    Err(error) => messages.push(format!("FX source raster refresh failed: {error}")), // i18n-exempt: English diagnostic event
                 }
             }
         }
@@ -261,11 +264,11 @@ impl Editors {
             let _trace = anicraft_render::lifecycle_trace::span("ipc.poll_editor");
             let exited = match editor.child.try_wait() {
                 Ok(Some(status)) => {
-                    if !status.success() { self.message = format!("ComposeCraft FX editor exited with status {status}"); }
+                    if !status.success() { self.message_is_error = true; self.message = tr!("ComposeCraft FX editor exited with status {status}", status = status); }
                     true
                 },
                 Ok(None) => false,
-                Err(error) => { self.message = format!("ComposeCraft session: {error}"); true },
+                Err(error) => { self.message_is_error = true; self.message = tr!("ComposeCraft session: {error}", error = error); true },
             };
             if std::fs::metadata(&editor.file).is_ok_and(|meta| meta.len() <= 8 * 1024 * 1024) {
                 match std::fs::read_to_string(&editor.file) {
@@ -282,12 +285,12 @@ impl Editors {
                                         editor.pending = None;
                                     }
                                 }
-                                Err(error) => self.message = format!("Invalid ComposeCraft FX graph: {error}"),
+                                Err(error) => { self.message_is_error = true; self.message = tr!("Invalid ComposeCraft FX graph: {error}", error = error); },
                             }
-                        } else { self.message = "ComposeCraft FX file contains invalid JSON".into(); }
+                        } else { self.message_is_error = true; self.message = tr!("ComposeCraft FX file contains invalid JSON").into(); }
                     }
                     Ok(_) => {},
-                    Err(error) => self.message = format!("Cannot read ComposeCraft FX changes: {error}"),
+                    Err(error) => { self.message_is_error = true; self.message = tr!("Cannot read ComposeCraft FX changes: {error}", error = error); },
                 }
             }
             if exited {
@@ -338,7 +341,7 @@ impl Editors {
             if !matches!(editor.child.try_wait(), Ok(Some(_))) {
                 let _trace = anicraft_render::lifecycle_trace::span("shutdown.editor.kill");
                 if let Err(error) = editor.child.kill() {
-                    anicraft_render::lifecycle_trace::event(&format!("editor kill failed: {error}"));
+                    anicraft_render::lifecycle_trace::event(&format!("editor kill failed: {error}")); // i18n-exempt: English lifecycle trace
                 }
             }
         }
@@ -354,7 +357,7 @@ impl Editors {
             };
             if !exited {
                 // An unconfirmed child may still need its session files. Keep them.
-                anicraft_render::lifecycle_trace::event(&format!("editor pid={} not reaped; session files retained", editor.child.id()));
+                anicraft_render::lifecycle_trace::event(&format!("editor pid={} not reaped; session files retained", editor.child.id())); // i18n-exempt: English lifecycle trace
                 continue;
             }
             let _ = std::fs::remove_file(editor.file);

@@ -9,7 +9,6 @@ use crate::icons::Icon;
 use crate::theme::{text, Type, T};
 use anicraft_engine::doc::{Document, LayerId};
 use egui::{self, Color32, Key, Modifiers, PointerButton, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
-use std::path::PathBuf;
 
 pub struct ReferenceSceneView {
     pub namespace: String,
@@ -17,7 +16,6 @@ pub struct ReferenceSceneView {
     pub document: Document,
     pub scene_index: usize,
     pub frame: u32,
-    pub host_path: Option<PathBuf>,
     /// Separate document state for the normal Timeline renderer; never the host's Session.
     timeline_session: Option<anicraft_engine::Session>,
     pub zoom: f32,
@@ -32,13 +30,13 @@ pub struct ReferenceSceneView {
 }
 
 impl ReferenceSceneView {
-    fn new(namespace: &str, scene: &str, document: Document, scene_index: usize, host_path: Option<PathBuf>) -> Self {
+    fn new(namespace: &str, scene: &str, document: Document, scene_index: usize) -> Self {
         let mut timeline_session = anicraft_engine::Session::new(document.clone());
         timeline_session.scene = scene_index;
         timeline_session.layer = timeline_session.doc.timeline(scene_index).layers.first().map_or(LayerId(0), |layer| layer.id);
         Self {
             namespace: namespace.to_owned(), scene: scene.to_owned(), document, scene_index,
-            frame: 0, host_path, timeline_session: Some(timeline_session),
+            frame: 0, timeline_session: Some(timeline_session),
             zoom: 1.0, pan: egui::Vec2::ZERO, fit: true, fitted: None,
             rendered: None, playing: false, last_tick: None, frame_fraction: 0.0,
             collapsed: Default::default(),
@@ -75,7 +73,7 @@ pub fn select_external(app: &mut App, namespace: &str, scene: &str) {
         return;
     };
     if !source.enabled {
-        app.reference_scene = Some(ReferenceSceneView::new(namespace, scene, Document::default(), 0, app.s.path.clone()));
+        app.reference_scene = Some(ReferenceSceneView::new(namespace, scene, Document::default(), 0));
         app.playing = false;
         app.frame_sel = None;
         app.show_panel(Panel::Timeline);
@@ -111,7 +109,7 @@ pub fn select_external(app: &mut App, namespace: &str, scene: &str) {
         &mut std::sync::Arc::make_mut(&mut doc.scenes[index]).timeline,
         &app.s.doc.references.scene_motion_blur, namespace, scene,
     );
-    app.reference_scene = Some(ReferenceSceneView::new(namespace, scene, doc, index, app.s.path.clone()));
+    app.reference_scene = Some(ReferenceSceneView::new(namespace, scene, doc, index));
     app.playing = false;
     app.frame_sel = None;
     app.tl_scroll = 0.0;
@@ -165,16 +163,17 @@ fn scene_dropdown_impl(app: &mut App, ui: &mut egui::Ui, salt: &str, width: Opti
         let external = app.s.doc.references.scenes.iter().map(|source| (source.namespace.clone(), source.scenes.clone())).collect::<Vec<_>>();
         for (namespace, scenes) in external {
             ui.separator();
-            ui.label(egui::RichText::new(format!("🎬 {namespace}:")).italics().weak());
+            ui.label(egui::RichText::new(format!("🎬 {namespace}:")).italics().weak()); // i18n-exempt: namespace and icon, not prose
             for name in scenes {
                 let active = app.reference_scene.as_ref().is_some_and(|view| view.namespace == namespace && view.scene == name);
                 let disabled = app.s.doc.references.scene_source(&namespace).is_none_or(|r| !r.enabled);
                 ui.horizontal(|ui| {
-                    if ui.selectable_label(active, format!("{namespace}:{name}{}", if disabled { " (disabled)" } else { "" })).clicked() {
+                    let caption = if disabled { tr!("{namespace}:{name} (disabled)", namespace = namespace, name = name) } else { format!("{namespace}:{name}") };
+                    if ui.selectable_label(active, caption).clicked() {
                         select_external(app, &namespace, &name);
                         ui.close();
                     }
-                    if ui.add_enabled(!disabled, egui::Button::new("+ MovieClip")).on_hover_text(tr!("Insert this linked scene on the local Timeline at the current frame")).clicked() {
+                    if ui.add_enabled(!disabled, egui::Button::new(tr!("+ MovieClip"))).on_hover_text(tr!("Insert this linked scene on the local Timeline at the current frame")).clicked() {
                         place_scene_movieclip(app, &namespace, &name);
                         ui.close();
                     }
@@ -337,7 +336,7 @@ pub fn stage_toolbar(app: &mut App, ui: &mut egui::Ui) {
                 }
             }).response.set_name(tr!("Zoom"));
         let stage = &view.document.stage;
-        ui.label(text(Type::Data, format!("{} × {} px", stage.width, stage.height)).color(T.text_faint));
+        ui.label(text(Type::Data, format!("{} × {} px", stage.width, stage.height)).color(T.text_faint)); // i18n-exempt: numeric dimensions and unit
         ui.label(text(Type::Caption, tr!("Read only")).color(T.text_dim));
     });
 }
@@ -534,7 +533,7 @@ mod tests {
     fn reference_navigation_uses_its_own_session_and_clamps_frames() {
         let host = anicraft_engine::Session::new(Document::default());
         let source = Document::default();
-        let mut reference = ReferenceSceneView::new("external", "Scene 1", source, 0, None);
+        let mut reference = ReferenceSceneView::new("external", "Scene 1", source, 0);
         assert_eq!(reference.timeline_session.as_ref().map(|session| session.frame), Some(0));
         reference.seek(u32::MAX);
         assert_eq!(reference.frame, reference.frames().saturating_sub(1));
@@ -545,7 +544,7 @@ mod tests {
 
     #[test]
     fn referenced_scene_playback_wraps_within_source_scene() {
-        let mut reference = ReferenceSceneView::new("external", "Scene 1", Document::default(), 0, None);
+        let mut reference = ReferenceSceneView::new("external", "Scene 1", Document::default(), 0);
         reference.playing = true;
         reference.tick(0.0);
         reference.tick(0.1);

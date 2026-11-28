@@ -743,6 +743,13 @@ pub fn section<R>(ui: &mut egui::Ui, id: &str, style: Section, title: &str, deta
     section_with_header(ui, id, style, title, detail, add).1
 }
 
+/// A section that starts collapsed, while remembering subsequent user changes.
+pub fn section_closed<R>(ui: &mut egui::Ui, id: &str, style: Section, title: &str, detail: Option<&str>, add: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
+    let key = ui.make_persistent_id(("section", id));
+    ui.data_mut(|d| { let _ = d.get_temp_mut_or(key, false); });
+    section(ui, id, style, title, detail, add)
+}
+
 /// [`section`], also returning its header (a panel's keyboard anchor, `a11y::anchor`).
 pub fn section_with_header<R>(ui: &mut egui::Ui, id: &str, style: Section, title: &str, detail: Option<&str>, add: impl FnOnce(&mut egui::Ui) -> R) -> (egui::Response, Option<R>) {
     use egui::{Sense, StrokeKind, pos2, vec2};

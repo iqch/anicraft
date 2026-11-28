@@ -447,7 +447,7 @@ mod tests {
         let view = View::stage(&doc, 0.25);
         let (sharp, _) = render(&anicraft_doc::evaluate(&doc, 6), &view).unwrap();
         let blurred = render_frame(&doc, 6, 0.25).unwrap();
-        assert!(sharp.data.iter().zip(&blurred.data).any(|(a, b)| (a - b).abs() > 0.001), "shutter samples must follow the star Graphic Symbol animation");
+        assert!(sharp.data.iter().zip(&blurred.data).any(|(a, b)| a.iter().zip(b.iter()).any(|(p, q)| (p - q).abs() > 0.001)), "shutter samples must follow the star Graphic Symbol animation");
     }
 
     #[test]

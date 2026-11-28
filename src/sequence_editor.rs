@@ -2,6 +2,7 @@
 //! All changes go through undoable engine commands; the preview uses the CPU renderer.
 
 use crate::app::App;
+use crate::a11y::Named;
 use crate::theme::{text, Type, T};
 use anicraft_engine::sequence_eval::{SequenceResolver, render_sequence};
 use egui::{self, TextureHandle, TextureOptions};
@@ -9,7 +10,6 @@ use serde_json::json;
 
 #[derive(Default)]
 pub struct SequenceEditor {
-    pub open: bool,
     resolver: SequenceResolver,
     selected: Option<u64>,
     playhead: u32,
@@ -32,6 +32,12 @@ fn sequence_change(app: &mut App, id: u64, key: &str, value: serde_json::Value) 
     let mut params = json!({"id": id});
     params[key] = value;
     app.run("sequence.clip_update", params);
+}
+
+fn field(ui: &mut egui::Ui, value: &mut String, name: &str) -> egui::Response {
+    ui.label(name);
+    let width = (ui.available_width().min(ui.clip_rect().right() - ui.cursor().left()) - 16.0).clamp(1.0, 280.0);
+    ui.add(egui::TextEdit::singleline(value).desired_width(width)).named(name)
 }
 
 impl SequenceEditor {
@@ -57,7 +63,7 @@ impl SequenceEditor {
         }
         if let Some(texture) = &self.preview {
             let source = texture.size_vec2();
-            let max_width = ui.available_width().min(480.0).max(1.0);
+            let max_width = ui.available_width().min(ui.clip_rect().right() - ui.cursor().left()).min(480.0).max(1.0);
             ui.image((texture.id(), source * (max_width / source.x.max(1.0))));
         }
         for warning in &self.warnings {
@@ -66,46 +72,38 @@ impl SequenceEditor {
     }
 
     fn references(&mut self, app: &mut App, ui: &mut egui::Ui) {
-        ui.collapsing(tr!("External symbol libraries"), |ui| {
+        crate::theme::section_closed(ui, "sequence_symbol_libraries", crate::theme::Section::Rule, tr!("External symbol libraries"), None, |ui| {
             for link in &app.s.doc.references.symbol_libraries {
                 ui.label(text(Type::Path, format!("{} :: {}", link.namespace, link.path)));
             }
-            ui.horizontal(|ui| {
-                ui.label(tr!("Namespace"));
-                ui.text_edit_singleline(&mut self.symbol_namespace);
-            });
-            ui.horizontal(|ui| {
-                ui.label(tr!("File"));
-                ui.text_edit_singleline(&mut self.symbol_path);
+            field(ui, &mut self.symbol_namespace, tr!("Namespace"));
+            field(ui, &mut self.symbol_path, tr!("File"));
+            ui.horizontal_wrapped(|ui| {
                 #[cfg(not(target_arch = "wasm32"))]
                 if ui.button(tr!("Browse…")).clicked()
-                    && let Some(path) = rfd::FileDialog::new().add_filter("AniCraft", &["anicraft"]).pick_file() {
+                    && let Some(path) = crate::platform::native_file_dialog(|| rfd::FileDialog::new().add_filter("AniCraft", &["anicraft"]).pick_file()) {
                     self.symbol_path = path.display().to_string();
                 }
             });
-            if ui.button(tr!("Link symbol library")).clicked() {
+            if ui.add(egui::Button::new(tr!("Link symbol library")).wrap()).clicked() {
                 app.run("reference.add", json!({"kind":"symbols", "namespace":self.symbol_namespace, "path":self.symbol_path}));
                 self.invalidate();
             }
         });
-        ui.collapsing(tr!("External scenes"), |ui| {
+        crate::theme::section_closed(ui, "sequence_external_scenes", crate::theme::Section::Rule, tr!("External scenes"), None, |ui| {
             for link in &app.s.doc.references.scenes {
                 ui.label(text(Type::Path, format!("{} :: {}", link.namespace, link.path)));
             }
-            ui.horizontal(|ui| {
-                ui.label(tr!("Namespace"));
-                ui.text_edit_singleline(&mut self.scene_namespace);
-            });
-            ui.horizontal(|ui| {
-                ui.label(tr!("File"));
-                ui.text_edit_singleline(&mut self.scene_path);
+            field(ui, &mut self.scene_namespace, tr!("Namespace"));
+            field(ui, &mut self.scene_path, tr!("File"));
+            ui.horizontal_wrapped(|ui| {
                 #[cfg(not(target_arch = "wasm32"))]
                 if ui.button(tr!("Browse…")).clicked()
-                    && let Some(path) = rfd::FileDialog::new().add_filter("AniCraft", &["anicraft"]).pick_file() {
+                    && let Some(path) = crate::platform::native_file_dialog(|| rfd::FileDialog::new().add_filter("AniCraft", &["anicraft"]).pick_file()) {
                     self.scene_path = path.display().to_string();
                 }
             });
-            if ui.button(tr!("Link scenes")).clicked() {
+            if ui.add(egui::Button::new(tr!("Link scenes")).wrap()).clicked() {
                 app.run("reference.add", json!({"kind":"scenes", "namespace":self.scene_namespace, "path":self.scene_path}));
                 self.resolver.clear();
                 self.invalidate();
@@ -126,11 +124,11 @@ impl SequenceEditor {
                     }
                 }
             });
-            ui.label(tr!("External namespace"));
-            ui.text_edit_singleline(&mut self.chosen_namespace);
-            ui.label(tr!("Scene"));
-            ui.text_edit_singleline(&mut self.external_name);
-            if ui.button(tr!("Add referenced scene")).clicked() {
+        });
+        field(ui, &mut self.chosen_namespace, tr!("External namespace"));
+        field(ui, &mut self.external_name, tr!("Scene"));
+        ui.horizontal_wrapped(|ui| {
+            if ui.add(egui::Button::new(tr!("Add referenced scene")).wrap()).clicked() {
                 let start = app.s.doc.sequence.frame_count();
                 let namespace = self.chosen_namespace.clone();
                 let scene = self.external_name.clone();
@@ -150,12 +148,14 @@ impl SequenceEditor {
         let all = app.s.doc.sequence.clips.clone();
         let total = app.s.doc.sequence.frame_count().saturating_add(30).max(120);
         let mut moved = Vec::new();
-        ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().slider_width = 64.0;
             ui.label(tr!("Zoom"));
-            ui.add(egui::Slider::new(&mut self.pixels_per_frame, 2.0..=30.0).show_value(false));
-            ui.label(text(Type::Key, format!("{} frames", total)));
+            ui.add(egui::Slider::new(&mut self.pixels_per_frame, 2.0..=30.0).show_value(false)).named(tr!("Sequence zoom"));
+            ui.label(text(Type::Key, trn!("{n} frame", "{n} frames", total)));
         });
-        egui::ScrollArea::horizontal().id_salt("sequence_tracks").show(ui, |ui| {
+        let track_width = ui.available_width().min(ui.clip_rect().right() - ui.cursor().left()).max(1.0);
+        egui::ScrollArea::horizontal().id_salt("sequence_tracks").max_width(track_width).show(ui, |ui| {
             let width = (total as f32 * zoom).min(100_000.0);
             for track in (0..=max_track.saturating_add(1)).rev() {
                 ui.horizontal(|ui| {
@@ -192,36 +192,36 @@ impl SequenceEditor {
         ui.separator();
         ui.label(text(Type::Label, tr!("Selected clip")));
         let mut changed = false;
+        changed |= field(ui, &mut clip.name, tr!("Name")).lost_focus();
         ui.horizontal_wrapped(|ui| {
-            ui.label(tr!("Name"));
-            changed |= ui.text_edit_singleline(&mut clip.name).lost_focus();
             ui.label(tr!("Track"));
-            changed |= ui.add(egui::DragValue::new(&mut clip.track).range(0..=127)).changed();
+            changed |= ui.add(egui::DragValue::new(&mut clip.track).range(0..=127)).named(tr!("Track")).changed();
             ui.label(tr!("Position"));
-            changed |= ui.add(egui::DragValue::new(&mut clip.start).range(0..=9_000_000)).changed();
+            changed |= ui.add(egui::DragValue::new(&mut clip.start).range(0..=9_000_000)).named(tr!("Position")).changed();
             ui.label(tr!("Duration"));
-            changed |= ui.add(egui::DragValue::new(&mut clip.length).range(1..=1_000_000)).changed();
+            changed |= ui.add(egui::DragValue::new(&mut clip.length).range(1..=1_000_000)).named(tr!("Duration")).changed();
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(tr!("Source in"));
-            changed |= ui.add(egui::DragValue::new(&mut clip.source_in).speed(0.25).range(0.0..=9_000_000.0)).changed();
+            changed |= ui.add(egui::DragValue::new(&mut clip.source_in).speed(0.25).range(0.0..=9_000_000.0)).named(tr!("Source in")).changed();
             ui.label(tr!("Source out"));
-            changed |= ui.add(egui::DragValue::new(&mut clip.source_out).speed(0.25).range(0.0..=9_000_000.0)).changed();
+            changed |= ui.add(egui::DragValue::new(&mut clip.source_out).speed(0.25).range(0.0..=9_000_000.0)).named(tr!("Source out")).changed();
             ui.label(tr!("Speed"));
-            changed |= ui.add(egui::DragValue::new(&mut clip.speed).speed(0.05).range(-100.0..=100.0)).changed();
+            changed |= ui.add(egui::DragValue::new(&mut clip.speed).speed(0.05).range(-100.0..=100.0)).named(tr!("Speed")).changed();
             ui.label(tr!("Opacity"));
-            changed |= ui.add(egui::Slider::new(&mut clip.opacity, 0.0..=1.0)).changed();
+            ui.spacing_mut().slider_width = 56.0;
+            changed |= crate::a11y::slider(ui, &mut clip.opacity, 0.0..=1.0, tr!("Opacity"), Default::default()).changed();
         });
         if changed {
             app.run("sequence.clip_update", json!({"id":clip.id,"name":clip.name,"track":clip.track,"start":clip.start,"length":clip.length,"source_in":clip.source_in,"source_out":clip.source_out,"speed":clip.speed,"opacity":clip.opacity}));
             self.invalidate();
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(tr!("Time-warp keys (JSON)"));
             if ui.button(tr!("Apply retime")).clicked() {
                 match serde_json::from_str::<serde_json::Value>(&self.retime_text) {
                     Ok(keys) => { sequence_change(app, clip.id, "retime", keys); self.invalidate(); }
-                    Err(e) => app.status_err(format!("Invalid time-warp JSON: {e}")),
+                    Err(e) => app.status_err(tr!("Invalid time-warp JSON: {error}", error = e)),
                 }
             }
             if ui.button(tr!("Delete clip")).clicked() {
@@ -230,7 +230,7 @@ impl SequenceEditor {
                 self.invalidate();
             }
         });
-        ui.add(egui::TextEdit::multiline(&mut self.retime_text).desired_rows(3).desired_width(ui.available_width()));
+        ui.add(egui::TextEdit::multiline(&mut self.retime_text).desired_rows(3).desired_width(ui.available_width())).named(tr!("Time-warp keys (JSON)"));
     }
 
     /// Export the actual non-linear edit, not the authored movie in scene order.
@@ -248,27 +248,28 @@ impl SequenceEditor {
                         ("webp", tr!("Animated WebP")), ("png_sequence", tr!("PNG sequence")),
                         ("sprite_sheet", tr!("Sprite sheet")), ("png", tr!("PNG frame")), ("svg", tr!("SVG frame")),
                     ] { ui.selectable_value(&mut self.export_kind, name.into(), label); }
-                });
-            ui.label(tr!("Destination"));
-            ui.text_edit_singleline(&mut self.export_path);
+                }).response.set_name(tr!("Export format"));
+        });
+        field(ui, &mut self.export_path, tr!("Destination"));
+        ui.horizontal_wrapped(|ui| {
             #[cfg(not(target_arch = "wasm32"))]
             if ui.button(tr!("Browse…")).clicked() {
                 let file = if self.export_kind == "png_sequence" {
-                    rfd::FileDialog::new().pick_folder()
+                    crate::platform::native_file_dialog(|| rfd::FileDialog::new().pick_folder())
                 } else {
                     let ext = match self.export_kind.as_str() {
                         "apng" | "sprite_sheet" | "png" => "png",
                         "webm" => "webm", "mp4" => "mp4", "gif" => "gif",
                         "webp" => "webp", "svg" => "svg", _ => "png",
                     };
-                    rfd::FileDialog::new().add_filter("Export", &[ext]).save_file()
+                    crate::platform::native_file_dialog(|| rfd::FileDialog::new().add_filter(tr!("Export"), &[ext]).save_file())
                 };
                 if let Some(file) = file { self.export_path = file.display().to_string(); }
             }
         });
         ui.horizontal_wrapped(|ui| {
             let has_clips = !app.s.doc.sequence.clips.is_empty();
-            if ui.add_enabled(has_clips && !self.export_path.trim().is_empty(), egui::Button::new(tr!("Export sequence"))).clicked() {
+            if ui.add_enabled(has_clips && !self.export_path.trim().is_empty(), egui::Button::new(tr!("Export sequence")).wrap()).clicked() {
                 let kind = self.export_kind.as_str();
                 let command = match kind {
                     "webm" | "mp4" => "file.export_video",
@@ -286,7 +287,7 @@ impl SequenceEditor {
                 params[field] = json!(self.export_path);
                 app.request(command, params);
             }
-            if ui.add_enabled(has_clips, egui::Button::new(tr!("Publish sequence with enabled formats"))).clicked() {
+            if ui.add_enabled(has_clips, egui::Button::new(tr!("Publish sequence")).wrap()).on_hover_text(tr!("Publish sequence with enabled formats")).clicked() {
                 app.request("file.publish", json!({"source": "sequence"}));
             }
         });
@@ -303,9 +304,10 @@ impl SequenceEditor {
         self.selected_clip(app, ui);
         ui.separator();
         let duration = app.s.doc.sequence.frame_count();
-        ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.spacing_mut().slider_width = 64.0;
             ui.label(tr!("Sequence frame"));
-            if ui.add(egui::Slider::new(&mut self.playhead, 0..=duration.max(1))).changed() { self.invalidate(); }
+            if crate::a11y::slider(ui, &mut self.playhead, 0..=duration.max(1), tr!("Sequence frame"), Default::default()).changed() { self.invalidate(); }
         });
         self.preview(app, ui);
         self.export_controls(app, ui);
@@ -315,14 +317,11 @@ impl SequenceEditor {
 /// Dock panel content; the normal dock UI owns its tabs, floating windows and visibility.
 pub fn panel(app: &mut App, ui: &mut egui::Ui) {
     let mut state = std::mem::take(&mut app.sequence_editor);
-    egui::ScrollArea::vertical().id_salt("sequence-editor-dock").auto_shrink([false, false]).show(ui, |ui| state.draw(app, ui));
+    let width = ui.available_width();
+    egui::ScrollArea::vertical().id_salt("sequence-editor-dock").max_width(width).auto_shrink([false, false]).show(ui, |ui| {
+        ui.set_max_width(width);
+        state.draw(app, ui);
+    });
     app.sequence_editor = state;
 }
 
-impl SequenceEditor {
-    /// Select the source from the Scene chooser. This never edits the external file.
-    pub fn focus_referenced_scene(&mut self, namespace: &str, scene: &str) {
-        self.chosen_namespace = namespace.to_owned();
-        self.external_name = scene.to_owned();
-    }
-}

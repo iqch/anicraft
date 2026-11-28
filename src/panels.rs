@@ -993,7 +993,7 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                     ui.label(text(Type::Caption, "×"));
                 });
                 if playback.in_time < 0.0 {
-                    ui.collapsing(tr!("Before First"), |ui| {
+                    crate::theme::section_closed(ui, "clip_before_first", crate::theme::Section::Rule, tr!("Before First"), None, |ui| {
                         let mut on = playback.before_first.is_some();
                         if ui.checkbox(&mut on, tr!("Play outside source start")).changed() {
                             app.run("element.set_movieclip_timing", json!({"before_first": if on { json!(anicraft_engine::doc::ClipTimeRange::default()) } else { Value::Null }}));
@@ -1021,7 +1021,7 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                     });
                 }
                 if playback.out_time.unwrap_or(frames as f32) > frames as f32 {
-                    ui.collapsing(tr!("After Last"), |ui| {
+                    crate::theme::section_closed(ui, "clip_after_last", crate::theme::Section::Rule, tr!("After Last"), None, |ui| {
                         let mut on = playback.after_last.is_some();
                         if ui.checkbox(&mut on, tr!("Play outside source end")).changed() {
                             app.run("element.set_movieclip_timing", json!({"after_last": if on { json!(anicraft_engine::doc::ClipTimeRange::default()) } else { Value::Null }}));

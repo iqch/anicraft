@@ -10,6 +10,7 @@
 //! what each format wrote, skipped or left out.
 
 use crate::params::*;
+use crate::export_frames::{self, Source};
 use crate::{CommandSpec, EngineError, Result, Session};
 use anicraft_doc::Document;
 use anicraft_doc::publish::{FrameRange, MAX_OUTPUT_CHARS, MAX_PUBLISH_SCALE, MAX_TITLE_CHARS, PublishFormat, PublishProfile};
@@ -43,7 +44,7 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Publish",
             menu: "File",
             shortcut: Some("Shift+F12"),
-            params: "{formats? ([format, …]: only these; default: the ones Publish Settings has on), confirm? (to replace files already there)}",
+            params: "{formats? ([format, …]: only these; default: the ones Publish Settings has on), source? (movie | sequence; default movie), confirm? (to replace files already there)}",
             mutates: false,
             run: publish_cmd,
         },
@@ -174,13 +175,26 @@ fn range_params(p: &mut Map<String, Value>, r: FrameRange, last: u32) -> u64 {
 /// The steps Publish runs for `doc` saved at `path`: the formats that are on (or `only`), in
 /// order, or why it can't run (an output that isn't one, two formats writing the same file).
 pub fn plan(doc: &Document, path: Option<&Path>, only: Option<&[PublishFormat]>) -> std::result::Result<Vec<Step>, String> {
+    plan_with_source(doc, path, only, "movie")
+}
+
+/// Plan exports for the authored movie or the separate Sequence Editor montage.
+/// Structural formats and the soundtrack cannot represent a sequence yet.
+pub fn plan_with_source(doc: &Document, path: Option<&Path>, only: Option<&[PublishFormat]>, source: &str) -> std::result::Result<Vec<Step>, String> {
+    let src = export_frames::source(&json!({"source": source})).map_err(|e| e.to_string())?;
+    plan_source(doc, path, only, src)
+}
+
+fn plan_source(doc: &Document, path: Option<&Path>, only: Option<&[PublishFormat]>, src: Source) -> std::result::Result<Vec<Step>, String> {
     let (dir, name) = base(path)?;
+    export_frames::preflight(doc, path, src).map_err(|e| e.to_string())?;
     let prof = &doc.publish;
     let formats: Vec<PublishFormat> = match only {
         Some(list) => PublishFormat::ALL.into_iter().filter(|f| list.contains(f)).collect(),
         None => prof.enabled(),
     };
-    let last = doc.frame_count().saturating_sub(1);
+    let last = export_frames::last(doc, src).map_err(|e| e.to_string())?;
+    let sequence = src == Source::Sequence;
     let mut steps: Vec<Step> = Vec::new();
     for f in formats {
         let rel = resolve(f, prof.target(f).1, &name).map_err(|e| format!("{}: {e}", f.label()))?;
@@ -220,7 +234,7 @@ pub fn plan(doc: &Document, path: Option<&Path>, only: Option<&[PublishFormat]>)
                 let v = &prof.video;
                 let n = range_params(&mut p, v.range, last);
                 p.insert("scale".into(), json!(v.scale));
-                p.insert("audio".into(), json!(v.audio));
+                p.insert("audio".into(), json!(!sequence && v.audio));
                 if crate::vfs::in_memory() {
                     skip = Some("video is made with ffmpeg, which a web browser can't run".to_string());
                 }
@@ -251,14 +265,16 @@ pub fn plan(doc: &Document, path: Option<&Path>, only: Option<&[PublishFormat]>)
                 ("file.export_png_sequence", n, vec![out])
             }
             PublishFormat::Png => {
-                let (sc, local) = doc.locate(prof.png.frame.min(last));
+                let frame = prof.png.frame.min(last);
+                let (sc, local) = if sequence { (0, frame) } else { doc.locate(frame) };
                 scene = sc;
                 p.insert("frame".into(), json!(local));
                 p.insert("scale".into(), json!(prof.png.scale));
                 ("file.export_png", 1, vec![out])
             }
             PublishFormat::Svg => {
-                let (sc, local) = doc.locate(prof.svg.frame.min(last));
+                let frame = prof.svg.frame.min(last);
+                let (sc, local) = if sequence { (0, frame) } else { doc.locate(frame) };
                 scene = sc;
                 p.insert("frame".into(), json!(local));
                 ("file.export_svg", 1, vec![out])
@@ -274,6 +290,12 @@ pub fn plan(doc: &Document, path: Option<&Path>, only: Option<&[PublishFormat]>)
                 ("file.export_audio", 0, vec![out])
             }
         };
+        if sequence {
+            p.insert("source".into(), json!("sequence"));
+            if matches!(f, PublishFormat::Html | PublishFormat::Lottie | PublishFormat::Audio) {
+                skip = Some("this format cannot represent the Sequence Editor montage yet".into());
+            }
+        }
         let key = if f == PublishFormat::PngSequence { "dir" } else { "path" };
         p.insert(key.into(), json!(path_s));
         // Publish's own confirmation covers replacing files (`existing`).
@@ -328,9 +350,16 @@ pub fn formats_param(p: &Value) -> Result<Option<Vec<PublishFormat>>> {
     }
 }
 
+/// Shared by command execution, overwrite confirmation and the desktop background publisher.
+pub fn plan_from_params(doc: &Document, path: Option<&Path>, p: &Value) -> Result<Vec<Step>> {
+    let src = export_frames::source(p)?;
+    let only = formats_param(p)?;
+    plan_source(doc, path, only.as_deref(), src).map_err(EngineError::State)
+}
+
 /// The plan `file.publish` with `p` would run, for the confirmation (ADR 0004).
 pub(crate) fn planned(s: &Session, p: &Value) -> Option<Vec<Step>> {
-    plan(&s.doc, s.path.as_deref(), formats_param(p).ok()?.as_deref()).ok()
+    plan_from_params(&s.doc, s.path.as_deref(), p).ok()
 }
 
 // ----- running ---------------------------------------------------------------------------------
@@ -514,7 +543,7 @@ impl Publisher {
 }
 
 fn publish_cmd(s: &mut Session, p: &Value) -> Result<Value> {
-    let steps = plan(&s.doc, s.path.as_deref(), formats_param(p)?.as_deref()).map_err(EngineError::State)?;
+    let steps = plan_from_params(&s.doc, s.path.as_deref(), p)?;
     if steps.is_empty() {
         return Err(EngineError::State("no format is on in Publish Settings: turn one on first".into()));
     }

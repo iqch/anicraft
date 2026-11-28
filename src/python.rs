@@ -1,6 +1,7 @@
 //! Minimal embedded CPython 3.14 host for scripting, menus and persistent metadata.
 //! There is deliberately no object, raster, subscription or remote-code execution API.
 use crate::app::App;
+use crate::a11y::Named;
 use pyo3::{exceptions::{PyRuntimeError, PyValueError}, prelude::*, types::{PyDict, PyModule}};
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::HashMap, ffi::CString, path::{Path, PathBuf}, io::Write, sync::{OnceLock, atomic::{AtomicUsize, Ordering}}};
@@ -77,7 +78,7 @@ pub(crate) fn trace(event: &str) {
     if DIAG_LINES.fetch_add(1, Ordering::Relaxed) >= 1200 { return; }
     let millis = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
-        let _ = writeln!(file, "{millis} | {:?} | {event}", std::thread::current().id());
+        let _ = writeln!(file, "{millis} | {:?} | {event}", std::thread::current().id()); // i18n-exempt: English lifecycle trace
     }
 }
 
@@ -90,7 +91,7 @@ pub(crate) fn trace_frame_done() {
 
 fn host<T>(f: impl FnOnce(&mut Host) -> PyResult<T>) -> PyResult<T> {
     HOST.with(|cell| {
-        let mut h = cell.try_borrow_mut().map_err(|_| PyRuntimeError::new_err("Reentrant Python host call"))?;
+        let mut h = cell.try_borrow_mut().map_err(|_| PyRuntimeError::new_err("Reentrant Python host call"))?; // i18n-exempt: Python API exception
         f(&mut h)
     })
 }
@@ -127,10 +128,10 @@ fn valid_path(path: &[String]) -> bool {
 
 #[pyfunction]
 fn _execute(command: String, params: String) -> PyResult<String> {
-    if params.len() > 8 * 1024 * 1024 { return Err(PyValueError::new_err("Request too large")); }
+    if params.len() > 8 * 1024 * 1024 { return Err(PyValueError::new_err("Request too large")); } // i18n-exempt: Python API exception
     let payload: Value = serde_json::from_str(&params).map_err(|e| PyValueError::new_err(e.to_string()))?;
     host(|h| {
-        let session = h.session.as_mut().ok_or_else(|| PyRuntimeError::new_err("execute must run during an AniCraft callback"))?;
+        let session = h.session.as_mut().ok_or_else(|| PyRuntimeError::new_err("execute must run during an AniCraft callback"))?; // i18n-exempt: Python API exception
         session.execute(&command, &payload).map(|v| v.to_string()).map_err(|e| PyRuntimeError::new_err(e.to_string()))
     })
 }
@@ -138,9 +139,9 @@ fn _execute(command: String, params: String) -> PyResult<String> {
 #[pyfunction]
 fn _metadata(value: Option<String>) -> PyResult<String> {
     host(|h| {
-        let session = h.session.as_mut().ok_or_else(|| PyRuntimeError::new_err("metadata requires an AniCraft callback"))?;
+        let session = h.session.as_mut().ok_or_else(|| PyRuntimeError::new_err("metadata requires an AniCraft callback"))?; // i18n-exempt: Python API exception
         if let Some(data) = value {
-            if data.len() > 8 * 1024 * 1024 { return Err(PyValueError::new_err("Metadata too large")); }
+            if data.len() > 8 * 1024 * 1024 { return Err(PyValueError::new_err("Metadata too large")); } // i18n-exempt: Python API exception
             let parsed = serde_json::from_str(&data).map_err(|e| PyValueError::new_err(e.to_string()))?;
             session.set_user_metadata(parsed);
         }
@@ -151,7 +152,7 @@ fn _metadata(value: Option<String>) -> PyResult<String> {
 
 #[pyfunction]
 fn _register_menu(path: Vec<String>, before: String) -> PyResult<()> {
-    if !valid_path(&path) { return Err(PyValueError::new_err("Invalid menu path")); }
+    if !valid_path(&path) { return Err(PyValueError::new_err("Invalid menu path")); } // i18n-exempt: Python API exception
     host(|h| {
         if h.paths.len() >= 128 && !h.paths.contains(&path) { return Err(PyValueError::new_err("Menu limit reached")); }
         if !h.paths.contains(&path) { h.paths.push(path.clone()); }
@@ -164,11 +165,11 @@ fn _register_menu(path: Vec<String>, before: String) -> PyResult<()> {
 
 #[pyfunction]
 fn _menu_icon(path: Vec<String>, icon: String, monochrome: bool, icon_color: Option<Vec<u8>>) -> PyResult<()> {
-    if !valid_path(&path) { return Err(PyValueError::new_err("Invalid menu path")); }
+    if !valid_path(&path) { return Err(PyValueError::new_err("Invalid menu path")); } // i18n-exempt: Python API exception
     let color = match icon_color.as_deref() {
         None => None,
         Some([r, g, b, a]) => Some([*r, *g, *b, *a]),
-        _ => return Err(PyValueError::new_err("icon_color must be RGB/RGBA")),
+        _ => return Err(PyValueError::new_err("icon_color must be RGB/RGBA")), // i18n-exempt: Python API exception
     };
     host(|h| {
         if !h.paths.contains(&path) { return Err(PyValueError::new_err("Menu not registered")); }
@@ -190,14 +191,14 @@ fn _menu_paths() -> PyResult<Vec<Vec<String>>> {
 #[pyfunction]
 fn _add_item(path: Vec<String>, label: String, callback: Py<PyAny>, options: String) -> PyResult<()> {
     if !valid_path(&path) || label.trim().is_empty() || label.len() > 128 {
-        return Err(PyValueError::new_err("Invalid menu item"));
+        return Err(PyValueError::new_err("Invalid menu item")); // i18n-exempt: Python API exception
     }
     let options: ItemOptions = serde_json::from_str(&options).map_err(|e| PyValueError::new_err(e.to_string()))?;
     host(|h| {
-        if h.items.len() >= 256 { return Err(PyValueError::new_err("Menu item limit reached")); }
+        if h.items.len() >= 256 { return Err(PyValueError::new_err("Menu item limit reached")); } // i18n-exempt: Python API exception
         if !h.paths.contains(&path) { h.paths.push(path.clone()); }
         if !h.roots.iter().any(|(name, _)| name == &path[0]) {
-            h.roots.push((path[0].clone(), "Help".into()));
+            h.roots.push((path[0].clone(), "Help".into())); // i18n-exempt: canonical menu insertion key
         }
         h.items.push(Item { path, label, callback, options });
         Ok(())
@@ -366,6 +367,7 @@ pub(crate) fn decorate_root(ui: &egui::Ui, response: &egui::Response, title: &st
 
 // Kept as plain Python to preserve the existing VectorCraft-style setup script.
 // Python functions intentionally expose no handles to AniCraft document objects.
+// i18n-exempt: embedded Python source, not interface text
 const BOOTSTRAP: &str = r#"
 import asyncio as _asyncio
 import code as _code
@@ -815,7 +817,7 @@ fn start(app: &mut App) {
                 let directory = scripts_dir();
                 sys.getattr("path")?.call_method1("insert", (0, directory.display().to_string()))?;
                 let file = directory.join("userSetup.py");
-                HOST.with(|h| stream(&mut h.borrow_mut(), &format!("AniCraft Python 3.14 · scripts: {}\n", directory.display()), false));
+                HOST.with(|h| stream(&mut h.borrow_mut(), &format!("AniCraft Python 3.14 · scripts: {}\n", directory.display()), false)); // i18n-exempt: English Python console output
                 if file.is_file() {
                     let source = std::fs::read_to_string(&file).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
                     let code = CString::new(source).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
@@ -823,9 +825,9 @@ fn start(app: &mut App) {
                     globals.set_item("__name__", "__main__")?;
                     globals.set_item("__file__", file.display().to_string())?;
                     py.run(code.as_c_str(), Some(&globals), None)?;
-                    HOST.with(|h| stream(&mut h.borrow_mut(), "userSetup.py loaded\n", false));
+                    HOST.with(|h| stream(&mut h.borrow_mut(), "userSetup.py loaded\n", false)); // i18n-exempt: English Python console output
                 } else {
-                    HOST.with(|h| stream(&mut h.borrow_mut(), "userSetup.py not found\n", true));
+                    HOST.with(|h| stream(&mut h.borrow_mut(), "userSetup.py not found\n", true)); // i18n-exempt: English Python console output
                 }
                 Ok(())
             })();
@@ -1109,8 +1111,8 @@ pub(crate) fn console(app: &mut App, ui: &mut egui::Ui) {
     trace("console.enter");
     // Test whether the freeze is in the panel renderer while keeping Python enabled.
     if std::env::var("ANICRAFT_REPL_SAFE_MODE").is_ok_and(|value| value == "1") {
-        trace("console.safe_mode: UI skipped");
-        ui.label("Python REPL UI temporarily disabled for diagnostics; Python host remains active");
+        trace("console.safe_mode: UI skipped"); // i18n-exempt: English lifecycle trace
+        ui.label(tr!("Python REPL UI temporarily disabled for diagnostics; Python host remains active"));
         return;
     }
     let (mut input, mut rows, continuation, initial_focus) = HOST.with(|cell| {
@@ -1125,9 +1127,9 @@ pub(crate) fn console(app: &mut App, ui: &mut egui::Ui) {
     });
     trace("console.snapshot.done");
 
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Python 3.14  •  Interactive Console").small().weak());
-        if ui.small_button("Clear output").on_hover_text("Clear transcript; keep variables and command history (Ctrl+L)").clicked() {
+    ui.label(egui::RichText::new(tr!("Python 3.14  •  Interactive Console")).small().weak());
+    ui.horizontal_wrapped(|ui| {
+        if ui.small_button(tr!("Clear output")).on_hover_text(tr!("Clear transcript; keep variables and command history (Ctrl+L)")).clicked() {
             HOST.with(|cell| {
                 let mut h = cell.borrow_mut();
                 h.output.clear();
@@ -1135,11 +1137,11 @@ pub(crate) fn console(app: &mut App, ui: &mut egui::Ui) {
             });
             rows.clear();
         }
-        if ui.small_button("Copy transcript").clicked() {
+        if ui.small_button(tr!("Copy transcript")).clicked() {
             ui.ctx().copy_text(rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>().join("\n"));
         }
-        ui.label(egui::RichText::new("Enter: run  •  Shift+Enter: newline  •  ↑/↓: history  •  Esc: cancel").small().weak());
     });
+    ui.label(egui::RichText::new(tr!("Enter: run  •  Shift+Enter: newline  •  ↑/↓: history  •  Esc: cancel")).small().weak());
     ui.separator();
     trace("console.toolbar.done");
 
@@ -1151,7 +1153,9 @@ pub(crate) fn console(app: &mut App, ui: &mut egui::Ui) {
             if row.text.is_empty() {
                 ui.add_space(14.0);
             } else {
-                ui.add(egui::Label::new(console_line_job(row)).selectable(true));
+                let mut job = console_line_job(row);
+                job.wrap.max_width = ui.available_width().clamp(1.0, 2048.0);
+                ui.add(egui::Label::new(job).wrap().selectable(true));
             }
         }
         trace("console.rows.done");
@@ -1160,8 +1164,7 @@ pub(crate) fn console(app: &mut App, ui: &mut egui::Ui) {
         let response = ui.horizontal(|ui| {
             ui.label(egui::RichText::new(prompt).monospace().color(egui::Color32::from_rgb(118, 170, 255)));
             // ScrollArea must not receive an infinite-sized child: measure a finite width.
-            let clip_width = ui.clip_rect().width();
-            let edit_width = if clip_width.is_finite() { (clip_width - 60.0).clamp(120.0, 2048.0) } else { 600.0 };
+            let edit_width = (ui.available_width() - 8.0).clamp(1.0, 2048.0);
             ui.add(egui::TextEdit::multiline(&mut input)
                 .id_salt("anicraft_python_repl_input")
                 .font(egui::TextStyle::Monospace)
@@ -1170,7 +1173,7 @@ pub(crate) fn console(app: &mut App, ui: &mut egui::Ui) {
                 .frame(egui::Frame::new())
                 .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter))
                 .lock_focus(true)
-                .hint_text(if continuation { "..." } else { "Python expression or statement" }))
+                .hint_text(if continuation { "..." } else { tr!("Python expression or statement") })).named(tr!("Python input"))
         }).inner;
         trace("console.text_edit.after");
 

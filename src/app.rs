@@ -601,7 +601,7 @@ pub const SOURCE_REVISION: &str = "AC-FX-R22";
 #[cfg(not(target_arch = "wasm32"))]
 pub const COMPOSECRAFT_RUNTIME_REVISION: &str = composecraft_runtime::SOURCE_REVISION;
 #[cfg(target_arch = "wasm32")]
-pub const COMPOSECRAFT_RUNTIME_REVISION: &str = "not embedded";
+pub const COMPOSECRAFT_RUNTIME_REVISION: &str = "not embedded"; // i18n-exempt: runtime revision identifier, also used in diagnostics
 
 /// View-state keys, as Animate users know them: `(keys, action)`.
 pub const VIEW_SHORTCUTS: &[(&str, &str)] = &[

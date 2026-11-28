@@ -250,7 +250,7 @@ pub fn editor_windows(app: &mut App, ctx: &egui::Context) {
         }
         let title = editor.title.clone();
         let mut changed = false;
-        egui::Window::new(format!("Description: {title}"))
+        egui::Window::new(tr!("Description: {title}", title = title))
             .id(egui::Id::new(("movie_explorer_description", key)))
             .default_width(470.0)
             .default_height(290.0)
@@ -270,7 +270,7 @@ pub fn editor_windows(app: &mut App, ctx: &egui::Context) {
     }
     app.explorer.editors.retain(|_, editor| editor.open);
     if !edits.is_empty() && !app.explorer.note_gesture && !app.s.in_gesture() {
-        app.s.begin_gesture("Edit Description");
+        app.s.begin_gesture(tr_noop!("Edit Description"));
         app.explorer.note_gesture = true;
     }
     for (scene, layer, text) in edits {
@@ -287,18 +287,18 @@ pub fn editor_windows(app: &mut App, ctx: &egui::Context) {
 #[cfg(not(target_arch = "wasm32"))]
 fn export_json(app: &mut App) {
     let Some(data) = app.run("description.export", json!({})) else { return };
-    let Some(path) = rfd::FileDialog::new().set_title("Export scene and layer descriptions").add_filter("JSON", &["json"]).set_file_name("scene-descriptions.json").save_file() else { return };
+    let Some(path) = crate::platform::native_file_dialog(|| rfd::FileDialog::new().set_title(tr!("Export scene and layer descriptions")).add_filter("JSON", &["json"]).set_file_name("scene-descriptions.json").save_file()) else { return };
     match serde_json::to_string_pretty(&data).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&path, s).map_err(|e| e.to_string())) {
-        Ok(()) => app.status_ok(format!("Descriptions saved: {}", path.display())),
-        Err(e) => app.status_err(format!("Could not export descriptions: {e}")),
+        Ok(()) => app.status_ok(tr!("Descriptions saved: {path}", path = path.display())),
+        Err(e) => app.status_err(tr!("Could not export descriptions: {e}", e = e)),
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn import_json(app: &mut App) {
-    let Some(path) = rfd::FileDialog::new().set_title("Merge scene and layer descriptions").add_filter("JSON", &["json"]).pick_file() else { return };
+    let Some(path) = crate::platform::native_file_dialog(|| rfd::FileDialog::new().set_title(tr!("Merge scene and layer descriptions")).add_filter("JSON", &["json"]).pick_file()) else { return };
     let result = std::fs::metadata(&path).map_err(|e| e.to_string()).and_then(|meta| {
-        if meta.len() > 64 * 1024 * 1024 { Err("JSON description file exceeds 64 MiB".into()) }
+        if meta.len() > 64 * 1024 * 1024 { Err(tr!("JSON description file exceeds 64 MiB").into()) }
         else { std::fs::read_to_string(&path).map_err(|e| e.to_string()) }
     }).and_then(|content| serde_json::from_str::<Value>(&content).map_err(|e| e.to_string()));
     match result {
@@ -306,11 +306,11 @@ fn import_json(app: &mut App) {
             if let Some(summary) = app.run("description.merge", data) {
                 let scenes = summary.get("scenesAdded").and_then(Value::as_u64).unwrap_or(0);
                 let layers = summary.get("layersAdded").and_then(Value::as_u64).unwrap_or(0);
-                app.status_ok(format!("Descriptions merged: {scenes} scenes, {layers} layers added"));
+                app.status_ok(tr!("Descriptions merged: {scenes} scenes, {layers} layers added", scenes = scenes, layers = layers));
                 app.explorer.changed();
             }
         }
-        Err(e) => app.status_err(format!("Could not read descriptions: {e}")),
+        Err(e) => app.status_err(tr!("Could not read descriptions: {e}", e = e)),
     }
 }
 
@@ -319,6 +319,7 @@ fn import_json(app: &mut App) {
 #[cfg(not(target_arch = "wasm32"))]
 fn json_icon_button(ui: &mut egui::Ui, name: &str, fallback: Icon, tooltip: &str) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(25.0, 25.0), Sense::click());
+    a11y::control(ui, &response, WidgetType::Button, tooltip, None);
     let response = response.on_hover_text(tooltip);
     if response.hovered() { ui.painter().rect_filled(rect, T.rc(), T.hover); }
     let glyph = rect.shrink(4.0);
@@ -334,7 +335,8 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
     // The search, display options and two non-destructive JSON actions.
     let mut do_export = false;
     let mut do_import = false;
-    ui.horizontal(|ui| {
+    let narrow = ui.available_width() < 300.0;
+    ui.horizontal_wrapped(|ui| {
         // Reserve room for the Show menu and our two JSON action buttons.
         let menu_w_id = ui.id().with("explorer_show_w");
         let menu_w = ui.data(|d| d.get_temp::<f32>(menu_w_id)).unwrap_or(72.0) + ui.spacing().item_spacing.x;
@@ -343,12 +345,13 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
         let search = ui.add(
             egui::TextEdit::singleline(&mut app.explorer.filter)
                 .hint_text(tr!("Search"))
-                .desired_width((ui.available_width() - menu_w - json_buttons_w).max(crate::theme::MIN_FIELD))
+                .desired_width((ui.available_width() - if narrow { 12.0 } else { menu_w + json_buttons_w }).max(crate::theme::MIN_FIELD))
         );
         search.set_name(tr!("Search the Movie Explorer"));
         if search.changed() {
             app.explorer.changed();
         }
+        if narrow { ui.end_row(); }
         let menu = ui.menu_button(tr!("Show"), |ui| {
             let mut changed = false;
             let s = &mut app.explorer.show.0;
@@ -382,8 +385,8 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
         menu.response.on_hover_text(tr!("What the Movie Explorer shows")).set_name(tr!("Show in the Movie Explorer"));
         #[cfg(not(target_arch = "wasm32"))]
         {
-            do_export = json_icon_button(ui, "save_json", Icon::SaveJson, "Save descriptions and scene/layer hierarchy as JSON");
-            do_import = json_icon_button(ui, "load_json", Icon::LoadJson, "Merge descriptions and missing scenes/layers from JSON");
+            do_export = json_icon_button(ui, "save_json", Icon::SaveJson, tr!("Save descriptions and scene/layer hierarchy as JSON"));
+            do_import = json_icon_button(ui, "load_json", Icon::LoadJson, tr!("Merge descriptions and missing scenes/layers from JSON"));
         }
     });
     #[cfg(not(target_arch = "wasm32"))]
@@ -412,10 +415,12 @@ fn list(app: &mut App, ui: &mut egui::Ui, t: &Tree) {
     let mut edit_windows = Vec::new();
     let room = (ui.available_height() - 8.0).clamp(140.0, 320.0);
     let filtering = !app.explorer.filter.trim().is_empty();
-    egui::ScrollArea::vertical().id_salt("explorer_rows").max_height(room).auto_shrink([false, true]).show_rows(ui, TARGET, t.rows.len(), |ui, range| {
+    let list_width = ui.available_width();
+    egui::ScrollArea::vertical().id_salt("explorer_rows").max_width(list_width).max_height(room).auto_shrink([false, true]).show_rows(ui, TARGET, t.rows.len(), |ui, range| {
         for i in range {
             let Some(r) = t.rows.get(i) else { continue };
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), TARGET), Sense::click());
+            let width = ui.available_width().min(ui.clip_rect().right() - ui.cursor().left()).max(1.0);
+            let (rect, resp) = ui.allocate_exact_size(vec2(width, TARGET), Sense::click());
             let on = app.explorer.selected.as_deref() == Some(r.key.as_str());
             let p = ui.painter();
             if on || resp.hovered() {
@@ -424,7 +429,7 @@ fn list(app: &mut App, ui: &mut egui::Ui, t: &Tree) {
             if on {
                 p.rect_filled(Rect::from_min_size(rect.left_top(), vec2(3.0, rect.height())), 0.0, T.accent);
             }
-            let indent = 6.0 + r.depth.min(24) as f32 * 14.0;
+            let indent = (6.0 + r.depth.min(24) as f32 * 14.0).min((rect.width() - 85.0).max(0.0));
             let chevron = Rect::from_center_size(pos2(rect.left() + indent + 6.0, rect.center().y), vec2(12.0, 12.0));
             let icon = Rect::from_center_size(pos2(rect.left() + indent + 22.0, rect.center().y), vec2(14.0, 14.0));
             if r.children && !filtering {
@@ -438,6 +443,7 @@ fn list(app: &mut App, ui: &mut egui::Ui, t: &Tree) {
             let edit_rect = Rect::from_center_size(pos2(icon.right() + 13.0, rect.center().y), vec2(23.0, 23.0));
             let edit_response = edit_target.as_ref().map(|(_, editor)| {
                 let response = ui.interact(edit_rect, ui.id().with(("description.edit", r.key.as_str())), Sense::click());
+                a11y::control(ui, &response, WidgetType::Button, &tr!("Edit description: {title}", title = editor.title), None);
                 if response.hovered() {
                     ui.painter().rect_filled(edit_rect, T.rc(), T.hover);
                 }

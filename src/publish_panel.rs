@@ -138,11 +138,7 @@ fn begin(app: &mut App, params: &Value, threaded: bool) {
         app.status_err(tr!("Publishing is already running"));
         return;
     }
-    let only = match publish::formats_param(params) {
-        Ok(o) => o,
-        Err(e) => return app.status_err(crate::i18n::t_dyn(&e.to_string()).into_owned()),
-    };
-    let steps = match publish::plan(&app.s.doc, app.s.path.as_deref(), only.as_deref()) {
+    let steps = match publish::plan_from_params(&app.s.doc, app.s.path.as_deref(), params) {
         Ok(s) => s,
         Err(e) => {
             if app.s.path.is_none() && !crate::platform::WEB {
@@ -150,7 +146,7 @@ fn begin(app: &mut App, params: &Value, threaded: bool) {
                 app.status_err(tr!("Save the document first: Publish writes its files beside it."));
                 app.invoke("file.save_as");
             } else {
-                app.status_err(crate::i18n::t_dyn(&e).into_owned());
+                app.status_err(crate::i18n::t_dyn(&e.to_string()).into_owned());
                 app.publish.open = true;
             }
             return;

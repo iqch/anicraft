@@ -96,7 +96,7 @@ fn mask_types() -> [(&'static str, &'static str, &'static str); 3] {
 
 /// Visibility outside a layer's authored frames. Only symbol time differs between Hold
 /// and Continue; the visible artwork stays the first or last authored keyframe.
-fn outside_mode(ui: &mut egui::Ui, id: &'static str, mode: &mut OutsideFrameMode) {
+fn outside_mode(ui: &mut egui::Ui, id: &'static str, mode: &mut OutsideFrameMode, name: &str) {
     let label = |value: OutsideFrameMode| match value {
         OutsideFrameMode::Off => tr!("Off"),
         OutsideFrameMode::Hold => tr!("Hold"),
@@ -106,7 +106,7 @@ fn outside_mode(ui: &mut egui::Ui, id: &'static str, mode: &mut OutsideFrameMode
         for value in OutsideFrameMode::ALL {
             ui.selectable_value(mode, value, label(value));
         }
-    }).response.on_hover_text(tr!("Off: hide outside frames. Hold: show the boundary artwork with frozen symbol animation. Continue: show boundary artwork with running symbol animation. Gaps inside the timeline remain empty."));
+    }).response.named(name).on_hover_text(tr!("Off: hide outside frames. Hold: show the boundary artwork with frozen symbol animation. Continue: show boundary artwork with running symbol animation. Gaps inside the timeline remain empty."));
 }
 
 /// Exposure weights are editable numerically and shown as a cubic spline.
@@ -229,7 +229,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     let mut is_open = true;
     let mut close_clicked = false;
     let mut name_has_focus = false;
-    egui::Window::new(tr!("Layer Properties"))
+    let shown = egui::Window::new(tr!("Layer Properties"))
         .id(egui::Id::new("layer_props"))
         .open(&mut is_open)
         .collapsible(true)
@@ -285,7 +285,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                                         }
                                     });
                                 }
-                            });
+                            }).response.set_name(tr!("Layer type"));
                     }
                 });
                 if d.ty == "mask" {
@@ -297,16 +297,16 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                                 for (key, label, what) in mask_types() {
                                     ui.selectable_value(&mut d.mask, key.to_string(), label).on_hover_text(what);
                                 }
-                            });
+                            }).response.set_name(tr!("Mask type"));
                     });
                 }
                 if !matches!(kind, LayerKind::Folder | LayerKind::Camera) {
                     ui.separator();
                     form_row(ui, FORM_LABEL_DIALOG, tr!("Before first frame"), |ui| {
-                        outside_mode(ui, "layer_pre_visibility", &mut d.pre_visibility);
+                        outside_mode(ui, "layer_pre_visibility", &mut d.pre_visibility, tr!("Before first frame"));
                     });
                     form_row(ui, FORM_LABEL_DIALOG, tr!("After last frame"), |ui| {
-                        outside_mode(ui, "layer_post_visibility", &mut d.post_visibility);
+                        outside_mode(ui, "layer_post_visibility", &mut d.post_visibility, tr!("After last frame"));
                     });
                 }
                 ui.separator();
@@ -394,6 +394,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 });
             });
         });
+    crate::a11y::name_title_bar(&shown, tr!("Layer Properties"));
     let pointer_down = ctx.input(|i| i.pointer.primary_down());
     apply(app, &mut d, name_has_focus && is_open && !close_clicked, pointer_down && is_open && !close_clicked);
     if is_open && !close_clicked { app.layer_props = Some(d); }

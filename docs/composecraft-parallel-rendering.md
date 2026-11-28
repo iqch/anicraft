@@ -47,3 +47,11 @@ Regression candidates added in this delta:
 - `refresh_stamp_rejects_old_frame_revision_and_replaced_session`: stale refresh protection.
 
 Run native checks and existing color, crop, tile-origin, motion-blur and export tests, then benchmark a compatible graph at Stage native resolution with FX enabled/disabled. Check Auto mode editing, playback/frame replacement, zoom/pan, external editor refresh after changing a frame, export and closing while an FX graph is active. Keep the existing `ANICRAFT_FREEZE_LOG` diagnostics if a hang recurs. Runtime API compatibility was inspected against the supplied CORE-R18 files; compilation, actual concurrency measurements, performance gains and Windows shutdown behaviour still require the consumer build and tests.
+
+## AC-MERGE-R10: native presentation and error contract
+
+The Stage presentation filter preserves the support of the flattened native raster: a screen sample whose native pixel cell is fully transparent is transparent; bilinear premultiplied interpolation remains inside that support. This prevents zoom from resurrecting alpha outside an isolated hard Crop. It is a preview sampling rule, not a per-layer crop mask: where another layer covers the boundary, interpolation of the flattened image may still mix adjacent colours. Transparent artwork edges may also appear sharper than before; visual validation is required. Export sampling is unchanged.
+
+Embedded runtime errors are reported and propagated as `RenderError::Composition`. The Stage service uses its existing direct unfiltered display-list fallback (at the requested zoom), rather than presenting a native raster with missing FX. This preserves editable geometry; all effects can be absent in that fallback frame. Export returns an error rather than silently omitting the failing effect. The CPU and WGSL Tint formula remains `weight = amount * tint.a`, with unchanged source alpha. Regression tests check both alpha and RGB.
+
+R10 is a candidate until native targeted tests and visual checks pass. The previously successful R09 lockfile stays unchanged during this check.

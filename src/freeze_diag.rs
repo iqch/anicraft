@@ -100,7 +100,7 @@ fn monitor() -> Option<&'static Arc<Monitor>> {
             started: AtomicBool::new(false),
             exiting: AtomicBool::new(false),
         });
-        write(&value.path, "--- AniCraft freeze monitor started ---");
+        write(&value.path, "--- AniCraft freeze monitor started ---"); // i18n-exempt: English watchdog log
         let watching = Arc::clone(&value);
         let _ = thread::Builder::new().name("anicraft-freeze-watchdog".into()).spawn(move || {
             let mut last_report_ms = 0;
@@ -119,7 +119,7 @@ fn monitor() -> Option<&'static Arc<Monitor>> {
                     last_report_ms = now;
                     let phase = Phase::from_u8(watching.phase.load(Ordering::Relaxed));
                     write(&watching.path, &format!(
-                        "{now} ms | WATCHDOG no UI progress for {since} ms | last={} | in_frame={inside} | after_bridge={after_bridge} | exiting={exiting}",
+                        "{now} ms | WATCHDOG no UI progress for {since} ms | last={} | in_frame={inside} | after_bridge={after_bridge} | exiting={exiting}", // i18n-exempt: English watchdog log
                         phase.label(),
                     ));
                 }
@@ -140,14 +140,14 @@ pub(crate) fn mark(phase: Phase) {
         Phase::ExitBegin | Phase::ExitCallbackDone | Phase::EventLoopReturned => {
             m.exiting.store(!matches!(phase, Phase::EventLoopReturned), Ordering::Relaxed);
             m.inside_frame.store(false, Ordering::Relaxed);
-            write(&m.path, &format!("{ms} ms | {}", phase.label()));
+            write(&m.path, &format!("{ms} ms | {}", phase.label())); // i18n-exempt: English watchdog log
         },
         Phase::FrameDone => m.inside_frame.store(false, Ordering::Relaxed),
         Phase::BridgeDone => {
             m.until_ms.store(ms.saturating_add(60_000), Ordering::Relaxed);
-            write(&m.path, &format!("{ms} ms | bridge.import.done | next 60s monitored"));
+            write(&m.path, &format!("{ms} ms | bridge.import.done | next 60s monitored")); // i18n-exempt: English watchdog log
         },
-        Phase::BridgeBegin => write(&m.path, &format!("{ms} ms | bridge.import.begin")),
+        Phase::BridgeBegin => write(&m.path, &format!("{ms} ms | bridge.import.begin")), // i18n-exempt: English watchdog log
         _ => {},
     }
 }

@@ -600,7 +600,13 @@ mod tests {
         let serialized = crate::format::to_json(&session.doc).unwrap();
         let decoded = crate::format::from_json(&serialized).unwrap();
         assert_eq!(decoded.references.symbol_libraries[0].folders, vec!["Characters"]);
-        assert_eq!(decoded.references.symbol_libraries[0].symbol_entries[0].folder, "Characters");
+        // Catalog entries are sorted by folder, then name; root symbols come first.
+        // Verify placement by symbol identity rather than position in the sorted list.
+        let entries = &decoded.references.symbol_libraries[0].symbol_entries;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.iter().find(|e| e.name == "Ball").unwrap().folder, "Characters");
+        assert_eq!(entries.iter().find(|e| e.name == "Star").unwrap().folder, "");
+        assert_eq!(entries[0].name, "Star", "root entries precede nested entries");
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -842,28 +842,39 @@ pub fn reads_file(cmd: &str) -> bool {
     matches!(cmd, "file.open" | "plugin.install" | "file.import" | "file.import_to_library" | "brush.preset_import" | "filter.preset_import" | "swatch.import")
 }
 
+/// Unit tests exercise the UI headlessly: a native picker is always cancelled there.
+/// Keep the real picker lazy so even its construction is skipped in tests.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn native_file_dialog(pick: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    if cfg!(test) { None } else { pick() }
+}
+
 /// Shows the platform's own dialog (Windows common dialog, macOS panel, Linux XDG portal), with
 /// `title` already in the interface language. `None` when cancelled.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn file_dialog(cmd: &str, title: &str, default_name: &str) -> Option<PathBuf> {
     let (label, exts) = filters(cmd);
-    let (label, d) = (crate::i18n::t(label), rfd::FileDialog::new().set_title(title));
-    match cmd {
-        c if reads_file(c) => d.add_filter(label, exts).pick_file(),
-        "file.export_png_sequence" => d.pick_folder(),
-        _ => d.add_filter(label, exts).set_file_name(default_name).save_file(),
-    }
+    native_file_dialog(|| {
+        let (label, d) = (crate::i18n::t(label), rfd::FileDialog::new().set_title(title));
+        match cmd {
+            c if reads_file(c) => d.add_filter(label, exts).pick_file(),
+            "file.export_png_sequence" => d.pick_folder(),
+            _ => d.add_filter(label, exts).set_file_name(default_name).save_file(),
+        }
+    })
 }
 
 /// The platform's save dialog for a file type that isn't a command's (an exporter plug-in's,
 /// ADR 0088): `label` names it in the filter, `ext` without the dot. `None` when cancelled.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn save_dialog(title: &str, label: &str, ext: &str, dir: Option<&std::path::Path>, default_name: &str) -> Option<PathBuf> {
-    let mut d = rfd::FileDialog::new().set_title(title).add_filter(label, &[ext]).set_file_name(default_name);
-    if let Some(dir) = dir.filter(|d| d.is_dir()) {
-        d = d.set_directory(dir);
-    }
-    d.save_file()
+    native_file_dialog(|| {
+        let mut d = rfd::FileDialog::new().set_title(title).add_filter(label, &[ext]).set_file_name(default_name);
+        if let Some(dir) = dir.filter(|d| d.is_dir()) {
+            d = d.set_directory(dir);
+        }
+        d.save_file()
+    })
 }
 
 /// In a browser: asks for a file with the browser's file picker. It arrives later through
@@ -909,6 +920,15 @@ pub fn set_unsaved(unsaved: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn native_file_dialogs_cancel_in_tests() {
+        assert!(native_file_dialog(|| panic!("native picker must not run in a unit test")).is_none());
+        assert!(file_dialog("file.open", "Open", "unused.anicraft").is_none());
+        assert!(file_dialog("file.export_png_sequence", "Export", "unused").is_none());
+        assert!(save_dialog("Export", "JSON", "json", None, "unused.json").is_none());
+    }
 
     #[test]
     fn the_mac_menu_row_is_never_under_an_opaque_title_bar() {

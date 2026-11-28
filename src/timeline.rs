@@ -364,7 +364,7 @@ fn volume(app: &mut App, ui: &mut egui::Ui) {
 }
 
 /// The header's volume slider, in points: short, as the header is full.
-const VOLUME_W: f32 = 56.0;
+const VOLUME_W: f32 = 44.0;
 
 /// The timeline header's tools, beside the dock's tabs (ADR 0075): transport, readouts, frame
 /// and tween buttons, `width` wide at most. What doesn't fit scrolls sideways (Shift+wheel) in
@@ -1532,10 +1532,10 @@ fn frame_view_button(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.separator();
         if app.s.editing.is_empty() {
-            ui.label("Scene duration (frames; 0 = auto)");
+            ui.label(tr!("Scene duration (frames; 0 = auto)"));
             let current = app.s.doc.scenes.get(app.s.scene).map_or(0, |s| s.duration_frames);
             let mut duration = current;
-            if ui.add(egui::DragValue::new(&mut duration).range(0..=anicraft_engine::MAX_FRAME)).changed() {
+            if ui.add(egui::DragValue::new(&mut duration).range(0..=anicraft_engine::MAX_FRAME)).named(tr!("Scene duration")).changed() {
                 if let Err(error) = app.s.execute("scene.set_duration", &serde_json::json!({"frames": duration})) {
                     app.status_err(error.to_string());
                 }

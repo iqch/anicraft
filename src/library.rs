@@ -128,8 +128,6 @@ impl ReferenceRow {
 struct ReferencePreview {
     key: (ReferenceRow, StateId),
     texture: Option<egui::TextureHandle>,
-    kind: Option<SymbolKind>,
-    frames: Option<usize>,
 }
 
 /// The first item in the Library: its first symbol, else its first bitmap, else sound.
@@ -1116,22 +1114,18 @@ fn preview(app: &mut App, ui: &mut egui::Ui) {
         let key = (source.clone(), app.s.state);
         if app.library.reference_preview.as_ref().is_none_or(|p| p.key != key) {
             let mut texture = None;
-            let mut kind = None;
-            let mut frames = None;
             if let Some(name) = &source.symbol {
                 if let Ok(path) = anicraft_engine::reference_symbols::resolve_path(app.s.path.as_deref(), &source.path) {
                     if let Ok(doc) = anicraft_engine::format::load(&path) {
                         if let Some(symbol) = doc.library.iter().find(|s| {
                             s.name == *name && doc.parent_of(LibraryEntry::Item(LibraryItem::Symbol(s.id))).map(|id| doc.entry_path(LibraryEntry::Folder(id))).unwrap_or_default() == source.folder
                         }) {
-                            kind = Some(symbol.kind);
-                            frames = Some(symbol.timeline.frame_count() as usize);
                             texture = picture(ui.ctx(), &doc, LibraryItem::Symbol(symbol.id), rect.shrink(6.0));
                         }
                     }
                 }
             }
-            app.library.reference_preview = Some(ReferencePreview { key, texture, kind, frames });
+            app.library.reference_preview = Some(ReferencePreview { key, texture });
         }
         if let Some(tex) = app.library.reference_preview.as_ref().and_then(|p| p.texture.as_ref()) {
             let size = tex.size_vec2() / ui.ctx().pixels_per_point();

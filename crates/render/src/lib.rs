@@ -765,7 +765,13 @@ pub(crate) fn apply_layer_fx_to_pixmap_in_view(pm: &mut Pixmap, doc: Option<&Doc
                     let context = format!("FX #{} frame={} input={}x{}", fx.instance_id, frame, pm.width, pm.height);
                     let result = fx.parameters.get("script").ok_or_else(|| "missing composition script".to_owned())
                         .and_then(|script| render_composecraft_fx(pm, doc, view, script, frame));
-                    if let Err(message) = result { report_composecraft_error(format!("{context}: {message}; layer pixels preserved")); }
+                    if let Err(message) = result {
+                        let message = format!("{context}: {message}");
+                        report_composecraft_error(message.clone());
+                        // The Stage service can draw the unfiltered display list at the
+                        // requested view. Export must not silently publish missing FX.
+                        return Err(RenderError::Composition(message));
+                    }
                 }
             }
             "anicraft.builtin.blur" => {
@@ -2316,12 +2322,14 @@ mod layer_fx_cpu_tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn invalid_embedded_script_preserves_pixels_and_continues_other_effects() {
+    fn invalid_embedded_script_preserves_pixels_and_reports_failure() {
         let original = [0.2, 0.3, 0.4, 1.0];
         let mut image = Pixmap { width: 1, height: 1, data: vec![original] };
         let fx = LayerFx { instance_id: 991, package: anicraft_doc::COMPOSECRAFT_FX_PACKAGE.into(), enabled: true, parameters: BTreeMap::new() };
-        apply_layer_fx_to_pixmap(&mut image, None, &[fx], 1.0, 1).unwrap();
-        assert_eq!(image.data[0], original);
+        let following = LayerFx { instance_id: 992, package: "anicraft.builtin.tint".into(), enabled: true, parameters: BTreeMap::new() };
+        let error = apply_layer_fx_to_pixmap(&mut image, None, &[fx, following], 1.0, 1).unwrap_err();
+        assert!(matches!(error, RenderError::Composition(ref reason) if reason.contains("missing composition script") && reason.contains("FX #991")));
+        assert_eq!(image.data[0], original, "a failing effect must not modify the source or execute following effects");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2514,11 +2522,21 @@ mod layer_fx_cpu_tests {
         let mut parameters = BTreeMap::new();
         parameters.insert("tint".to_string(), serde_json::json!([1.0, 0.0, 0.0, 0.5]));
         let fx = LayerFx { instance_id: 1, package: "anicraft.builtin.tint".into(), enabled: true, parameters };
-        apply_layer_fx_to_pixmap(&mut image, None, &[fx], 1.0, 1).unwrap();
+        apply_layer_fx_to_pixmap(&mut image, None, std::slice::from_ref(&fx), 1.0, 1).unwrap();
+        // The built-in WGSL and CPU Tint mix premultiplied RGB with
+        // weight = amount * tint alpha. Coverage is never multiplied by tint alpha.
         let px = image.data[0];
-        assert!((px[0] - 0.4).abs() < 0.0001);
-        assert!((px[1]).abs() < 0.0001);
-        assert!((px[2]).abs() < 0.0001);
-        assert!((px[3] - 0.4).abs() < 0.0001);
+        for (actual, expected) in px.iter().zip([0.5_f32, 0.2, 0.3, 0.8]) {
+            assert!((*actual - expected).abs() < 0.0001, "Tint: {px:?}");
+        }
+        let mut fx = fx;
+        for (amount, expected) in [(0.0, [0.2, 0.4, 0.6, 0.8]), (0.5, [0.35, 0.3, 0.45, 0.8])] {
+            image.data[0] = [0.2, 0.4, 0.6, 0.8];
+            fx.parameters.insert("amount".into(), serde_json::json!(amount));
+            apply_layer_fx_to_pixmap(&mut image, None, std::slice::from_ref(&fx), 1.0, 1).unwrap();
+            for (actual, expected) in image.data[0].iter().zip(expected) {
+                assert!((*actual - expected).abs() < 0.0001, "Tint amount {amount}: {:?}", image.data[0]);
+            }
+        }
     }
 }

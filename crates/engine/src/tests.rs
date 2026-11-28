@@ -508,6 +508,19 @@ fn save_load_round_trip() {
 /// Adversarial params for every command: must return Ok or Err, never panic.
 #[test]
 fn panic_hunt_every_command() {
+    // Opt-in progress log for diagnosing slow/stalled runs without changing test coverage.
+    use std::io::Write as _;
+    let trace_start = std::time::Instant::now();
+    let mut trace_file = std::env::var_os("ANICRAFT_PANIC_HUNT_TRACE").map(|path| {
+        std::io::BufWriter::new(std::fs::File::create(path).expect("create panic-hunt trace"))
+    });
+    let mut trace = |message: &str| {
+        if let Some(file) = trace_file.as_mut() {
+            writeln!(file, "{:>10.3}s {message}", trace_start.elapsed().as_secs_f64()).expect("write panic-hunt trace");
+            file.flush().expect("flush panic-hunt trace");
+        }
+    };
+    trace("setup begin");
     let mut hostile: Vec<Value> = vec![
         Value::Null,
         json!({}),
@@ -881,40 +894,65 @@ Exec=evil", "data_home": "relative/share", "refresh": false}),
     let inner = grouped.visible_elements().into_iter().find(|e| matches!(e.kind, anicraft_doc::ElementKind::Group { .. })).map(|e| e.id.0).unwrap();
     grouped.execute("symbol.edit", &json!({"id": inner})).unwrap();
     assert_eq!(grouped.editing.len(), 2, "the fuzz starts inside a group inside a group");
-    for start in [Session::default(), Session::new(sample::demo()), Session::new(with_sound), on_path, raw, rig, shaped, warped, layered, in_symbol, keyed, library, button, grouped, eased] {
+    trace("setup complete");
+    let states = [Session::default(), Session::new(sample::demo()), Session::new(with_sound), on_path, raw, rig, shaped, warped, layered, in_symbol, keyed, library, button, grouped, eased];
+    let state_names = ["default", "demo", "sound", "path", "raw", "rig", "shaped", "warped", "layered", "in_symbol", "keyed", "library", "button", "grouped", "eased"];
+    for (state, start) in states.into_iter().enumerate() {
+        let name = state_names[state];
+        trace(&format!("state {state} {name} begin; {} hostile inputs", hostile.len()));
         let mut s = start;
         for spec in commands().iter().filter(|c| !skip(c.id)) {
-            for p in &hostile {
-                let _ = s.execute(spec.id, p);
-            }
-            // and with a selection present
-            let _ = s.execute("edit.select_all", &json!({}));
-            for p in &hostile {
-                let _ = s.execute(spec.id, p);
+            for pass in 0..2 {
+                if pass == 1 {
+                    trace(&format!("state {state} command {} select_all begin", spec.id));
+                    let _ = s.execute("edit.select_all", &json!({}));
+                }
+                trace(&format!("state {state} command {} pass {pass} begin", spec.id));
+                let command_start = std::time::Instant::now();
+                for (index, p) in hostile.iter().enumerate() {
+                    if index % 32 == 0 {
+                        trace(&format!("state {state} command {} pass {pass} input {index}", spec.id));
+                    }
+                    let started = std::time::Instant::now();
+                    let _ = s.execute(spec.id, p);
+                    let elapsed = started.elapsed();
+                    if elapsed.as_secs_f64() >= 1.0 {
+                        trace(&format!("SLOW state {state} command {} pass {pass} input {index}: {:.3}s", spec.id, elapsed.as_secs_f64()));
+                    }
+                }
+                trace(&format!("state {state} command {} pass {pass} done {:.3}s", spec.id, command_start.elapsed().as_secs_f64()));
             }
         }
         // The document must still evaluate and render, and so must what the stage shows.
         for f in [0, 1, 5, 47, 1000] {
+            trace(&format!("state {state} render frame {f} begin"));
             let _ = anicraft_render::render_frame(&s.doc, f, 0.1);
         }
+        trace(&format!("state {state} stage picture begin"));
         s.hit_area = Some((anicraft_doc::Rgba::WHITE, 0.4));
         let pic = s.stage_picture();
         // ...and every button's hit area draws, under a pointer that goes over and presses.
+        trace(&format!("state {state} hit overlay begin"));
         let mut ns = anicraft_doc::player::NoScripts;
         let st = anicraft_doc::player::start(&s.doc, &mut ns).state;
         let p = anicraft_geom::Vec2::new(640.0, 400.0);
         let st = anicraft_doc::player::input(&s.doc, &st, &[anicraft_doc::player::Event::Move(p), anicraft_doc::player::Event::Down(p), anicraft_doc::player::Event::Up(p)], &mut ns).state;
         let _ = anicraft_render::render(&anicraft_doc::player::hit_overlay(&s.doc, &st, anicraft_doc::Rgba::WHITE, 0.4), &anicraft_render::View { transform: anicraft_geom::Affine::scale(0.1, 0.1), width: 128, height: 72, background: None });
+        trace(&format!("state {state} picture render begin"));
         let _ = anicraft_render::render_frame(&pic.doc, pic.frame, 0.1);
         // ...and its sounds lay out and mix.
+        trace(&format!("state {state} audio begin"));
         let voices = anicraft_doc::sound::voices(&s.doc, 8000);
         let mut out = vec![0.0; 2 * 4096];
         anicraft_doc::audio::mix(&voices, 8000, Default::default(), 0, &mut out);
         // ...and its Library tree stays whole: nothing a load would have to repair.
+        trace(&format!("state {state} sanitize begin"));
         let mut loaded = s.doc.clone();
         loaded.sanitize();
         assert_eq!(loaded.library_tree, s.doc.library_tree);
+        trace(&format!("state {state} done"));
     }
+    trace("complete");
 }
 
 #[test]
