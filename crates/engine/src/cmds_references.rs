@@ -335,7 +335,7 @@ fn place_linked_symbol(s: &mut Session, p: &Value) -> Result<Value> {
     let handle = SymbolId(s.doc.alloc_id());
     let id = ElementId(s.doc.alloc_id());
     let el = Element { id, name: format!("{namespace}::{name}"), transform: Affine::translate(x as f32,y as f32), color: ColorEffect::default(),
-        kind: ElementKind::Symbol { symbol: handle, loop_mode: LoopMode::Loop, first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new() , playback: Default::default()} };
+        kind: ElementKind::Symbol { symbol: handle, loop_mode: LoopMode::Loop, first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new() , playback: Default::default(), pivot: None } };
     s.editable_keyframe()?.elements.push(Arc::new(el));
     s.doc.references.linked_symbols.push(LinkedSymbol { id: handle, namespace, symbol: name, folder, source_kind, scene: None });
     crate::reference_symbols::refresh(&mut s.doc, s.path.as_deref());
@@ -450,7 +450,7 @@ fn place_scene_movieclip(s: &mut Session, p: &Value) -> Result<Value> {
         id, name: format!("{namespace}:{scene}"), transform: Affine::translate(x as f32, y as f32),
         color: ColorEffect::default(),
         kind: ElementKind::Symbol { symbol: handle, loop_mode: LoopMode::Loop, first_frame: 0,
-            blend: Default::default(), filters: Vec::new(), events: Vec::new() , playback: Default::default()},
+            blend: Default::default(), filters: Vec::new(), events: Vec::new() , playback: Default::default(), pivot: None },
     };
     s.editable_keyframe()?.elements.push(Arc::new(instance));
     s.doc.references.linked_symbols.push(LinkedSymbol {

@@ -1,229 +1,216 @@
-//! Minimal, deliberately loopback-only JSON-line command endpoint.
-//! Each line is {"id":1,"method":"engine.execute","params":{"command":"...","params":{}}}.
-//! Responses are one JSON line. The UI thread alone touches the engine session.
-use crate::app::App;
-use crate::a11y::Named;
-use serde_json::{Value, json};
-use std::{io::{self, BufRead, BufReader, Write}, net::{TcpListener, TcpStream}, sync::{Arc, atomic::{AtomicBool, Ordering}, mpsc}, thread, time::Duration};
+//! Remote control (ADR 0104, `docs/control-protocol.md`): `anicraft --mcp-control <port>` opens a
+//! control port on this computer, and an assistant (through `anicraft-cli mcp --bridge`) edits
+//! the open document live. The port, its threads and the tools are `anicraft_cli::control`'s;
+//! this module runs each call on the window's session at the start of a frame, writes the
+//! run's token to `control.json` in the settings folder, and removes it on exit.
+//!
+//! A call that edits waits while the person is dragging (or a plug-in dialog has its preview
+//! open), so the two never share an undo step. Typing in a field doesn't hold it back: the
+//! person's typed change is committed as its own step first, as clicking elsewhere would.
 
-const MAX_REQUEST_BYTES: usize = 64 * 1024 * 1024;
-const MAX_SVG_BYTES: usize = 48 * 1024 * 1024;
+use crate::app::{App, Drag};
+use crate::platform;
+use anicraft_cli::{control, mcp};
+use anicraft_engine::Session;
+use serde_json::Value;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::Arc;
 
-struct Request { value: Value, reply: mpsc::SyncSender<Value> }
-
-pub(crate) struct Remote {
-    port: Option<u16>,
-    chosen: u16,
-    stop: Option<Arc<AtomicBool>>,
-    requests: Option<mpsc::Receiver<Request>>,
-    error: String,
-}
-impl Default for Remote {
-    fn default() -> Self { Self {port:None, chosen:7980, stop:None, requests:None, error:String::new()} }
-}
-impl Drop for Remote {
-    fn drop(&mut self) { self.stop(); }
-}
-impl Remote {
-    pub(crate) fn stop(&mut self) {
-        if let Some(flag) = self.stop.take() { flag.store(true, Ordering::Relaxed); }
-        self.port = None;
-        self.requests = None;
-    }
-    /// Startup equivalent of VectorCraft's --control <port>. The listener remains
-    /// loopback-only, and the API Control menu can still disable it later.
-    pub(crate) fn activate(&mut self, port: u16, ctx: egui::Context) -> Result<(), String> {
-        if port == 0 { return Err("port must be between 1 and 65535".into()); }
-        self.chosen = port;
-        self.start(ctx)
-    }
-    fn start(&mut self, ctx: egui::Context) -> Result<(), String> {
-        if self.port.is_some() { return Err(tr!("Already listening").into()); }
-        let listener = TcpListener::bind(("127.0.0.1", self.chosen)).map_err(|e| e.to_string())?;
-        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
-        let (tx, rx) = mpsc::sync_channel::<Request>(32);
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        thread::Builder::new().name("anicraft-control".into()).spawn(move || {
-            while !flag.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((stream,_)) => {
-                        // Windows can inherit a non-blocking accepted socket from the listener.
-                        // The per-client BufReader below expects blocking reads with timeouts.
-                        if let Err(error) = stream.set_nonblocking(false) {
-                            trace(&format!("accepted socket could not enter blocking mode: {error}")); // i18n-exempt: English remote protocol response or diagnostic trace
-                            continue;
-                        }
-                        let tx = tx.clone(); let ctx = ctx.clone();
-                        let _ = thread::Builder::new().name("anicraft-client".into()).spawn(move || client(stream, tx, ctx));
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => thread::sleep(Duration::from_millis(30)),
-                    Err(_) => break,
-                }
-            }
-        }).map_err(|e| e.to_string())?;
-        self.requests = Some(rx); self.stop = Some(stop); self.port = Some(port);
-        Ok(())
-    }
-    /// Returns true if a bridge import was executed this frame. The caller
-    /// can defer Python/Qt event pumping until the next frame so an image update
-    /// and a nested Qt message pump are not executed in one UI callback.
-    pub(crate) fn poll(&mut self, app: &mut App) -> bool {
-        let Some(rx) = &self.requests else { return false };
-        let mut imported = false;
-        for _ in 0..16 {
-            let Ok(req) = rx.try_recv() else { break };
-            let id = req.value.get("id").cloned().unwrap_or(Value::Null);
-            let method = req.value.get("method").and_then(Value::as_str).unwrap_or("");
-            let params = req.value.get("params").cloned().unwrap_or_else(|| json!({}));
-            let is_bridge = method == "engine.execute" && params.get("command").and_then(Value::as_str) == Some("bridge.import_svg");
-            let start = std::time::Instant::now();
-            if is_bridge {
-                crate::freeze_diag::mark(crate::freeze_diag::Phase::BridgeBegin);
-                trace("bridge.import_svg begin on UI thread"); // i18n-exempt: English remote protocol response or diagnostic trace
-            }
-            let result: Result<Value, String> = match method {
-                "automation.status" => Ok(json!({"port":self.port, "maxRequestBytes":MAX_REQUEST_BYTES, "maxSvgBytes":MAX_SVG_BYTES, "supportsEmbeddedImages":true})),
-                "engine.execute" => {
-                    match params.get("command").and_then(Value::as_str) {
-                        Some(command) => app.s.execute(command, params.get("params").unwrap_or(&Value::Null)).map_err(|e| e.to_string()),
-                        None => Err("Missing command".into()), // i18n-exempt: English remote protocol response or diagnostic trace
-                    }
-                },
-                #[cfg(feature="python")]
-                "python.info" => Ok(crate::python::info()),
-                _ => Err("Unknown method".into()), // i18n-exempt: English remote protocol response or diagnostic trace
-            };
-            let answer = match result {
-                Ok(value) => json!({"id":id,"result":value}),
-                Err(message) => json!({"id":id,"error":{"message":message}}),
-            };
-            let _ = req.reply.try_send(answer);
-            if is_bridge {
-                imported = true;
-                crate::freeze_diag::mark(crate::freeze_diag::Phase::BridgeDone);
-                trace(&format!("bridge.import_svg done on UI thread in {} ms", start.elapsed().as_millis())); // i18n-exempt: English remote protocol response or diagnostic trace
-                // Process only one potentially expensive SVG/bitmap import per frame.
-                // Remaining requests are picked up on the next frame.
-                break;
-            }
-        }
-        imported
-    }
-}
-// Optional diagnostics: set ANICRAFT_BRIDGE_LOG to a writable file path.
-fn trace(message: &str) {
-    let Some(path) = std::env::var_os("ANICRAFT_BRIDGE_LOG") else { return };
-    let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(std::path::PathBuf::from(path)) else { return };
-    let _ = writeln!(file, "{:?} {:?} {message}", std::time::SystemTime::now(), thread::current().id());
+/// An open control port.
+pub struct Remote {
+    server: control::Server,
+    /// Calls in arrival order; the first one that edits holds the rest back during a drag.
+    waiting: VecDeque<control::Request>,
+    token: String,
+    /// `control.json`, when it could be written.
+    file: Option<PathBuf>,
 }
 
-// Read one bounded JSON line without first allocating an unbounded input string.
-fn read_request(reader: &mut impl BufRead) -> io::Result<Option<Vec<u8>>> {
-    let mut line = Vec::new();
-    loop {
-        let available = reader.fill_buf().map_err(|error| io::Error::new(error.kind(), format!("read failed after {} bytes: {error}", line.len())))?; // i18n-exempt: English remote protocol response or diagnostic trace
-        if available.is_empty() {
-            if line.is_empty() { return Ok(None); }
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "JSON request ended before newline")); // i18n-exempt: English remote protocol response or diagnostic trace
-        }
-        let take = available.iter().position(|c| *c == b'\n').map_or(available.len(), |index| index + 1);
-        let too_large = line.len().saturating_add(take) > MAX_REQUEST_BYTES;
-        if !too_large { line.extend_from_slice(&available[..take]); }
-        let completed = available.get(take.saturating_sub(1)) == Some(&b'\n');
-        reader.consume(take);
-        if too_large {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "JSON request exceeds 64 MiB")); // i18n-exempt: English remote protocol response or diagnostic trace
-        }
-        if completed { return Ok(Some(line)); }
-    }
+/// Opens the control port; failures go to the status bar (the window still opens).
+pub fn start(app: &mut App, ctx: &egui::Context, port: u16) {
+    // In the settings folder, which a portable install keeps beside the program (ADR 0094):
+    // nothing is written outside it.
+    start_at(app, ctx, port, platform::config_dir().map(|d| d.join(control::CONTROL_FILE)));
 }
 
-fn client(mut stream: TcpStream, tx: mpsc::SyncSender<Request>, ctx: egui::Context) {
-    // Large inline PNG/JPEG data can take longer to transfer and decode than vector-only SVG.
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(120)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(60)));
-    let peer = stream.peer_addr().map(|a| a.to_string()).unwrap_or_else(|_| "unknown".into());
-    trace(&format!("accepted {peer}")); // i18n-exempt: English remote protocol response or diagnostic trace
-    let cloned = match stream.try_clone() { Ok(c) => c, Err(error) => { trace(&format!("clone failed {peer}: {error}")); return } }; // i18n-exempt: English remote protocol response or diagnostic trace
-    let mut reader = BufReader::new(cloned);
-    loop {
-        let line = match read_request(&mut reader) {
-            Ok(Some(line)) => line,
-            Ok(None) => { trace(&format!("closed by peer {peer}")); return }, // i18n-exempt: English remote protocol response or diagnostic trace
-            Err(error) => {
-                trace(&format!("read error {peer}: {error}")); // i18n-exempt: English remote protocol response or diagnostic trace
-                let answer = json!({"id":null,"error":{"message":error.to_string()}});
-                let _ = writeln!(stream, "{answer}");
-                return;
-            }
-        };
-        trace(&format!("received {peer}: {} bytes", line.len())); // i18n-exempt: English remote protocol response or diagnostic trace
-        let request: Value = match serde_json::from_slice(&line) {
-            Ok(v) => v,
-            Err(error) => {
-                trace(&format!("invalid JSON {peer}: {error}")); // i18n-exempt: English remote protocol response or diagnostic trace
-                let answer = json!({"id":null,"error":{"message":format!("Invalid JSON request: {error}")}});
-                let _ = writeln!(stream, "{answer}");
-                return;
-            }
-        };
-        let method = request.get("method").and_then(Value::as_str).unwrap_or("");
-        // A capabilities probe is independent of document/UI state. Answer it on
-        // this network thread, so opening a document or a slow render cannot stall
-        // the sender before the artwork itself is transferred.
-        if method == "automation.status" {
-            let port = stream.local_addr().map(|addr| addr.port()).unwrap_or(0);
-            let answer = json!({"id":request.get("id").cloned().unwrap_or(Value::Null),
-                "result":{"port":port,"maxRequestBytes":MAX_REQUEST_BYTES,
-                "maxSvgBytes":MAX_SVG_BYTES,"supportsEmbeddedImages":true}});
-            if let Err(error) = writeln!(stream, "{answer}") {
-                trace(&format!("status response failed {peer}: {error}")); // i18n-exempt: English remote protocol response or diagnostic trace
-                return;
-            }
-            trace(&format!("status response {peer}")); // i18n-exempt: English remote protocol response or diagnostic trace
-            continue;
-        }
-        let command = request.get("params").and_then(|v| v.get("command")).and_then(Value::as_str).unwrap_or("?").to_owned();
-        trace(&format!("enqueue {peer} method={method} command={command}")); // i18n-exempt: English remote protocol response or diagnostic trace
-        let request_id = request.get("id").cloned().unwrap_or(Value::Null);
-        let (reply, rx) = mpsc::sync_channel(1);
-        if tx.try_send(Request {value:request, reply}).is_err() {
-            trace(&format!("queue full {peer}")); // i18n-exempt: English remote protocol response or diagnostic trace
-            let answer = json!({"id":request_id,"error":{"message":"AniCraft command queue is busy"}});
-            let _ = writeln!(stream, "{answer}");
+/// [`start`], with where `control.json` goes.
+fn start_at(app: &mut App, ctx: &egui::Context, port: u16, file: Option<PathBuf>) {
+    let token = match control::token_from_env().map_or_else(control::new_token, Ok) {
+        Ok(t) => t,
+        Err(e) => {
+            app.status_err(tr!("Remote control is off: {reason}", reason = e));
             return;
         }
-        ctx.request_repaint();
-        let answer = match rx.recv_timeout(Duration::from_secs(120)) {
-            Ok(answer) => answer,
-            Err(error) => {
-                trace(&format!("response timeout {peer} command={command}: {error}")); // i18n-exempt: English remote protocol response or diagnostic trace
-                json!({"id":request_id,"error":{"message":"AniCraft timed out while executing the command"}})
-            }
-        };
-        trace(&format!("response {peer} command={command} error={}", answer.get("error").is_some())); // i18n-exempt: English remote protocol response or diagnostic trace
-        if let Err(error) = writeln!(stream, "{answer}") {
-            trace(&format!("write error {peer}: {error}")); // i18n-exempt: English remote protocol response or diagnostic trace
+    };
+    let wake_ctx = ctx.clone();
+    let server = match control::listen(port, token.clone(), Arc::new(move || wake_ctx.request_repaint())) {
+        Ok(s) => s,
+        Err(e) => {
+            app.status_err(tr!("Remote control is off: port {port} is in use or not allowed ({reason}). Is another AniCraft already open with remote control?", port = port, reason = e));
             return;
         }
-    }
-}
-pub(crate) fn button(app: &mut App, ui: &mut egui::Ui) {
-    let label = app.remote.port.map_or_else(|| tr!("API off").to_owned(), |p| tr!("API :{port}", port = p));
-    ui.menu_button(label, |ui| {
-        ui.label(tr!("Automation · localhost JSON TCP"));
-        if let Some(p) = app.remote.port {
-            ui.label(format!("127.0.0.1:{p}"));
-            if ui.button(tr!("Disable access")).clicked() { app.remote.stop(); ui.close(); }
-        } else {
-            ui.add(egui::DragValue::new(&mut app.remote.chosen).range(1..=65535).prefix(tr!("Port "))).named(tr!("API port"));
-            if ui.button(tr!("Enable access")).clicked() {
-                if let Err(e) = app.remote.start(ui.ctx().clone()) { app.remote.error = e; }
-                else { app.remote.error.clear(); }
-            }
-        }
-        if !app.remote.error.is_empty() { ui.label(&app.remote.error); }
+    };
+    let written = file.as_ref().map(|path| {
+        let contents = control::ControlFile { port: server.port, token: token.clone(), pid: std::process::id(), version: env!("CARGO_PKG_VERSION").to_string() };
+        platform::write_private_file(path, contents.to_json().to_string().as_bytes())
     });
+    if let Some(Err(e)) = &written {
+        // The port works with ANICRAFT_CONTROL_TOKEN; without the file a bridge can't find it.
+        app.status_err(tr!("Remote control is on, but its token could not be saved ({reason}); set ANICRAFT_CONTROL_TOKEN for the assistant.", reason = e));
+    }
+    let file = if matches!(written, Some(Ok(()))) { file } else { None };
+    app.remote = Some(Remote { server, waiting: VecDeque::new(), token, file });
+}
+
+/// The port, while remote control is on (the status bar shows it).
+pub fn port(app: &App) -> Option<u16> {
+    app.remote.as_ref().map(|r| r.server.port)
+}
+
+/// Whether the person is in the middle of an edit a remote one must not join.
+pub(crate) fn person_is_dragging(app: &App, ctx: &egui::Context) -> bool {
+    app.drag != Drag::None || app.plugin_dialog.is_some() || app.audio_keys.is_some() || (app.s.in_gesture() && ctx.egui_is_using_pointer())
+}
+
+/// Runs the waiting calls: at the start of a frame, so their edits draw in this one.
+pub fn poll(app: &mut App, ctx: &egui::Context) {
+    let Some(r) = app.remote.as_mut() else { return };
+    while let Some(req) = r.server.try_recv() {
+        r.waiting.push_back(req);
+    }
+    loop {
+        let dragging = person_is_dragging(app, ctx);
+        let Some(r) = app.remote.as_mut() else { return };
+        let Some(next) = r.waiting.front() else { return };
+        if next.changes_document() && dragging && !next.expired() {
+            // Look again shortly: the drag ends without a remote wake-up.
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        }
+        let Some(req) = r.waiting.pop_front() else { return };
+        // (An expired call is refused without running: it leaves the person's gesture alone.)
+        if req.changes_document() && !req.expired() && !dragging && app.s.in_gesture() {
+            // A typed property change still open: it becomes its own undo step first.
+            app.s.end_gesture();
+        }
+        req.run(&mut Live(app));
+    }
+}
+
+/// On exit: calls still waiting are told so, and `control.json` goes (if it is still ours).
+pub fn finish(app: &mut App) {
+    let Some(mut r) = app.remote.take() else { return };
+    for req in r.waiting.drain(..) {
+        // i18n-exempt: the protocol's English, read by the assistant (as MCP)
+        req.refuse("AniCraft is closing");
+    }
+    if let Some(path) = &r.file {
+        let ours = std::fs::read_to_string(path).ok().and_then(|t| control::ControlFile::parse(&t).ok()).is_some_and(|c| c.token == r.token);
+        if ours {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// The window as the tools' host: commands run with the follow-up the person's own get (the
+/// status line, the view a new document resets, Open Recent).
+struct Live<'a>(&'a mut App);
+
+impl mcp::Host for Live<'_> {
+    fn session(&self) -> &Session {
+        &self.0.s
+    }
+    fn execute(&mut self, id: &str, params: &Value) -> Result<Value, String> {
+        let selected = self.0.s.selection.len();
+        let revision = self.0.s.revision;
+        let v = self.0.s.execute(id, params).map_err(|e| e.to_string())?;
+        // An edit to the document behind the start screen: show the document, so the person
+        // sees it land (ADR 0059's start screen otherwise covers the workspace).
+        if self.0.s.revision != revision {
+            self.0.start = None;
+        }
+        // The window's own follow-up (its settings, Open Recent) is not the assistant's file
+        // access: the automation roots apply to the command above only (ADR 0124).
+        anicraft_engine::access::unconfined(|| self.0.announce(id, &v, selected));
+        Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::platform;
+    use std::path::PathBuf;
+
+    /// The whole path an assistant's edit takes: the port opens and writes its token file, a
+    /// bridge finds the token there and runs a command, the frame loop makes the edit on the
+    /// window's document, and closing removes the file and frees the port.
+    #[test]
+    fn an_edit_through_the_port_lands_in_the_window_and_closing_cleans_up() {
+        let dir = std::env::temp_dir().join(format!("anicraft-remote-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("control.json");
+        // A file left by a run that crashed is replaced, not written through.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&file, "stale").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = crate::app::App::with_context(&ctx, anicraft_engine::Session::default(), Some(PathBuf::from("unused.png")));
+        assert_eq!(super::port(&app), None);
+        super::start_at(&mut app, &ctx, 0, Some(file.clone()));
+        let port = super::port(&app).expect("the port is open");
+        let written = anicraft_cli::control::ControlFile::parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!((written.port, written.token.len(), written.pid), (port, 64, std::process::id()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600, "only the owner reads the token");
+        }
+        // A second window asking for the same port says so and stays without one.
+        let mut other = crate::app::App::with_context(&ctx, anicraft_engine::Session::default(), Some(PathBuf::from("unused.png")));
+        super::start_at(&mut other, &ctx, port, None);
+        assert!(super::port(&other).is_none() && other.status.as_ref().is_some_and(|s| s.error));
+
+        let before = app.s.revision;
+        let token_file = file.clone();
+        let client = std::thread::spawn(move || {
+            let addr = anicraft_cli::control::parse_bridge_target(&port.to_string()).unwrap();
+            let mut bridge = anicraft_cli::control::Bridge::with_token_file(addr, Some(token_file));
+            let read = bridge.call_tool("anicraft_document", &serde_json::json!({}));
+            let edit = bridge.call_tool("anicraft_run", &serde_json::json!({"command": "draw.rect", "params": {"x": 10, "y": 10, "w": 40, "h": 30}}));
+            (read.is_ok(), edit)
+        });
+        while !client.is_finished() {
+            super::poll(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let (read, edit) = client.join().unwrap();
+        assert!(read, "a call that only reads answers");
+        assert!(edit.is_ok(), "{edit:?}");
+        assert!(app.s.revision > before, "the rectangle is in the window's document");
+        assert!(app.s.history().undo_len() >= 1, "and it undoes like the person's own edit");
+
+        super::finish(&mut app);
+        assert!(!file.exists(), "the token file goes when the window closes");
+        assert_eq!(super::port(&app), None);
+        // The port is free again: the same run can open another window on it (ADR 0092).
+        let freed = (0..6000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+        });
+        assert!(freed, "port {port} is still taken");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The CLI finds `control.json` with its own copy of the settings-folder rule (it can't use
+    /// the shell); they must agree, or the bridge looks in the wrong place.
+    #[test]
+    fn the_bridge_looks_for_the_token_in_the_settings_folder() {
+        assert_eq!(anicraft_cli::control::settings_dir(), platform::config_dir());
+        assert_eq!(anicraft_cli::control::control_file(), platform::config_dir().map(|d| d.join("control.json")));
+    }
+}
+
+/// Legacy VectorCraft API menu; the authenticated MCP endpoint remains independent.
+pub(crate) fn button(app: &mut App, ui: &mut egui::Ui) {
+    crate::legacy_remote::button(app, ui);
 }

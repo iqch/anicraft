@@ -60,3 +60,35 @@ fn folder_copy_keeps_descendant_parent_links() {
     assert_ne!(tl.layers[0].id, folder_id);
     assert_ne!(tl.layers[1].id, child_id);
 }
+
+#[test]
+fn copied_rig_points_to_the_copied_parent() {
+    let mut s = Session::default();
+    let parent = LayerId(s.doc.alloc_id());
+    let child = LayerId(s.doc.alloc_id());
+    let a = Layer::new(parent, "Rig parent");
+    let mut b = Layer::new(child, "Rig child");
+    b.rig_parent = Some(parent);
+    let timeline = anicraft_doc::Timeline { layers: vec![Arc::new(a), Arc::new(b)] };
+    let copy = crate::cmds_scene::reid(&mut s, &timeline);
+    assert_ne!(copy.layers[0].id, parent);
+    assert_ne!(copy.layers[1].id, child);
+    assert_eq!(copy.layers[1].rig_parent, Some(copy.layers[0].id));
+    let single = anicraft_doc::Timeline { layers: vec![timeline.layers[1].clone()] };
+    assert_eq!(crate::cmds_scene::reid(&mut s, &single).layers[0].rig_parent, None);
+}
+
+#[test]
+fn legacy_layer_move_uses_upstream_block_mover() {
+    let mut s = Session::default();
+    let original = s.layer;
+    let made = run(&mut s, "layer.new", json!({"name": "Other"}));
+    let other = made["layer"].as_u64().unwrap();
+    let moved = run(&mut s, "layer.move_to", json!({"layer": original.0, "target": other, "position": "before"}));
+    assert_eq!(moved["layer"], original.0);
+    assert_eq!(moved["target"], other);
+    assert_eq!(s.timeline().layers[0].id, original);
+    assert!(s.execute("layer.move_to", &json!({"layer": original.0, "target": original.0, "position": "inside"})).is_err());
+    run(&mut s, "layer.move", json!({"layer": original.0, "after": other}));
+    assert_eq!(s.timeline().layers[1].id, original);
+}

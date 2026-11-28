@@ -431,3 +431,98 @@ fn shared_webp_container_preserves_payload_timing_loop_and_alpha() {
     assert!(webp_file(1, 1, 0, false, [0; 4], &[]).is_err());
     assert!(webp_file(1, 1, 0, false, [0; 4], &[(&f, 1 << 24)]).is_err());
 }
+
+// Frozen pre-cutover assembly oracle (original APNG implementation by Tanish Manku).
+fn png_chunk(out: &mut Vec<u8>, id: &[u8; 4], data: &[u8]) -> Result<()> {
+    let len =
+        u32::try_from(data.len()).ok().filter(|l| *l < 1 << 31).ok_or_else(|| EngineError::Format("an animated PNG frame is too large".into()))?;
+    out.extend_from_slice(&len.to_be_bytes());
+    let from = out.len();
+    out.extend_from_slice(id);
+    out.extend_from_slice(data);
+    let crc = anicraft_xfl::zip::crc32(out.get(from..).unwrap_or(&[]));
+    out.extend_from_slice(&crc.to_be_bytes());
+    Ok(())
+}
+
+/// The APNG file: frames with their delays (the first frame is the default image).
+fn legacy_apng_file(w: u32, h: u32, plays: u32, frames: &[(&Encoded, (u16, u16))]) -> Result<Vec<u8>> {
+    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA, deflate, adaptive filters, no interlace
+    png_chunk(&mut out, b"IHDR", &ihdr)?;
+    let count = u32::try_from(frames.len()).map_err(|_| EngineError::Format("too many frames".into()))?;
+    let mut actl = count.to_be_bytes().to_vec();
+    actl.extend_from_slice(&plays.to_be_bytes());
+    png_chunk(&mut out, b"acTL", &actl)?;
+    let mut seq = 0u32;
+    for (k, (f, (num, den))) in frames.iter().enumerate() {
+        let mut fctl = Vec::with_capacity(26);
+        for v in [seq, f.rect.w, f.rect.h, f.rect.x, f.rect.y] {
+            fctl.extend_from_slice(&v.to_be_bytes());
+        }
+        fctl.extend_from_slice(&num.to_be_bytes());
+        fctl.extend_from_slice(&den.to_be_bytes());
+        fctl.extend_from_slice(&[0, u8::from(f.over)]); // dispose: none; blend: source or over
+        png_chunk(&mut out, b"fcTL", &fctl)?;
+        seq += 1;
+        if k == 0 {
+            png_chunk(&mut out, b"IDAT", &f.data)?;
+        } else {
+            let mut fdat = Vec::with_capacity(f.data.len() + 4);
+            fdat.extend_from_slice(&seq.to_be_bytes());
+            fdat.extend_from_slice(&f.data);
+            png_chunk(&mut out, b"fdAT", &fdat)?;
+            seq += 1;
+        }
+    }
+    png_chunk(&mut out, b"IEND", &[])?;
+    Ok(out)
+}
+
+#[test]
+fn shared_apng_container_preserves_exact_wire_bytes() {
+    let first = Encoded { rect: Rect { x: 0, y: 0, w: 3, h: 2 }, over: false, data: vec![1, 2, 3] };
+    let second = Encoded { rect: Rect { x: 2, y: 1, w: 1, h: 1 }, over: true, data: vec![4, 5] };
+    for plays in [0, 1, 7] {
+        for delay in [(0, 0), (200, 2997), (u16::MAX, u16::MAX)] {
+            let frames = [(&first, delay), (&second, (1, 100)), (&second, (0, 1))];
+            assert_eq!(apng_file(3, 2, plays, &frames).unwrap(), legacy_apng_file(3, 2, plays, &frames).unwrap());
+        }
+    }
+    assert!(apng_file(3, 2, 0, &[]).is_err());
+    assert!(apng_file(3, 2, 0, &[(&second, (1, 1))]).is_err());
+}
+
+/// #536: Export Frame as PNG and Export PNG Sequence keep the stage colour by default, and
+/// with `background: false` write real alpha: the empty stage is clear and the artwork opaque.
+#[test]
+fn png_frames_export_transparent_when_asked() {
+    let dir = tmp("png-alpha");
+    let mut s = Session::default();
+    run(&mut s, "draw.rect", json!({"x": 100, "y": 100, "w": 200, "h": 200, "fill": "#ff0000", "stroke": null}));
+    // (corner pixel's alpha, the rectangle's middle pixel's alpha), at scale 0.5.
+    let alphas = |bytes: &[u8]| {
+        let px = anicraft_doc::decode_png(bytes).expect("a PNG");
+        let a = |x: u32, y: u32| px.rgba[((y * px.width + x) * 4 + 3) as usize];
+        (a(1, 1), a(100, 100))
+    };
+    for background in [true, false] {
+        let path = dir.join(format!("frame-{background}.png"));
+        run(&mut s, "file.export_png", json!({"path": path.display().to_string(), "scale": 0.5, "background": background}));
+        let (corner, art) = alphas(&std::fs::read(&path).unwrap());
+        assert_eq!(art, 255, "the artwork is opaque either way");
+        assert_eq!(corner, if background { 255 } else { 0 }, "the empty stage: the stage colour, or clear");
+        let seq = dir.join(format!("seq-{background}"));
+        run(&mut s, "file.export_png_sequence", json!({"dir": seq.display().to_string(), "scale": 0.5, "background": background}));
+        let (corner, _) = alphas(&std::fs::read(seq.join("frame_00001.png")).unwrap());
+        assert_eq!(corner, if background { 255 } else { 0 }, "the sequence too");
+    }
+    // Left out, it is the stage colour, as before.
+    let path = dir.join("frame-default.png");
+    run(&mut s, "file.export_png", json!({"path": path.display().to_string(), "scale": 0.5}));
+    assert_eq!(alphas(&std::fs::read(&path).unwrap()).0, 255);
+    let _ = std::fs::remove_dir_all(&dir);
+}

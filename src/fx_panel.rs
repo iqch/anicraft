@@ -115,6 +115,9 @@ impl FxPanel {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn shutdown_editors(&mut self) { self.editors.shutdown(); }
 
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_active_editors(&self) -> bool { self.editors.has_active() }
+
     fn refresh(&mut self) {
         let (packages, errors) = gpu_fx::scan();
         self.packages = packages;
@@ -254,8 +257,8 @@ pub fn show_diagnostics(app: &mut App, ctx: &egui::Context) {
     let log = &mut app.fx_panel.diagnostics;
     if !log.open { return; }
     let mut open = log.open;
-    egui::Window::new(format!("{} [{}]", tr!("ComposeCraft FX Diagnostics"), crate::app::SOURCE_REVISION))
-        .id(egui::Id::new("anicraft_composecraft_fx_diagnostics"))
+    crate::windows::new(ctx, format!("{} [{}]", tr!("ComposeCraft FX Diagnostics"), crate::app::SOURCE_REVISION))
+        .id(egui::Id::unique("anicraft_composecraft_fx_diagnostics"))
         .open(&mut open)
         .resizable(true)
         .default_size([790.0, 410.0])
@@ -269,12 +272,12 @@ pub fn show_diagnostics(app: &mut App, ctx: &egui::Context) {
                 if ui.small_button(tr!("Copy all")).clicked() { ui.ctx().copy_text(log.report()); }
                 if ui.small_button(tr!("Clear")).clicked() { log.clear(); }
             });
-            ui.label(egui::RichText::new(compositor_pool_status()).monospace());
+            ui.label(text(Type::Path, compositor_pool_status()));
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             ui.separator();
             egui::ScrollArea::vertical().id_salt("composecraft_fx_diagnostics_scroll").auto_shrink([false, false]).show(ui, |ui| {
                 for entry in &log.entries {
-                    ui.add(egui::Label::new(egui::RichText::new(entry).monospace()).wrap());
+                    ui.add(egui::Label::new(text(Type::Path, entry.as_str())).wrap());
                 }
             });
         });
@@ -334,8 +337,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let panel = &mut app.fx_panel;
     if !panel.loaded { panel.refresh(); }
 
-    egui::Window::new(tr!("Layer FX"))
-        .id(egui::Id::new("anicraft_layer_fx_panel"))
+    crate::windows::new(ctx, tr!("Layer FX"))
+        .id(egui::Id::unique("anicraft_layer_fx_panel"))
         .open(&mut open)
         .resizable(true)
         .collapsible(true)
@@ -614,7 +617,7 @@ mod composecraft_diagnostics_tests {
     fn stage_log_deduplicates_tiles_but_keeps_error_context() {
         let mut diagnostics = FxDiagnostics::default();
         let image = anicraft_engine::render_service::FrameImage {
-            key: 101, frame: 0, width: 2, height: 1, rgba_premul: vec![255, 0, 0, 255, 0, 0, 0, 0],
+            key: 101, set: 101, frame: 0, width: 2, height: 1, rgba_premul: vec![255, 0, 0, 255, 0, 0, 0, 0],
             native: None, ms: 1.25, stats: anicraft_render::RenderStats::default(),
             error: None, gpu: false, fallback: Some("ComposeCraft FX error: FX #9 script validation failed; showing the unfiltered Stage".into()),
         };

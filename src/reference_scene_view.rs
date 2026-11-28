@@ -129,10 +129,6 @@ pub fn select_local(app: &mut App, scene: usize) {
     app.show_panel(Panel::Timeline);
 }
 
-pub fn scene_dropdown(app: &mut App, ui: &mut egui::Ui, salt: &str) {
-    scene_dropdown_impl(app, ui, salt, None);
-}
-
 pub fn scene_dropdown_compact(app: &mut App, ui: &mut egui::Ui, salt: &str, width: f32) {
     scene_dropdown_impl(app, ui, salt, Some(width));
 }
@@ -454,10 +450,10 @@ pub fn show_timeline(app: &mut App, ui: &mut egui::Ui) {
 
 fn timeline_navigation(app: &mut App, ui: &mut egui::Ui, canvas: Rect) -> Option<ReferenceToggle> {
     let mut change = None;
-    let layer_width = 252.0f32.min(canvas.width() - 40.0).max(150.0);
+    let layer_width = crate::timeline::layer_column_width(app, canvas.width());
     let cell_width = app.tl_cell_w.clamp(*crate::timeline::CELL_RANGE.start(), *crate::timeline::CELL_RANGE.end());
     let ruler = Rect::from_min_max(pos2(canvas.left() + layer_width, canvas.top()), pos2(canvas.right(), canvas.top() + 24.0));
-    let ruler_response = ui.interact(ruler, ui.id().with("reference_frame_seek"), Sense::click_and_drag());
+    let ruler_response = ui.interact(ruler, ui.scope_id().with("reference_frame_seek"), Sense::click_and_drag());
     if (ruler_response.clicked() || ruler_response.dragged()) && let Some(at) = ruler_response.interact_pointer_pos() {
         let padding = (22.0 * 0.5 - cell_width * 0.5).max(0.0) + 1.0 + app.prefs.timeline_start_gap;
         let frame = (((at.x - ruler.left() - padding) / cell_width + app.tl_scroll).floor().max(0.0) as u32)
@@ -473,10 +469,13 @@ fn timeline_navigation(app: &mut App, ui: &mut egui::Ui, canvas: Rect) -> Option
     let row_info: Vec<(LayerId, usize, f32, bool, bool, bool, bool)> = {
         let timeline = app.s.timeline();
         (0..timeline.layers.len())
-            .filter(|&index| !app.tl_collapsed.iter().any(|folder| timeline.is_inside(index, *folder)))
+            .filter(|&index| {
+                if app.tl_only_active { timeline.layers[index].id == app.s.layer }
+                else { !app.tl_collapsed.iter().any(|folder| timeline.is_inside(index, *folder)) }
+            })
             .filter_map(|index| {
                 let layer = timeline.layers.get(index)?;
-                let allows_motion_blur = matches!(layer.kind, anicraft_engine::doc::LayerKind::Normal | anicraft_engine::doc::LayerKind::Armature);
+                let allows_motion_blur = matches!(layer.kind, anicraft_engine::doc::LayerKind::Normal | anicraft_engine::doc::LayerKind::Armature | anicraft_engine::doc::LayerKind::Folder);
                 Some((layer.id, timeline.depth(index), crate::timeline::base_row_h(app.prefs.timeline_short_rows) * f32::from(layer.height()), layer.kind == anicraft_engine::doc::LayerKind::Folder, layer.visible, layer.motion_blur.enabled, allows_motion_blur))
             }).collect()
     };
@@ -488,14 +487,14 @@ fn timeline_navigation(app: &mut App, ui: &mut egui::Ui, canvas: Rect) -> Option
         // Matches the Eye icon drawn by Timeline's normal row renderer (TOGGLE = 24).
         let eye_x = canvas.left() + layer_width - 16.0 - 2.0 * (24.0 + 2.0);
         let eye_rect = Rect::from_center_size(pos2(eye_x, mid), vec2(22.0, height.min(22.0)));
-        let eye = ui.interact(eye_rect, ui.id().with(("reference_eye", id.0)), Sense::click());
+        let eye = ui.interact(eye_rect, ui.scope_id().with(("reference_eye", id.0)), Sense::click());
         if eye.on_hover_text(tr!("Toggle referenced layer visibility (saved in this document)")).clicked() {
             change = Some(ReferenceToggle::Visibility(*id, !*visible));
         }
         if *allows_motion_blur {
             let mb_x = eye_x - (24.0 + 2.0);
             let mb_rect = Rect::from_center_size(pos2(mb_x, mid), vec2(22.0, height.min(22.0)));
-            let mb = ui.interact(mb_rect, ui.id().with(("reference_mb", id.0)), Sense::click());
+            let mb = ui.interact(mb_rect, ui.scope_id().with(("reference_mb", id.0)), Sense::click());
             if mb.on_hover_text(tr!("Override referenced layer Motion Blur (saved in host document)")).clicked() {
                 change = Some(ReferenceToggle::MotionBlur(*id, !*motion_blur));
             }
@@ -503,11 +502,17 @@ fn timeline_navigation(app: &mut App, ui: &mut egui::Ui, canvas: Rect) -> Option
         if *folder {
             let x = canvas.left() + 18.0 + *depth as f32 * 14.0;
             let chevron = Rect::from_center_size(pos2(x, mid), vec2(20.0, height.min(22.0)));
-            let response = ui.interact(chevron, ui.id().with(("ref_folder", id.0)), Sense::click());
+            let response = ui.interact(chevron, ui.scope_id().with(("ref_folder", id.0)), Sense::click());
             if response.clicked() && !app.tl_collapsed.remove(id) { app.tl_collapsed.insert(*id); }
         }
-        let name = Rect::from_min_max(pos2(canvas.left() + 36.0 + *depth as f32 * 14.0, y), pos2(canvas.left() + layer_width - 100.0, y + height));
-        if name.is_positive() && ui.interact(name, ui.id().with(("ref_layer", id.0)), Sense::click()).clicked() {
+        let name_end = app.s.timeline().layer(*id).map_or(eye_x - 12.0, |layer| {
+            let onion = !matches!(layer.kind, anicraft_engine::doc::LayerKind::Camera | anicraft_engine::doc::LayerKind::Folder);
+            let attach = app.s.timeline().camera_layer().is_some() && app.s.editing.is_empty() && crate::layer_depth::has_depth(layer.kind);
+            let extra = 2 * (*allows_motion_blur as usize) + (onion as usize) + (layer.has_sounds() as usize) + (attach as usize);
+            eye_x - extra as f32 * (24.0 + 2.0) - 12.0
+        });
+        let name = Rect::from_min_max(pos2(canvas.left() + 36.0 + *depth as f32 * 14.0, y), pos2(name_end, y + height));
+        if name.is_positive() && ui.interact(name, ui.scope_id().with(("ref_layer", id.0)), Sense::click()).clicked() {
             app.s.layer = *id;
         }
         y += height;
@@ -516,7 +521,7 @@ fn timeline_navigation(app: &mut App, ui: &mut egui::Ui, canvas: Rect) -> Option
     // The normal read-only grid can also be panned along time by dragging its footer track.
     let footer = Rect::from_min_max(pos2(canvas.left() + layer_width, canvas.bottom() - 38.0), pos2((canvas.right() - 168.0).max(canvas.left() + layer_width), canvas.bottom()));
     if footer.width() > 12.0 {
-        let response = ui.interact(footer, ui.id().with("ref_timeline_pan"), Sense::drag());
+        let response = ui.interact(footer, ui.scope_id().with("ref_timeline_pan"), Sense::drag());
         if response.dragged() {
             let movement = ui.input(|input| input.pointer.delta().x);
             app.tl_scroll = (app.tl_scroll - movement / cell_width).max(0.0);

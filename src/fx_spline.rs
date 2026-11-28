@@ -112,7 +112,7 @@ pub fn edit(ui: &mut egui::Ui, instance: u64, name: &str, value: &mut Value, def
         curve.points[len - 1] = *initial.points.last().unwrap_or(&[1.0, 0.0]);
     }
     ui.label(name);
-    let changed = canvas(ui, Id::new(("anicraft_fx_curve", instance, name)), &mut curve, &[], ui.visuals().selection.stroke.color, default, lock_ends, 244.0);
+    let changed = canvas(ui, Id::unique(("anicraft_fx_curve", instance, name)), &mut curve, &[], ui.visuals().selection.stroke.color, default, lock_ends, 244.0);
     if changed { *value = curve.to_value(); }
     changed
 }
@@ -120,7 +120,7 @@ pub fn edit(ui: &mut egui::Ui, instance: u64, name: &str, value: &mut Value, def
 pub fn edit_rgba(ui: &mut egui::Ui, instance: u64, values: &mut BTreeMap<String, Value>) -> bool {
     let identity = json!([[0.0, 0.0], [1.0, 1.0]]);
     let mut curves: [FxCurve; 4] = std::array::from_fn(|i| FxCurve::from_value(values.get(RGBA_NAMES[i]).unwrap_or(&identity), &identity));
-    let selector = Id::new(("anicraft_rgba_fx_channel", instance));
+    let selector = Id::unique(("anicraft_rgba_fx_channel", instance));
     let mut chosen = ui.memory_mut(|m| m.data.get_temp::<usize>(selector).unwrap_or(4)).min(4);
     let mut changed = false;
     ui.horizontal(|ui| {
@@ -151,7 +151,7 @@ pub fn edit_rgba(ui: &mut egui::Ui, instance: u64, values: &mut BTreeMap<String,
         (0..4).filter(|&i| i != active).map(|i| (curves[i].clone(), RGBA_COLORS[i], if i == 3 { 1.2 } else { 1.5 })).collect()
     };
     let color = if chosen == 4 { Color32::WHITE } else { RGBA_COLORS[active] };
-    if canvas(ui, Id::new(("anicraft_rgba_fx_graph", instance, active, chosen)), &mut curve, &overlays, color, &identity, false, 300.0) {
+    if canvas(ui, Id::unique(("anicraft_rgba_fx_graph", instance, active, chosen)), &mut curve, &overlays, color, &identity, false, 300.0) {
         curves[active] = curve;
         if chosen == 4 { curves[1] = curves[0].clone(); curves[2] = curves[0].clone(); }
         changed = true;

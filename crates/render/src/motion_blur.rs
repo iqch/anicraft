@@ -6,6 +6,12 @@ use crate::{Pixmap, RenderError, View, MAX_PIXELS, apply_layer_fx_to_pixmap_in_v
 use anicraft_doc::{DisplayList, Document, LayerId, LayerKind, Rgba, SamplingMode, SubpixelFilter, evaluate_scene, evaluate_scene_camera, evaluate_scene_fractional, evaluate_scene_camera_fractional};
 use anicraft_geom::Affine;
 use rayon::prelude::*;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// A shared monotonic flag; stochastic rays may run on different Rayon workers.
+fn note_sample(left_out: &AtomicBool, display: &DisplayList) {
+    if display.left_out { left_out.store(true, Ordering::Relaxed); }
+}
 
 /// Small deterministic hash for reproducible stratified sampling, without RNG state.
 fn hash01(mut x: u64) -> f32 {
@@ -108,12 +114,13 @@ fn blend_inside_folder(folders: &mut std::collections::HashMap<LayerId, Pixmap>,
 
 /// Group exposure samples the whole folder at each shutter time. Child motion
 /// blur is suppressed; child FX are evaluated before the folder's own FX.
-fn render_folder_exposure(doc: &Document, scene: usize, local: u32, frame: u32, folder: LayerId, settings: &anicraft_doc::MotionBlur, base: &View, camera: bool, apply_filters: bool) -> Result<Pixmap, RenderError> {
+fn render_folder_exposure(doc: &Document, scene: usize, local: u32, frame: u32, folder: LayerId, settings: &anicraft_doc::MotionBlur, base: &View, camera: bool, apply_filters: bool, left_out: &AtomicBool) -> Result<Pixmap, RenderError> {
     let mut out = Pixmap::new(base.width, base.height)?;
     let settings = settings.safe();
     let blurred = settings.enabled && settings.shutter > 0.0;
     if !blurred {
         let display = if camera { evaluate_scene_camera(doc, scene, local) } else { evaluate_scene(doc, scene, local) };
+        note_sample(left_out, &display);
         return masked_folder_at(doc, scene, frame as i32, folder, display, base, apply_filters);
     }
     let limit = doc.scenes.get(scene).map_or(1, |s| s.frame_count()).max(1) as f32;
@@ -121,7 +128,7 @@ fn render_folder_exposure(doc: &Document, scene: usize, local: u32, frame: u32, 
         out.data.par_iter_mut().enumerate().try_for_each(|(index, dest)| -> Result<(), RenderError> {
             let x = (index % base.width as usize) as u32;
             let y = (index / base.width as usize) as u32;
-            *dest = render_stochastic_pixel(doc, scene, local, limit, frame, folder, &settings, base, x, y, camera, apply_filters)?;
+            *dest = render_stochastic_pixel(doc, scene, local, limit, frame, folder, &settings, base, x, y, camera, apply_filters, left_out)?;
             Ok(())
         })?;
         return Ok(out);
@@ -134,6 +141,7 @@ fn render_folder_exposure(doc: &Document, scene: usize, local: u32, frame: u32, 
         let end = if scene + 1 == doc.scenes.len() { local as f32 + settings.shutter } else { limit - 1.0 };
         let time = (local as f32 + (phase - 0.5) * settings.shutter).clamp(0.0, end);
         let display = if camera { evaluate_scene_camera_fractional(doc, scene, time) } else { evaluate_scene_fractional(doc, scene, time) };
+        note_sample(left_out, &display);
         // A folder owns the shutter and reconstruction filter when its Motion Blur
         // is enabled. Its children do not each apply their own shutter settings.
         let seed = u64::from(frame).wrapping_shl(32) ^ folder.0 ^ index as u64;
@@ -182,7 +190,7 @@ fn stochastic_phase(seed: u64, tap: usize) -> f32 {
 fn render_stochastic_pixel(
     doc: &Document, scene: usize, local: u32, limit: f32, frame: u32,
     layer: LayerId, settings: &anicraft_doc::MotionBlur, base: &View,
-    x: u32, y: u32, camera: bool, apply_filters: bool,
+    x: u32, y: u32, camera: bool, apply_filters: bool, left_out: &AtomicBool,
 ) -> Result<[f32; 4], RenderError> {
     let mut sums = [0.0f32; 4];
     let mut total = 0.0f32;
@@ -204,6 +212,7 @@ fn render_stochastic_pixel(
             let end = if scene + 1 == doc.scenes.len() { local as f32 + settings.shutter } else { limit - 1.0 };
             let time = (local as f32 + (phase - 0.5) * settings.shutter).clamp(0.0, end);
             let display = if camera { evaluate_scene_camera_fractional(doc, scene, time) } else { evaluate_scene_fractional(doc, scene, time) };
+            note_sample(left_out, &display);
             let folder = doc.timeline(scene).layer(layer).is_some_and(|l| l.kind == LayerKind::Folder);
             let mut subset = if folder { select_folder_with_masks(display, layer, doc.timeline(scene)) } else { select_layer_with_masks(display, layer) };
             if !apply_filters {
@@ -245,12 +254,17 @@ pub fn render_view_motion_blur(doc: &Document, frame: u32, base: &View, camera: 
 
 /// Stage-only bypass of existing filter stacks, including when temporal sampling is active.
 pub fn render_view_motion_blur_with_filters(doc: &Document, frame: u32, base: &View, camera: bool, apply_filters: bool) -> Result<Pixmap, RenderError> {
+    render_view_motion_blur_noting(doc, frame, base, camera, apply_filters, &AtomicBool::new(false))
+}
+
+pub(crate) fn render_view_motion_blur_noting(doc: &Document, frame: u32, base: &View, camera: bool, apply_filters: bool, left_out: &AtomicBool) -> Result<Pixmap, RenderError> {
     let mut result = Pixmap::new(base.width, base.height)?;
     if let Some(color) = base.background { result.fill(color); }
     let (scene, local) = doc.locate(frame);
     let timeline = doc.timeline(scene);
     let limit = doc.scenes.get(scene).map_or(1, |s| s.frame_count()).max(1) as f32;
     let sharp = if camera { evaluate_scene_camera(doc, scene, local) } else { evaluate_scene(doc, scene, local) };
+    note_sample(left_out, &sharp);
     let mut folders: std::collections::HashMap<LayerId, Pixmap> = std::collections::HashMap::new();
 
     // Layers appear from back to front. Only opted-in layers are evaluated at subframe times.
@@ -259,7 +273,7 @@ pub fn render_view_motion_blur_with_filters(doc: &Document, frame: u32, base: &V
         if !layer.visible || timeline.hidden_by_folder(index) || has_enabled_folder_parent(timeline, layer.parent) { continue; }
         if layer.kind == LayerKind::Folder {
             let mut composite = if layer.motion_blur.enabled {
-                render_folder_exposure(doc, scene, local, frame, layer.id, &layer.motion_blur, base, camera, apply_filters)?
+                render_folder_exposure(doc, scene, local, frame, layer.id, &layer.motion_blur, base, camera, apply_filters, left_out)?
             } else {
                 let Some(surface) = folders.remove(&layer.id) else { continue; };
                 surface
@@ -281,7 +295,7 @@ pub fn render_view_motion_blur_with_filters(doc: &Document, frame: u32, base: &V
             layer_pm.data.par_iter_mut().enumerate().try_for_each(|(index, dest)| -> Result<(), RenderError> {
                 let x = (index % base.width as usize) as u32;
                 let y = (index / base.width as usize) as u32;
-                *dest = render_stochastic_pixel(doc, scene, local, limit, frame, layer.id, &settings, base, x, y, camera, apply_filters)?;
+                *dest = render_stochastic_pixel(doc, scene, local, limit, frame, layer.id, &settings, base, x, y, camera, apply_filters, left_out)?;
                 Ok(())
             })?;
             // Spatial FX must run on the accumulated full layer, NOT a 1x1
@@ -308,6 +322,7 @@ pub fn render_view_motion_blur_with_filters(doc: &Document, frame: u32, base: &V
                 let time = (local as f32 + (phase - 0.5) * settings.shutter).clamp(0.0, end);
                 if camera { evaluate_scene_camera_fractional(doc, scene, time) } else { evaluate_scene_fractional(doc, scene, time) }
             } else { sharp.clone() };
+            note_sample(left_out, &display);
             let mut subset = select_layer_with_masks(display, layer.id);
             if !apply_filters {
                 for group in &mut subset.groups { group.filters = std::sync::Arc::from(Vec::new()); }
@@ -359,6 +374,15 @@ pub fn render_view_motion_blur_with_filters(doc: &Document, frame: u32, base: &V
 mod tests {
     use super::*;
     use crate::render_frame;
+
+    #[test]
+    fn temporal_budget_notice_is_monotonic_across_parallel_samples() {
+        let left_out = AtomicBool::new(false);
+        let samples = [DisplayList::default(), DisplayList { left_out: true, ..Default::default() }, DisplayList::default()];
+        samples.par_iter().for_each(|display| note_sample(&left_out, display));
+        note_sample(&left_out, &DisplayList::default());
+        assert!(left_out.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn stochastic_subpixel_filters_normalize_without_resizing_the_image() {

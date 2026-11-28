@@ -14,7 +14,7 @@ use anicraft_engine::StateId;
 use anicraft_engine::doc::{LayerId, LayerKind, SymbolKind, Timeline};
 use anicraft_engine::explorer::{self, NodeKind, Options, Row, Show, Tree};
 use anicraft_engine::find::Scope;
-use egui::{Key, Rect, Sense, Stroke, StrokeKind, WidgetType, pos2, vec2};
+use egui::{Key, Rect, Sense, Stroke, StrokeKind, Role, pos2, vec2};
 use std::collections::{BTreeMap, HashSet};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -250,8 +250,8 @@ pub fn editor_windows(app: &mut App, ctx: &egui::Context) {
         }
         let title = editor.title.clone();
         let mut changed = false;
-        egui::Window::new(tr!("Description: {title}", title = title))
-            .id(egui::Id::new(("movie_explorer_description", key)))
+        crate::windows::new(ctx, tr!("Description: {title}", title = title))
+            .id(egui::Id::unique(("movie_explorer_description", key)))
             .default_width(470.0)
             .default_height(290.0)
             .resizable(true)
@@ -319,7 +319,7 @@ fn import_json(app: &mut App) {
 #[cfg(not(target_arch = "wasm32"))]
 fn json_icon_button(ui: &mut egui::Ui, name: &str, fallback: Icon, tooltip: &str) -> bool {
     let (rect, response) = ui.allocate_exact_size(vec2(25.0, 25.0), Sense::click());
-    a11y::control(ui, &response, WidgetType::Button, tooltip, None);
+    a11y::control(ui, &response, Role::Button, tooltip, None);
     let response = response.on_hover_text(tooltip);
     if response.hovered() { ui.painter().rect_filled(rect, T.rc(), T.hover); }
     let glyph = rect.shrink(4.0);
@@ -338,7 +338,7 @@ pub fn panel(app: &mut App, ui: &mut egui::Ui) {
     let narrow = ui.available_width() < 300.0;
     ui.horizontal_wrapped(|ui| {
         // Reserve room for the Show menu and our two JSON action buttons.
-        let menu_w_id = ui.id().with("explorer_show_w");
+        let menu_w_id = ui.scope_id().with("explorer_show_w");
         let menu_w = ui.data(|d| d.get_temp::<f32>(menu_w_id)).unwrap_or(72.0) + ui.spacing().item_spacing.x;
         let json_buttons_w = if cfg!(target_arch = "wasm32") { 0.0 } else { 2.0 * (25.0 + ui.spacing().item_spacing.x) };
 
@@ -413,7 +413,7 @@ fn list(app: &mut App, ui: &mut egui::Ui, t: &Tree) {
     let mut select: Option<String> = None;
     let mut go: Option<usize> = None;
     let mut edit_windows = Vec::new();
-    let room = (ui.available_height() - 8.0).clamp(140.0, 320.0);
+    let room = (ui.available_height() - 8.0).max(0.0);
     let filtering = !app.explorer.filter.trim().is_empty();
     let list_width = ui.available_width();
     egui::ScrollArea::vertical().id_salt("explorer_rows").max_width(list_width).max_height(room).auto_shrink([false, true]).show_rows(ui, TARGET, t.rows.len(), |ui, range| {
@@ -427,7 +427,7 @@ fn list(app: &mut App, ui: &mut egui::Ui, t: &Tree) {
                 p.rect_filled(rect, T.rc(), if on { T.accent_dim } else { T.hover });
             }
             if on {
-                p.rect_filled(Rect::from_min_size(rect.left_top(), vec2(3.0, rect.height())), 0.0, T.accent);
+                crate::theme::accent_bar(p, Rect::from_min_size(rect.left_top(), vec2(3.0, rect.height())));
             }
             let indent = (6.0 + r.depth.min(24) as f32 * 14.0).min((rect.width() - 85.0).max(0.0));
             let chevron = Rect::from_center_size(pos2(rect.left() + indent + 6.0, rect.center().y), vec2(12.0, 12.0));
@@ -442,8 +442,8 @@ fn list(app: &mut App, ui: &mut egui::Ui, t: &Tree) {
             // virtual ScrollArea row's far right (which may be clipped away).
             let edit_rect = Rect::from_center_size(pos2(icon.right() + 13.0, rect.center().y), vec2(23.0, 23.0));
             let edit_response = edit_target.as_ref().map(|(_, editor)| {
-                let response = ui.interact(edit_rect, ui.id().with(("description.edit", r.key.as_str())), Sense::click());
-                a11y::control(ui, &response, WidgetType::Button, &tr!("Edit description: {title}", title = editor.title), None);
+                let response = ui.interact(edit_rect, ui.scope_id().with(("description.edit", r.key.as_str())), Sense::click());
+                a11y::control(ui, &response, Role::Button, &tr!("Edit description: {title}", title = editor.title), None);
                 if response.hovered() {
                     ui.painter().rect_filled(edit_rect, T.rc(), T.hover);
                 }
@@ -460,7 +460,7 @@ fn list(app: &mut App, ui: &mut egui::Ui, t: &Tree) {
                 (true, false) => tr!("{kind}: {row}, closed", kind = kind, row = label),
                 _ => tr!("{kind}: {row}", kind = kind, row = label),
             };
-            a11y::control(ui, &resp, WidgetType::SelectableLabel, &name, Some(on));
+            a11y::control(ui, &resp, Role::Button, &name, Some(on));
             let resp = resp.on_hover_text(tr!("{row}\nDouble-click to go there", row = name));
             let clicked_edit = edit_response.as_ref().is_some_and(egui::Response::clicked);
             if clicked_edit {

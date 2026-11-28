@@ -3,7 +3,10 @@
 //!
 //! `CRAFT_FONTS_DIR=<craft-fonts checkout> cargo build` embeds the UI typefaces chosen in
 //! ADR 0005: Inter (prose) and JetBrains Mono (data), both SIL OFL 1.1. Font files are never
-//! committed to this repository. Without the variable the app uses egui's bundled defaults, and
+//! committed to this repository. It also embeds Noto Sans Georgian (`Geor`) and Noto Sans Hebrew
+//! (`Hebr`) from craft-fonts as fallback faces: the first is what lets the interface offer
+//! Georgian, the second draws Hebrew letters in names (Hebrew is not an interface language until
+//! egui lays out right to left). Without the variable the app uses egui's bundled defaults, and
 //! everything still works.
 //!
 //! `CRAFT_I18N_DIR=<craft-i18n checkout>` embeds the interface catalogs (ADR 0040); without it
@@ -11,8 +14,61 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "src/build_channel.rs"]
+mod build_channel;
+
+/// The release channel: `<APP>_BUILD_CHANNEL=nightly-v1` compiles the Nightly flavour in, and
+/// `<APP>_VERSION` must then carry the exact prepared feed identity (`X.Y.Z-nightly.<date>.<run>.
+/// <attempt>.g<sha12>`). Unset, empty or `stable` is a stable build; anything else is an error.
+/// Returns whether this is Nightly and the version the binary reports.
+fn build_channel() -> (bool, String) {
+    println!("cargo:rerun-if-env-changed=ANICRAFT_BUILD_CHANNEL");
+    println!("cargo:rerun-if-env-changed=ANICRAFT_VERSION");
+    println!("cargo:rerun-if-env-changed=ANICRAFT_BUILD_SHA");
+    println!("cargo:rustc-check-cfg=cfg(anicraft_nightly_v1)");
+    let nightly = match std::env::var("ANICRAFT_BUILD_CHANNEL").as_deref() {
+        Ok("nightly-v1") => {
+            println!("cargo:rustc-cfg=anicraft_nightly_v1");
+            true
+        }
+        // An empty value (an unset CI input) means the default stable build.
+        Ok("stable" | "") | Err(std::env::VarError::NotPresent) => false,
+        _ => {
+            eprintln!("error: unsupported ANICRAFT_BUILD_CHANNEL (expected stable or nightly-v1)");
+            std::process::exit(1);
+        }
+    };
+    let built_version = if nightly {
+        match std::env::var("ANICRAFT_VERSION") {
+            Ok(version) if build_channel::is_nightly_version(&version) => version,
+            _ => {
+                eprintln!("error: nightly-v1 requires an explicit ANICRAFT_VERSION feed identity");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        std::env::var("CARGO_PKG_VERSION").unwrap_or_default()
+    };
+    let sha = std::env::var("ANICRAFT_BUILD_SHA").unwrap_or_default();
+    if nightly {
+        let exact = sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+        if !exact || !built_version.ends_with(&format!(".g{sha:.12}")) {
+            eprintln!("error: nightly-v1 requires ANICRAFT_BUILD_SHA, the 40-hex commit the version names");
+            std::process::exit(1);
+        }
+    }
+    println!("cargo:rustc-env=ANICRAFT_BUILD_SHA={sha}");
+    println!("cargo:rustc-env=ANICRAFT_BUILT_VERSION={built_version}");
+    (nightly, built_version)
+}
+
 /// Files we look for, and the generated constant each fills.
-const FONTS: [(&str, &str); 2] = [("Inter-Regular.ttf", "UI_FONT"), ("JetBrainsMono-Regular.ttf", "MONO_FONT")];
+const FONTS: [(&str, &str); 4] = [
+    ("Inter-Regular.ttf", "UI_FONT"),
+    ("JetBrainsMono-Regular.ttf", "MONO_FONT"),
+    ("NotoSansGeorgian.ttf", "GEORGIAN_FONT"),
+    ("NotoSansHebrew-Regular.ttf", "HEBREW_FONT"),
+];
 
 fn find(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
     let entries = std::fs::read_dir(dir).ok()?;
@@ -31,26 +87,45 @@ fn find(dir: &Path, name: &str, depth: u32) -> Option<PathBuf> {
     subdirs.iter().find_map(|d| find(d, name, depth - 1))
 }
 
-/// Where to look for the fonts when `CRAFT_FONTS_DIR` is not set: a `craft-fonts` checkout next
-/// to this repository (or up to three folders above it), then a sibling Craft app that vendors
-/// the same OFL files (PhotoCraft's `assets/fonts`). This makes ordinary local builds look like
-/// releases without committing font files here.
-fn discover() -> Option<PathBuf> {
+/// Search the configured font directory first, then known Craft font checkouts and
+/// PhotoCraft's vendored OFL fonts. A partial configured directory must not prevent
+/// finding another face in a sibling checkout.
+fn discover() -> Vec<PathBuf> {
+    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let mut roots = Vec::new();
     if let Some(d) = std::env::var_os("CRAFT_FONTS_DIR") {
-        return Some(PathBuf::from(d));
+        let p = PathBuf::from(d);
+        roots.push(if p.is_absolute() { p } else { manifest.join(p) });
     }
-    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR")?);
-    let mut dir = manifest.parent().map(Path::to_path_buf);
+    let mut dir = manifest.parent();
     for _ in 0..4 {
         let Some(d) = dir else { break };
         for candidate in [d.join("craft-fonts"), d.join("photocraft").join("assets").join("fonts")] {
-            if candidate.is_dir() {
-                return Some(candidate);
+            if candidate.is_dir() && !roots.contains(&candidate) {
+                roots.push(candidate);
             }
         }
-        dir = d.parent().map(Path::to_path_buf);
+        dir = d.parent();
     }
-    None
+    // An optional app-local supplement, searched only after the regular Craft roots.
+    // This allows a partial shared checkout to remain untouched.
+    if let Some(d) = std::env::var_os("ANICRAFT_EXTRA_FONTS_DIR").filter(|d| !d.is_empty()) {
+        let p = PathBuf::from(d);
+        let p = if p.is_absolute() { p } else { manifest.join(p) };
+        if !roots.contains(&p) { roots.push(p); }
+    }
+    roots
+}
+
+fn find_font(roots: &[PathBuf], file: &str) -> Option<PathBuf> {
+    let alias = match file {
+        "NotoSansGeorgian.ttf" => Some("NotoSansGeorgian-Regular.ttf"),
+        "NotoSansHebrew-Regular.ttf" => Some("NotoSansHebrew.ttf"),
+        _ => None,
+    };
+    roots.iter().find_map(|root| {
+        find(root, file, 3).or_else(|| alias.and_then(|name| find(root, name, 3)))
+    })
 }
 
 /// Release builds set this (packaging/, ADR 0026): a build that would ship without its icon then
@@ -66,16 +141,24 @@ fn fail(message: &str) -> ! {
     std::process::exit(1);
 }
 
-/// Windows only: embed the app icon into `anicraft.exe` (taskbar, Start menu, Explorer, Alt-Tab).
+/// Windows only: embed the app icon and version resource into `anicraft.exe` (taskbar, Start
+/// menu, Explorer, Alt-Tab). The Nightly build gets its own icon, `ProductName` "AniCraft
+/// Nightly" and its exact feed version as `ProductVersion`, which the ArtCraft Launcher checks.
 /// A missing resource compiler is a warning, so a cross-compile still links, unless
-/// `ANICRAFT_REQUIRE_WINRES=1` (packaging/windows/package.ps1).
-fn windows_icon() {
+/// `ANICRAFT_REQUIRE_WINRES=1` (packaging/windows/package.ps1, the Nightly producer).
+fn windows_icon(nightly: bool, built_version: &str) {
     println!("cargo:rerun-if-changed=assets/app-icon/anicraft.ico");
+    println!("cargo:rerun-if-changed=assets/app-icon/anicraft-nightly.ico");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
     let mut res = winresource::WindowsResource::new();
-    res.set_icon("assets/app-icon/anicraft.ico").set("ProductName", "AniCraft").set("FileDescription", "AniCraft 2D vector animation studio");
+    res.set_icon(build_channel::windows_icon_path(nightly))
+        .set("ProductName", if nightly { "AniCraft Nightly" } else { "AniCraft" })
+        .set("FileDescription", if nightly { "AniCraft Nightly animation studio" } else { "AniCraft 2D vector animation studio" });
+    if nightly {
+        res.set("ProductVersion", built_version);
+    }
     if let Err(e) = res.compile() {
         if required("ANICRAFT_REQUIRE_WINRES") {
             fail(&format!("ANICRAFT_REQUIRE_WINRES=1 but anicraft.exe's icon and version resource could not be embedded: {e}"));
@@ -100,18 +183,22 @@ fn native_features() {
 
 fn main() {
     native_features();
-    windows_icon();
+    let (nightly, built_version) = build_channel();
+    windows_icon(nightly, &built_version);
     println!("cargo:rerun-if-env-changed=CRAFT_FONTS_DIR");
+    println!("cargo:rerun-if-env-changed=ANICRAFT_EXTRA_FONTS_DIR");
     println!("cargo:rerun-if-changed=build.rs");
-    let dir = discover();
-    match &dir {
-        Some(d) => println!("cargo:rerun-if-changed={}", d.display()),
-        None => println!("cargo:warning=UI fonts: no craft-fonts found (set CRAFT_FONTS_DIR or clone storytold/craft-fonts next to the repo); using the built-in fallback fonts"),
+    let roots = discover();
+    for root in &roots {
+        println!("cargo:rerun-if-changed={}", root.display());
+    }
+    if roots.is_empty() {
+        println!("cargo:warning=UI fonts: no craft-fonts found (set CRAFT_FONTS_DIR or clone storytold/craft-fonts next to the repo); using the built-in fallback fonts");
     }
     let mut code = String::from("// Generated by build.rs (CRAFT_FONTS_DIR font input).\n");
     let mut total = 0u64;
     for (file, constant) in FONTS {
-        let found = dir.as_deref().and_then(|d| find(d, file, 3));
+        let found = find_font(&roots, file);
         match found {
             Some(p) => {
                 println!("cargo:rerun-if-changed={}", p.display());
@@ -119,8 +206,8 @@ fn main() {
                 code.push_str(&format!("pub const {constant}: Option<&[u8]> = Some(include_bytes!({:?}));\n", p.display().to_string()));
             }
             None => {
-                if dir.is_some() {
-                    println!("cargo:warning=CRAFT_FONTS_DIR is set but {file} was not found; using the bundled default");
+                if !roots.is_empty() {
+                    println!("cargo:warning=UI font {file} was not found in Craft font directories; using the bundled default");
                 }
                 code.push_str(&format!("pub const {constant}: Option<&[u8]> = None;\n"));
             }

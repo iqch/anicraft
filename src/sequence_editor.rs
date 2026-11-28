@@ -166,7 +166,7 @@ impl SequenceEditor {
                         let start = rect.min.x + clip.start as f32 * zoom;
                         let end = rect.min.x + clip.end() as f32 * zoom;
                         let clip_rect = egui::Rect::from_min_max(egui::pos2(start, rect.min.y + 2.0), egui::pos2(end, rect.max.y - 2.0));
-                        let response = ui.interact(clip_rect, ui.id().with(("seqclip",clip.id)), egui::Sense::click_and_drag());
+                        let response = ui.interact(clip_rect, ui.scope_id().with(("seqclip",clip.id)), egui::Sense::click_and_drag());
                         let fill = if Some(clip.id) == self.selected { T.accent } else { T.span };
                         ui.painter().rect_filled(clip_rect, T.rc(), fill);
                         ui.painter().text(clip_rect.left_center() + egui::vec2(6.0, 0.0), egui::Align2::LEFT_CENTER, &clip.name, crate::theme::font(Type::Caption), T.ink);

@@ -257,13 +257,13 @@ pub fn show(app: &mut App, ctx: &Context) {
     if state.host_file != app.s.path || state.last_revision != app.s.revision { state.rebuild_catalog(app); }
     if state.open {
         let mut open = state.open;
-        egui::Window::new(tr!("Reference Manager")).id(egui::Id::new("anicraft_reference_manager"))
+        crate::windows::new(ctx, tr!("Reference Manager")).id(egui::Id::unique("anicraft_reference_manager"))
             .open(&mut open).default_width(720.0).resizable(true).show(ctx, |ui| state.refs(app, ui));
         state.open = open;
     }
     if let Some((layer, element)) = state.relink {
         let mut open = true;
-        egui::Window::new(tr!("Replace missing symbol")).id(egui::Id::new("anicraft_reference_relink"))
+        crate::windows::new(ctx, tr!("Replace missing symbol")).id(egui::Id::unique("anicraft_reference_relink"))
             .open(&mut open).default_width(470.0).resizable(true).show(ctx, |ui| state.relink(app, ui, layer, element));
         if !open { state.relink = None; }
     }

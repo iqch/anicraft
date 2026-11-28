@@ -5,7 +5,7 @@
 
 use crate::a11y::Named;
 use crate::app::App;
-use crate::theme::{FORM_LABEL_DIALOG, Type, form_row, text, to_color32};
+use crate::theme::{FORM_LABEL_DIALOG, T, Type, form_row, text, to_color32};
 use anicraft_engine::doc::{LayerId, LayerKind, MAX_LAYER_HEIGHT, MotionBlur, SamplingMode, SubpixelFilter, ExposurePoint, MAX_EXPOSURE_POINTS, OutsideFrameMode, Rgba};
 use serde_json::{Value, json};
 
@@ -28,6 +28,8 @@ pub struct LayerPropsDialog {
     pub onion: bool,
     /// Rows: 1, 2 or 3 (100, 200, 300 %).
     pub height: u8,
+    /// Opacity in percent, 0 to 100 (ADR 0111).
+    pub opacity: f64,
     /// Last successfully applied properties, so only actual edits become commands.
     was: Value,
     /// Selection context; layer IDs can be reused when changing scenes or editing symbols.
@@ -62,6 +64,7 @@ fn load(app: &mut App, id: LayerId, focus: bool) -> Option<LayerPropsDialog> {
         outline: l.outline,
         onion: l.onion,
         height: l.height(),
+        opacity: p.get("opacity").and_then(Value::as_f64).unwrap_or(100.0),
         was: p,
         scene: app.s.scene,
         editing_depth: app.s.editing.len(),
@@ -212,7 +215,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
     }
     // If another UI control changed the layer, reload its actual state instead of silently
     // overwriting it with a stale inspector snapshot. Do not interrupt active field edits.
-    if !ctx.egui_wants_keyboard_input() && !ctx.input(|i| i.pointer.any_down())
+    if !d.focus && !ctx.egui_wants_keyboard_input() && !ctx.input(|i| i.pointer.any_down())
         && let Some(actual) = current(app, d.layer)
         && actual != d.was
     {
@@ -226,11 +229,15 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         (i.and_then(|i| tl.mask_above(i)).is_some(), i.and_then(|i| tl.guide_above(i)).is_some(), kind)
     };
     let fixed = matches!(kind, LayerKind::Folder | LayerKind::Camera | LayerKind::Armature);
+    // A reference video (ADR 0116): its file, and whether it is still there.
+    let video = app.s.timeline().layer(d.layer).and_then(|l| l.video.as_deref()).map(|v| (v.path.clone(), !crate::platform::WEB && !std::path::Path::new(&v.path).is_file()));
+    let (mut relink, mut remove_video) = (false, false);
     let mut is_open = true;
     let mut close_clicked = false;
     let mut name_has_focus = false;
-    let shown = egui::Window::new(tr!("Layer Properties"))
-        .id(egui::Id::new("layer_props"))
+    let mut focus_requested = false;
+    let shown = crate::windows::new(ctx, tr!("Layer Properties"))
+        .id(egui::Id::unique("layer_props"))
         .open(&mut is_open)
         .collapsible(true)
         .resizable(true)
@@ -246,10 +253,15 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 });
                 ui.separator();
                 form_row(ui, FORM_LABEL_DIALOG, tr!("Name"), |ui| {
-                    let r = ui.add(egui::TextEdit::singleline(&mut d.name).desired_width(f32::INFINITY)).named(tr!("Layer name"));
-                    if d.focus {
-                        r.request_focus();
-                        d.focus = false;
+                    // The form row can switch between inline and wrapped layouts, and a newly
+                    // opened floating window has an invisible sizing pass. Neither may consume
+                    // the one-shot focus request or change the text field's identity.
+                    let r = ui.add(egui::TextEdit::singleline(&mut d.name)
+                        .id(egui::Id::unique("layer_props_name"))
+                        .desired_width(f32::INFINITY)).named(tr!("Layer name"));
+                    if d.focus && ui.is_visible() && !ui.is_sizing_pass() {
+                        crate::theme::focus_selected(ui, &r, &d.name);
+                        focus_requested = true;
                     }
                     name_has_focus = r.has_focus();
                     if d.name.trim().is_empty() {
@@ -319,6 +331,34 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     });
                     form_row(ui, FORM_LABEL_DIALOG, tr!("Onion skin"), |ui| {
                         crate::theme::checkbox(ui, &mut d.onion, tr!("Onion skin this layer")).on_hover_text(tr!("Show this layer's frames around the playhead while onion skin is on"));
+                    });
+                }
+                // Opacity (ADR 0111, #279): in the movie and every export. The camera layer holds no
+                // artwork; mask and guide artwork ignore it.
+                if kind != LayerKind::Camera {
+                    form_row(ui, FORM_LABEL_DIALOG, tr!("Opacity"), |ui| {
+                        let tip = tr!("How strongly the layer shows, in the movie and every export. Its artwork fades together, so overlapping parts don't show through each other; a folder fades the layers in it");
+                        // A slider to drag and a field to type in, each with its own name.
+                        ui.add(egui::Slider::new(&mut d.opacity, 0.0..=100.0).show_value(false)).on_hover_text(tip).set_name(tr!("Layer opacity"));
+                        ui.add(egui::DragValue::new(&mut d.opacity).range(0.0..=100.0).suffix(" %").speed(1.0).max_decimals(0)).on_hover_text(tip).set_name(tr!("Layer opacity (percent)"));
+                    });
+                }
+                if let Some((path, missing)) = &video {
+                    form_row(ui, FORM_LABEL_DIALOG, tr!("Reference video"), |ui| {
+                        ui.vertical(|ui| {
+                            ui.add(egui::Label::new(text(Type::Data, path.as_str())).truncate()).on_hover_text(path.as_str());
+                            if *missing {
+                                ui.label(text(Type::Caption, tr!("This file is missing. Relink it to show the video again.")).color(T.error));
+                            }
+                            ui.horizontal(|ui| {
+                                if ui.button(tr!("Relink…")).on_hover_text(tr!("Choose the video file again: where it moved to, or another video")).clicked() {
+                                    relink = true;
+                                }
+                                if ui.button(tr!("Remove Video")).on_hover_text(tr!("The layer stays; it no longer shows a video")).clicked() {
+                                    remove_video = true;
+                                }
+                            });
+                        });
                     });
                 }
                 form_row(ui, FORM_LABEL_DIALOG, tr!("Layer height"), |ui| {
@@ -394,10 +434,23 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 });
             });
         });
+    if focus_requested && !ctx.will_discard() { d.focus = false; }
+    if d.focus { ctx.request_repaint(); }
     crate::a11y::name_title_bar(&shown, tr!("Layer Properties"));
     let pointer_down = ctx.input(|i| i.pointer.primary_down());
     apply(app, &mut d, name_has_focus && is_open && !close_clicked, pointer_down && is_open && !close_clicked);
-    if is_open && !close_clicked { app.layer_props = Some(d); }
+    if relink || remove_video {
+        // Commit live edits before this separate undoable video operation.
+        apply(app, &mut d, false, false);
+        if remove_video {
+            app.perform("layer.set_video", json!({"layer": d.layer.0, "remove": true}));
+        } else {
+            app.run("layer.select", json!({"layer": d.layer.0}));
+            app.invoke("layer.set_video");
+        }
+        let next = load(app, d.layer, false);
+        app.layer_props = next;
+    } else if is_open && !close_clicked { app.layer_props = Some(d); }
 }
 
 /// Only changed fields are sent to the engine; no change means no command.
@@ -416,6 +469,7 @@ pub fn changes(d: &LayerPropsDialog) -> Value {
         "outline": d.outline,
         "onion": d.onion,
         "height": u32::from(d.height) * 100,
+        "opacity": (d.opacity.clamp(0.0, 100.0) * 100.0).round() / 100.0,
     });
     let mut now = now;
     // The mask type is a mask layer's (and only sent when it changes).
@@ -479,5 +533,51 @@ mod tests {
         assert_eq!(app.s.timeline().layer(id).map(|l| l.mask_mode), Some(anicraft_engine::doc::MaskMode::Alpha));
         d.motion_blur.enabled = false;
         assert!(!d.motion_blur.enabled, "disabled Motion Blur hides the entire advanced block");
+    }
+
+    #[test]
+    fn opening_layer_properties_selects_entire_name() {
+        let ctx = egui::Context::default();
+
+        // Start with a real new AniCraft document.
+        let document = anicraft_engine::doc::Document::default();
+        let session = Session::new(document);
+        let mut app = App::with_context(&ctx, session, Some(std::path::PathBuf::from("unused.png")));
+
+        // Get the name of the active layer.
+        let original = app.s.timeline().layer(app.s.layer).expect("A new document should have an active layer").name.clone();
+
+        assert!(!original.is_empty());
+
+        // Invoke the real Layer Properties command.
+        app.invoke("layer.set_properties");
+
+        // Confirm AniCraft populated the dialog correctly.
+        let dialog = app.layer_props.as_ref().expect("Layer Properties should open");
+
+        assert_eq!(dialog.name, original);
+        assert!(dialog.focus);
+
+        // Simulate three frames of the Layer Properties window.
+        for _ in 0..3 {
+            let input =
+                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 940.0))), ..Default::default() };
+
+            ctx.run_ui(input, |_| window(&mut app, &ctx)).textures_delta.clear();
+        }
+
+        // Find the focused text field.
+        let id = ctx.memory(|m| m.focused()).expect("The layer name field should have focus");
+
+        let state = egui::TextEdit::load_state(&ctx, id).expect("The name field should have editing state");
+
+        let selection = state.cursor.char_range().expect("The layer name should have a selection");
+
+        let a = selection.primary.index;
+        let b = selection.secondary.index;
+
+        // The entire existing name must be selected.
+        assert_eq!(a.min(b), egui::text::CharIndex(0));
+        assert_eq!(a.max(b), egui::text::CharIndex(original.chars().count()));
     }
 }

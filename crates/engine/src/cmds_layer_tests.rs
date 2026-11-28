@@ -153,10 +153,10 @@ fn layer_height_is_100_200_or_300_percent() {
 fn layer_properties_set_everything_as_one_step_or_nothing() {
     let (mut s, top, bottom) = two_walks();
     let undo = s.history.undo_len();
-    let r = run(&mut s, "layer.set_properties", json!({"layer": bottom.0, "name": "Sky", "color": "#123456", "outline": true, "height": 200, "locked": true, "visible": false, "onion": false, "type": "guide", "pre_visibility": "hold", "post_visibility": "off"}));
+    let r = run(&mut s, "layer.set_properties", json!({"layer": bottom.0, "name": "Sky", "color": "#123456", "outline": true, "height": 200, "opacity": 65.0, "locked": true, "visible": false, "onion": false, "type": "guide", "pre_visibility": "hold", "post_visibility": "off"}));
     assert_eq!(r, json!({
         "layer": bottom.0, "name": "Sky", "type": "guide", "mask": null,
-        "color": "#123456", "outline": true, "height": 200, "visible": false,
+        "color": "#123456", "outline": true, "height": 200, "opacity": 65.0, "visible": false,
         "locked": true, "onion": false, "pre_visibility": "hold", "post_visibility": "off",
         "motion_blur": {"enabled": false, "shutter": 1.0, "samples": 8,
             "sampling": "grid", "filter": "box", "subpixel_x": 1, "subpixel_y": 1,
@@ -172,6 +172,7 @@ fn layer_properties_set_everything_as_one_step_or_nothing() {
     run(&mut s, "edit.undo", json!({}));
     let back = run(&mut s, "layer.properties", json!({"layer": bottom.0}));
     assert_eq!((back["name"].as_str(), back["type"].as_str(), back["height"].as_u64()), (Some("Layer 1"), Some("normal"), Some(100)));
+    assert_eq!(back["opacity"], json!(100.0));
     // A bad value anywhere changes nothing.
     for bad in [json!({"name": "  "}), json!({"name": "X", "height": 250}), json!({"name": "X", "color": "red"}), json!({"name": "X", "type": "masked"}), json!({"name": "X", "type": "banana"}), json!({"name": "X", "locked": 1})] {
         let mut p = bad.clone();
