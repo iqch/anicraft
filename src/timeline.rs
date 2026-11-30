@@ -477,19 +477,60 @@ fn volume(app: &mut App, ui: &mut egui::Ui) {
 }
 
 /// The header's volume slider, in points: short, as the header is full.
-const VOLUME_W: f32 = 56.0;
+const VOLUME_W: f32 = 44.0;
 
 /// The timeline header's tools, beside the dock's tabs (ADR 0075): transport, readouts, frame
 /// and tween buttons, `width` wide at most. What doesn't fit scrolls sideways (Shift+wheel) in
 /// a small window or at a large interface scale, instead of being cut off.
 pub fn header_tools(app: &mut App, ui: &mut egui::Ui, width: f32) {
     crate::theme::toolbar_scroll_bars(ui);
+    if app.reference_scene.is_some() { crate::reference_scene_view::timeline_header(app, ui, width); return; }
     let out = egui::ScrollArea::horizontal().id_salt("tl_header").max_width(width.max(40.0)).show(ui, |ui| ui.horizontal(|ui| header(app, ui)));
     app.tl_header_spill = out.content_size.x - out.inner_rect.width();
 }
 
+/// Global preview bypasses in the Timeline header. They are view-only and affect
+/// neither source files nor final render. Right-click FX to inspect discovered WGSL packages.
+pub fn preview_effect_buttons(app: &mut App, ui: &mut egui::Ui) {
+    let mb = ui.selectable_label(app.preview_motion_blur, text(Type::Caption, "MB"))
+        .on_hover_text(tr!("Motion Blur preview: click to force off/on (export is unchanged)"));
+    if mb.clicked() {
+        app.preview_motion_blur = !app.preview_motion_blur;
+        if let Some(view) = &mut app.reference_scene { view.invalidate_render(); }
+    }
+    let fx = ui.selectable_label(app.preview_fx, text(Type::Caption, "FX"))
+        .on_hover_text(tr!("FX preview: click to force off/on; right-click for GPU FX catalog"));
+    if fx.clicked() {
+        app.preview_fx = !app.preview_fx;
+        if let Some(view) = &mut app.reference_scene { view.invalidate_render(); }
+    }
+    fx.context_menu(|ui| crate::gpu_fx::catalog_menu(ui));
+}
+
 /// The timeline panel's body: layers and frames (its header is in the dock's tab row).
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    if app.reference_scene.is_some() { crate::reference_scene_view::show_timeline(app, ui); return; }
+    show_body(app, ui);
+}
+
+/// The actual Timeline renderer shared by local editing and read-only reference inspection.
+/// In reference mode it receives an isolated Session, not the host's document.
+pub(crate) fn show_readonly_body(app: &mut App, ui: &mut egui::Ui) {
+    show_body(app, ui);
+}
+
+/// Shared geometry for the editable timeline and the reference navigation overlay.
+fn parenting_column_width(app: &App) -> f32 {
+    if app.reference_scene.is_none() && app.prefs.timeline_parenting { crate::parenting::Column::width(app.s.timeline()) } else { 0.0 }
+}
+
+pub(crate) fn layer_column_width(app: &App, width: f32) -> f32 {
+    let parent_w = parenting_column_width(app);
+    (app.tl_layer_w_drag.unwrap_or(app.prefs.timeline_layer_w) + parent_w).min(width - MIN_FRAMES_W).max(MIN_LAYER_W)
+}
+
+fn show_body(app: &mut App, ui: &mut egui::Ui) {
+    let read_only = app.reference_scene.is_some();
     let dock = ui.max_rect();
     // A frame selection lives while the playhead is inside it and its layers exist.
     if let Some(sel) = app.frame_sel {
@@ -510,8 +551,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // the layers' toggles stay whole and their names are cut short.
     // Its width is the user's (the line between the layers and the frames drags, #384).
     // The parenting view's column (ADR 0113) is added to it while open, so names keep their room.
-    let parent_w = if app.prefs.timeline_parenting { crate::parenting::Column::width(app.s.timeline()) } else { 0.0 };
-    let layer_w = (app.tl_layer_w_drag.unwrap_or(app.prefs.timeline_layer_w) + parent_w).min(body.width() - MIN_FRAMES_W).max(MIN_LAYER_W);
+    let layer_w = layer_column_width(app, body.width());
     let grid = Rect::from_min_max(pos2(body.left() + layer_w, body.top()), body.right_bottom());
     let frames_total = app.s.frame_count();
     app.tl_cell_w = app.tl_cell_w.clamp(*CELL_RANGE.start(), *CELL_RANGE.end());
@@ -624,7 +664,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // The parenting view's toggle sits beside the heading, as in Animate (ADR 0113).
     let header_side = TOGGLE.min(RULER_H);
     let parent_toggle = Rect::from_center_size(pos2(heading.right() + 8.0 + header_side * 0.5, ruler.center().y), vec2(header_side, header_side));
-    crate::parenting::head_toggle(app, ui, &painter, parent_toggle);
+    if !read_only { crate::parenting::head_toggle(app, ui, &painter, parent_toggle); }
     // View Only the Active Layer (#529), after it: the other rows go until it is clicked again.
     let only_toggle = parent_toggle.translate(vec2(header_side + 2.0, 0.0));
     {
@@ -748,10 +788,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let tl_now = app.s.timeline().clone();
     // The parenting view (ADR 0113): a column of dots left of the toggles, the same place on
     // every row (a row has at most six toggles).
-    let parent_col = app.prefs.timeline_parenting.then(|| {
-        // Left of the leftmost toggle any row of this timeline has: eye, lock, outline and onion,
-        // a speaker when a layer has sounds, the camera's attach toggle when there is a camera.
-        let most = 3.0 + f32::from(u8::from(tl_now.layers.iter().any(|l| l.has_sounds()))) + f32::from(u8::from(tl_now.camera_layer().is_some() && app.s.editing.is_empty()));
+    let parent_col = (!read_only && app.prefs.timeline_parenting).then(|| {
+        // Reserve room for the leftmost possible row toggle (outline, lock, eye,
+        // Motion Blur, FX, onion, sound and camera attachment).
+        let most = tl_now.layers.iter().map(|layer| {
+            let fx = matches!(layer.kind, LayerKind::Normal | LayerKind::Armature | LayerKind::Folder);
+            let onion = !matches!(layer.kind, LayerKind::Camera | LayerKind::Folder);
+            let attach = tl_now.camera_layer().is_some() && app.s.editing.is_empty() && crate::layer_depth::has_depth(layer.kind);
+            2 + 2 * (fx as usize) + (onion as usize) + (layer.has_sounds() as usize) + (attach as usize)
+        }).max().unwrap_or(2) as f32;
         crate::parenting::Column::new(&tl_now, grid.left() - 16.0 - most * (TOGGLE + 2.0) - TOGGLE * 0.5 - 4.0)
     });
     let mut parent_dots: Vec<crate::parenting::Dot> = Vec::new();
@@ -813,14 +858,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         // The camera has no artwork to outline or onion-skin: its row has the eye (camera on or
         // off) and lock. A folder has no frames to onion-skin.
         let is_camera = layer.kind == LayerKind::Camera;
-        let onion_t = (!is_camera && !is_folder).then(|| toggle(3.0));
-        // A layer with sounds has a speaker before the others: Mute (ADR 0039).
-        let speaker = layer.has_sounds().then(|| toggle(if onion_t.is_some() { 4.0 } else { 3.0 }));
-        // With a camera in the scene, layers with artwork can be attached to it (ADR 0082):
-        // they then stay put on screen while it moves.
-        let attach_t = (tl_now.camera_layer().is_some() && app.s.editing.is_empty() && crate::layer_depth::has_depth(layer.kind)).then(|| toggle(3.0 + f32::from(u8::from(onion_t.is_some())) + f32::from(u8::from(speaker.is_some()))));
+        let supports_fx = matches!(layer.kind, LayerKind::Normal | LayerKind::Armature | LayerKind::Folder);
+        let motion_t = supports_fx.then(|| toggle(3.0));
+        let fx_t = supports_fx.then(|| toggle(4.0));
+        let next = if supports_fx { 5.0 } else { 3.0 };
+        let onion_t = (!is_camera && !is_folder).then(|| toggle(next));
+        // Optional controls follow one another without overlapping.
+        let next = next + f32::from(u8::from(onion_t.is_some()));
+        let speaker = layer.has_sounds().then(|| toggle(next));
+        let next = next + f32::from(u8::from(speaker.is_some()));
+        let attach_t = (tl_now.camera_layer().is_some() && app.s.editing.is_empty() && crate::layer_depth::has_depth(layer.kind)).then(|| toggle(next));
         let hover = ui.input(|inp| inp.pointer.hover_pos());
-        for r in [eye, lock, outl].into_iter().take(if is_camera { 2 } else { 3 }).chain(onion_t).chain(speaker).chain(attach_t) {
+        for r in [eye, lock, outl].into_iter().take(if is_camera { 2 } else { 3 }).chain(motion_t).chain(fx_t).chain(onion_t).chain(speaker).chain(attach_t) {
             if hover.is_some_and(|h| r.contains(h)) {
                 painter.rect_filled(r, T.rc(), T.hover);
             }
@@ -834,6 +883,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         };
         icons::paint(&painter, glyph(eye), if layer.visible { Icon::Eye } else { Icon::EyeOff }, if layer.visible { c_on } else { c_off });
         icons::paint(&painter, glyph(lock), if layer.locked { Icon::Lock } else { Icon::Unlock }, if layer.locked { c_on } else { c_off });
+        if let Some(rect) = motion_t {
+            painter.text(rect.center(), Align2::CENTER_CENTER, "MB", font(Type::DataSmall), if layer.motion_blur.enabled { T.accent_text } else { c_off });
+        }
+        if let Some(rect) = fx_t {
+            painter.text(rect.center(), Align2::CENTER_CENTER, "FX", font(Type::DataSmall), if layer.fx_stack.iter().any(|fx| fx.enabled) { T.accent_text } else { c_off });
+        }
         if let Some(sp) = speaker {
             icons::paint(&painter, glyph(sp), if layer.muted { Icon::SoundOff } else { Icon::Sound }, if layer.muted { T.accent_text } else { c_off });
         }
@@ -862,7 +917,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         let name_end = match parent_col {
             Some(col) => col.left - 2.0,
-            None => attach_t.or(speaker).or(onion_t).unwrap_or(eye).left() - 4.0,
+            None => attach_t.or(speaker).or(onion_t).or(fx_t).or(motion_t).unwrap_or(eye).left() - 4.0,
         };
         let name_rect = Rect::from_min_max(left.left_top(), pos2(name_end.max(left.left() + 8.0), left.bottom()));
         // The name stops before the row's toggles, with an ellipsis when it is longer than the
@@ -878,14 +933,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         if let Some(col) = parent_col {
             // The name gives way to the column: what is under it is painted over.
-            let until = attach_t.or(speaker).or(onion_t).unwrap_or(eye).left() - 1.0;
+            let until = attach_t.or(speaker).or(onion_t).or(fx_t).or(motion_t).unwrap_or(eye).left() - 1.0;
             painter.rect_filled(Rect::from_min_max(pos2(col.left - 2.0, left.top()), pos2(until.max(col.right), left.bottom())), 0.0, if is_picked { T.accent_dim } else if r % 2 == 0 { T.panel } else { T.panel_alt });
             parent_dots.extend(crate::parenting::row(app, ui, &tl_now, layer, col, left.center().y, tg));
         }
         // The name is the row's handle too: drag it to move the layer (#407). The camera stays
         // on top.
-        let nr = ui.interact(name_rect, ui.scope_id().with(("lname", layer.id.0)), if layer.kind == LayerKind::Camera { Sense::click() } else { Sense::click_and_drag() });
-        if nr.drag_started_by(egui::PointerButton::Primary) && layer.kind != LayerKind::Camera {
+        let nr = ui.interact(name_rect, ui.scope_id().with(("lname", layer.id.0)), if read_only || layer.kind == LayerKind::Camera { Sense::click() } else { Sense::click_and_drag() });
+        if !read_only && nr.drag_started_by(egui::PointerButton::Primary) && layer.kind != LayerKind::Camera {
             app.tl_layer_drag = Some(layer.id);
             // A drag that starts on one of several selected layers takes them all.
             if !is_picked {
@@ -932,6 +987,23 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let rr = if salt == "outline" { rr.on_hover_text(tr!("View as outlines in the layer's colour (on the stage only)")) } else { rr };
             if rr.clicked() {
                 app.run(id, json!({"layer": layer.id.0}));
+            }
+        }
+        if let Some(rect) = motion_t {
+            let rr = ui.interact(rect, ui.scope_id().with(("motionblur", layer.id.0)), Sense::click());
+            a11y::control(ui, &rr, Role::CheckBox, &tr!("Motion Blur: {name}", name = name), Some(layer.motion_blur.enabled));
+            if rr.on_hover_text(tr!("Enable / disable Motion Blur for this layer (saved in document)")).clicked() {
+                let mut settings = layer.motion_blur.clone();
+                settings.enabled = !settings.enabled;
+                app.run("layer.set_properties", json!({"layer": layer.id.0, "motion_blur": settings}));
+            }
+        }
+        if let Some(rect) = fx_t {
+            let rr = ui.interact(rect, ui.scope_id().with(("layerfx", layer.id.0)), Sense::click());
+            a11y::control(ui, &rr, Role::Button, &tr!("Edit FX stack on {name}", name = name), None);
+            if rr.on_hover_text(tr!("Open non-modal FX editor for this layer")).clicked() {
+                app.run("layer.select", json!({"layer": layer.id.0}));
+                crate::fx_panel::open(app);
             }
         }
         if let Some(at) = attach_t {
@@ -1042,6 +1114,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 menus::cmd_item(app, ui, id);
             }
             ui.separator();
+            if ui.button(tr!("Duplicate Layer")).clicked() {
+                app.run("layer.duplicate", json!({"layer": layer.id.0}));
+                ui.close();
+            }
+            if ui.button(tr!("Copy Layer")).clicked() {
+                app.run("layer.copy", json!({"layer": layer.id.0}));
+                ui.close();
+            }
+            if ui.add_enabled(app.s.layer_clipboard.is_some(), egui::Button::new(tr!("Paste Layer"))).clicked() {
+                app.run("layer.paste", json!({"layer": layer.id.0}));
+                ui.close();
+            }
+            ui.separator();
             for id in ["layer.toggle_visible", "layer.toggle_lock", "layer.toggle_outline"] {
                 menus::cmd_item(app, ui, id);
             }
@@ -1069,6 +1154,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             });
             if ui.button(tr!("Properties…")).clicked() {
                 crate::layer_props::open(app, Some(layer.id));
+                ui.close();
+            }
+            if ui.button(tr!("Edit Layer FX…")).clicked() {
+                app.run("layer.select", json!({"layer": layer.id.0}));
+                crate::fx_panel::open(app);
                 ui.close();
             }
             // Layer parenting (ADR 0113): the layer follows the object on its parent layer.
@@ -1555,7 +1645,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // A layer dragged by its name (#407): a line shows where it will land, a folder lights up
     // when it goes inside. Released there it moves in one undo step; Esc, or a release away
     // from the layers, leaves it where it was.
-    if let Some(dragged) = app.tl_layer_drag {
+    if !read_only && let Some(dragged) = app.tl_layer_drag {
         let (pointer, down, cancel) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down(), i.key_pressed(egui::Key::Escape)));
         let index_of = |id: LayerId| tl_now.layers.iter().position(|l| l.id == id);
         // One of several selected layers takes the others along (#512).
@@ -1649,7 +1739,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if sr.dragged()
             && let Some(p) = sr.interact_pointer_pos()
         {
-            app.tl_layer_w_drag = Some((p.x - body.left() - parent_w).clamp(*range.start(), *range.end()));
+            app.tl_layer_w_drag = Some((p.x - body.left() - parenting_column_width(app)).clamp(*range.start(), *range.end()));
         }
         let set = if sr.double_clicked() {
             app.tl_layer_w_drag = None;
@@ -1746,24 +1836,28 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         };
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(footer.shrink2(vec2(6.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
         child.spacing_mut().item_spacing.x = 2.0;
-        if footer_button(&mut child, Icon::Plus, tr!("New layer"), true) {
-            app.run("layer.new", json!({}));
-        }
-        if footer_button(&mut child, Icon::Trash, tr!("Delete layer"), layers.len() > 1) {
-            app.request("layer.delete", json!({}));
-        }
-        child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (icon, id, tip) in [
-                (Icon::ChevronDown, "layer.move_down", tr!("Move layer down")),
-                (Icon::ChevronUp, "layer.move_up", tr!("Move layer up")),
-                (Icon::FolderPlus, "layer.new_folder", tr!("New folder above the active layer (several selected layers go into it)")),
-            ] {
-                if footer_button(ui, icon, tip, true) {
-                    app.request(id, json!({}));
-                }
+        if read_only {
+            child.label(text(Type::Caption, tr!("Reference · read only")));
+        } else {
+            if footer_button(&mut child, Icon::Plus, tr!("New layer"), true) {
+                app.run("layer.new", json!({}));
             }
-        });
+            if footer_button(&mut child, Icon::Trash, tr!("Delete layer"), layers.len() > 1) {
+                app.request("layer.delete", json!({}));
+            }
+            child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (icon, id, tip) in [
+                    (Icon::ChevronDown, "layer.move_down", tr!("Move layer down")),
+                    (Icon::ChevronUp, "layer.move_up", tr!("Move layer up")),
+                    (Icon::FolderPlus, "layer.new_folder", tr!("New folder above the active layer (several selected layers go into it)")),
+                ] {
+                    if footer_button(ui, icon, tip, true) {
+                        app.request(id, json!({}));
+                    }
+                }
+            });
+        }
     }
 
     // Horizontal scrollbar under the frames: the thumb is the visible part of the timeline.
@@ -1797,7 +1891,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     painter.rect_filled(thumb, T.rc(), if sr.hovered() || sr.dragged() { T.control_edge } else { T.hover });
     sr.on_hover_text(tr!("Scroll the timeline (or Shift+wheel anywhere over it)"));
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(zoom_area.shrink2(vec2(6.0, 4.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
-    frame_view_button(app, &mut child);
+    if !read_only { frame_view_button(app, &mut child); }
     let mut pct = app.tl_cell_w / CELL_DEFAULT * 100.0;
     let (lo, hi) = (CELL_RANGE.start() / CELL_DEFAULT * 100.0, CELL_RANGE.end() / CELL_DEFAULT * 100.0);
     child.spacing_mut().slider_width = 56.0;
@@ -1875,6 +1969,17 @@ fn frame_view_button(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         ui.separator();
+        if app.s.editing.is_empty() {
+            ui.label(tr!("Scene duration (frames; 0 = auto)"));
+            let current = app.s.doc.scenes.get(app.s.scene).map_or(0, |s| s.duration_frames);
+            let mut duration = current;
+            if ui.add(egui::DragValue::new(&mut duration).range(0..=anicraft_engine::MAX_FRAME)).named(tr!("Scene duration")).changed() {
+                if let Err(error) = app.s.execute("scene.set_duration", &serde_json::json!({"frames": duration})) {
+                    app.status_err(error.to_string());
+                }
+            }
+            ui.separator();
+        }
         if menus::check_item(ui, tr!("Short"), app.prefs.timeline_short_rows, true) {
             let mut p = app.prefs.clone();
             p.timeline_short_rows = !p.timeline_short_rows;

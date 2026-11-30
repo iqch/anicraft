@@ -32,3 +32,16 @@ __pycache__/
 /.nightly-input
 /craft-i18n
 /craft-fonts
+
+# Local AniCraft fork artifacts
+*.cmd
+.delta
+.versions
+.turns
+/scripts/build/
+pgscripts
+*.zip
+*.log
+
+# Local merge diagnostics
+/scripts/merge/

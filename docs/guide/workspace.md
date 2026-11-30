@@ -41,6 +41,17 @@ Some things open in windows of their own, which stay open while you work:
 **Window › Actions** (**F9**) opens the Actions panel floating in a window of its own (see
 [Interactivity](interactivity.md)); you can dock it like any other panel.
 
+### Sequence Editor
+
+The Sequence Editor assembles and previews clips from scenes and external references without
+changing the authored scene timeline. Use it for non-linear sequencing, timing and export.
+Changes to the sequence use the document command and undo system.
+
+### Python Console
+
+The Python Console is the embedded scripting panel in builds with Python support. It runs
+Python in the application process and exposes the `anicraft` module. Use trusted scripts only.
+
 ## Arranging panels and workspaces
 
 Every panel can go anywhere: Tools, Properties, Align, Colour, Swatches, Library, Movie
@@ -308,6 +319,21 @@ Deleting a scene with artwork in it asks first, and undo brings it back. Animate
 and PNG sequences export the whole movie, every scene in order. Single-frame exports use the
 scene you're in.
 
+### Linked scenes and references
+
+External AniCraft documents can be linked under a namespace. Their symbols and scenes appear
+in the Library and scene menu. Reload or refresh a reference when the external document changes;
+disabling it leaves the reference definition in the local document. The linked scene is read-only:
+local visibility and motion-blur overrides do not edit the source file. Use the scene menu to place
+a linked scene as a MovieClip on the current local timeline. The Sequence Editor can also use linked scenes.
+
+### VectorCraft Bridge
+
+On desktop, the optional local JSON bridge accepts SVG artwork from VectorCraft. Launch AniCraft with
+`--bridge-control 7980` (or another available port) to enable it for trusted local clients. This is
+separate from the authenticated MCP service enabled by `--control`. Existing VectorCraft launchers
+must pass the new AniCraft flag. Both protocols can run on different ports.
+
 ## Finding things
 
 ### Find and Replace
@@ -337,6 +363,10 @@ symbol in the Library.
 Use the **Show** menu to choose what it lists, and the search box to keep only matching rows.
 Double-click a row to go to it. Both Find and the Movie Explorer stay quick even on very large
 movies.
+
+Scene and layer descriptions are editable in Movie Explorer. Use its JSON export and import
+controls to exchange descriptions without replacing the artwork. Imports use the document command
+and undo system.
 
 ## The status bar
 

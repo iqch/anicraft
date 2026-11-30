@@ -153,8 +153,16 @@ fn layer_height_is_100_200_or_300_percent() {
 fn layer_properties_set_everything_as_one_step_or_nothing() {
     let (mut s, top, bottom) = two_walks();
     let undo = s.history.undo_len();
-    let r = run(&mut s, "layer.set_properties", json!({"layer": bottom.0, "name": "Sky", "color": "#123456", "outline": true, "height": 200, "locked": true, "visible": false, "onion": false, "type": "guide"}));
-    assert_eq!(r, json!({"layer": bottom.0, "name": "Sky", "type": "guide", "mask": null, "color": "#123456", "outline": true, "height": 200, "opacity": 100.0, "visible": false, "locked": true, "onion": false}));
+    let r = run(&mut s, "layer.set_properties", json!({"layer": bottom.0, "name": "Sky", "color": "#123456", "outline": true, "height": 200, "opacity": 65.0, "locked": true, "visible": false, "onion": false, "type": "guide", "pre_visibility": "hold", "post_visibility": "off"}));
+    assert_eq!(r, json!({
+        "layer": bottom.0, "name": "Sky", "type": "guide", "mask": null,
+        "color": "#123456", "outline": true, "height": 200, "opacity": 65.0, "visible": false,
+        "locked": true, "onion": false, "pre_visibility": "hold", "post_visibility": "off",
+        "motion_blur": {"enabled": false, "shutter": 1.0, "samples": 8,
+            "sampling": "grid", "filter": "box", "subpixel_x": 1, "subpixel_y": 1,
+            "curve": [{"phase": 0.0, "visibility": 1.0}, {"phase": 1.0, "visibility": 1.0}]},
+        "fx_stack": []
+    }));
     assert_eq!(s.history.undo_len(), undo + 1, "one undo step");
     assert_eq!(run(&mut s, "layer.properties", json!({"layer": bottom.0})), r);
     // The same type again changes nothing (a masked layer stays masked by the same mask).
@@ -164,6 +172,7 @@ fn layer_properties_set_everything_as_one_step_or_nothing() {
     run(&mut s, "edit.undo", json!({}));
     let back = run(&mut s, "layer.properties", json!({"layer": bottom.0}));
     assert_eq!((back["name"].as_str(), back["type"].as_str(), back["height"].as_u64()), (Some("Layer 1"), Some("normal"), Some(100)));
+    assert_eq!(back["opacity"], json!(100.0));
     // A bad value anywhere changes nothing.
     for bad in [json!({"name": "  "}), json!({"name": "X", "height": 250}), json!({"name": "X", "color": "red"}), json!({"name": "X", "type": "masked"}), json!({"name": "X", "type": "banana"}), json!({"name": "X", "locked": 1})] {
         let mut p = bad.clone();
@@ -299,4 +308,61 @@ fn plug_ins_may_set_layer_properties() {
         assert!(crate::find_command(id).is_some(), "{id}");
         assert!(crate::cmds_plugin::plugin_may_call(id).is_ok(), "{id}");
     }
+}
+
+#[test]
+fn boundary_visibility_is_command_editable_and_undoable() {
+    use anicraft_doc::OutsideFrameMode;
+    let (mut s, _top, bottom) = two_walks();
+    assert_eq!(run(&mut s, "layer.properties", json!({"layer": bottom.0}))["pre_visibility"], "off");
+    assert_eq!(run(&mut s, "layer.properties", json!({"layer": bottom.0}))["post_visibility"], "off");
+    let result = run(&mut s, "layer.set_properties", json!({"layer": bottom.0, "pre_visibility": "hold", "post_visibility": "continue"}));
+    assert_eq!(result["pre_visibility"], "hold");
+    assert_eq!(result["post_visibility"], "continue");
+    assert_eq!(layer(&s, bottom).pre_visibility, OutsideFrameMode::Hold);
+    assert_eq!(layer(&s, bottom).post_visibility, OutsideFrameMode::Continue);
+    assert!(s.execute("layer.set_properties", &json!({"layer": bottom.0, "pre_visibility": 1})).is_err());
+    assert!(s.execute("layer.set_properties", &json!({"layer": bottom.0, "post_visibility": "freeze"})).is_err());
+    assert_eq!(layer(&s, bottom).pre_visibility, OutsideFrameMode::Hold);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(layer(&s, bottom).pre_visibility, OutsideFrameMode::Off);
+    assert_eq!(layer(&s, bottom).post_visibility, OutsideFrameMode::Off);
+}
+
+#[test]
+fn layer_fx_stack_is_ordered_undoable_and_validated() {
+    let mut s = Session::default();
+    let layer_id = s.layer;
+    let stack = json!([
+        {"instance_id": 1, "package": "tint", "enabled": true, "parameters": {"strength": 0.5}},
+        {"instance_id": 2, "package": "tint", "enabled": false, "parameters": {"strength": 0.1}}
+    ]);
+    let result = run(&mut s, "layer.set_properties", json!({"fx_stack": stack}));
+    assert_eq!(result["fx_stack"], stack);
+    assert_eq!(layer(&s, layer_id).fx_stack.len(), 2);
+    let reversed = json!([
+        {"instance_id": 2, "package": "tint", "enabled": false, "parameters": {"strength": 0.1}},
+        {"instance_id": 1, "package": "tint", "enabled": true, "parameters": {"strength": 0.5}}
+    ]);
+    run(&mut s, "layer.set_properties", json!({"fx_stack": reversed}));
+    assert_eq!(layer(&s, layer_id).fx_stack[0].instance_id, 2);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(layer(&s, layer_id).fx_stack[0].instance_id, 1);
+    assert!(s.execute("layer.set_properties", &json!({"fx_stack": [
+        {"instance_id": 1, "package": "tint"}, {"instance_id": 1, "package": "glow"}
+    ]})).is_err());
+    assert_eq!(layer(&s, layer_id).fx_stack.len(), 2);
+    let encoded = serde_json::to_value(&s.doc).unwrap();
+    let decoded: anicraft_doc::Document = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded.timeline(0).layers[0].fx_stack.len(), 2);
+    assert!(decoded.timeline(0).layers[0].fx_stack[0].enabled);
+    assert!(!decoded.timeline(0).layers[0].fx_stack[1].enabled);
+    // Omitted defaults remain accepted, but the command response is explicit.
+    let result = run(&mut s, "layer.set_properties", json!({"fx_stack": [
+        {"instance_id": 3, "package": "tint"}
+    ]}));
+    assert_eq!(result["fx_stack"], json!([
+        {"instance_id": 3, "package": "tint", "enabled": true, "parameters": {}}
+    ]));
+    assert_eq!(run(&mut s, "layer.properties", json!({})), result);
 }

@@ -603,6 +603,26 @@ fn is_file_path(name: &str) -> bool {
     name.contains(['/', '\\']) && !name.ends_with('…') && ext.is_some_and(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
+#[test]
+fn egui_window_collapse_labels_are_framework_owned() {
+    // No AniCraft App or widgets: verify the exception against the actual linked egui.
+    for (open, expected) in [(true, "Hide"), (false, "Show")] {
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut found = false;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(screen(), |ui| {
+                egui::Window::new("Probe").default_open(open).collapsible(true).show(ui.ctx(), |ui| { ui.label("Content"); });
+            });
+            out.textures_delta.clear();
+            if let Some(update) = out.platform_output.accesskit_update {
+                found |= update.nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::Button && n.label() == Some(expected));
+            }
+        }
+        assert!(found, "expected framework-owned egui window button: {expected}");
+    }
+}
+
 /// Names a screen reader would announce that are still plain English in the pseudo-locale,
 /// for the window after `setup` (a few frames to settle).
 /// The app on a headless context with AccessKit on, in the pseudo-locale, after `setup`.
@@ -660,10 +680,11 @@ fn plain_names(what: &str, app: &crate::app::App, nodes: Vec<(egui::accesskit::N
     let mut found = BTreeSet::new();
     for (_, n) in nodes {
         for name in [n.label(), n.description()].into_iter().flatten() {
-            // egui names its own window close button; it offers no way to name it ourselves
+            // egui names its own title-bar buttons; it offers no way to name them ourselves
             // (docs/localisation.md › Not yet). The product name stays as it is in every
             // language (the macOS app menu is titled with it, ADR 0006), as the source scan allows.
-            let translated = pseudo_name_is_translated_or_exempt(name);
+            let translated = pseudo_name_is_translated_or_exempt(name)
+                || (n.role() == egui::accesskit::Role::Button && matches!(name, "Hide" | "Show"));
             let ours = scan::is_prose(name) && !is_file_path(name) && !doc_text.contains(name) && !doc_text.iter().any(|d| name.contains(d.as_str()));
             if ours && !translated {
                 found.insert(format!("[{what}] {:?} {name:?}", n.role()));

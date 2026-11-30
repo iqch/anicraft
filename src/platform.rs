@@ -1064,8 +1064,8 @@ pub fn filters(cmd: &str) -> (&'static str, &'static [&'static str]) {
         "file.export_svg" => (tr_noop!("SVG image"), &["svg"]),
         "file.export_lottie" => (tr_noop!("Lottie animation"), &["json"]),
         "file.export_html" => (tr_noop!("Web page"), &["html", "htm"]),
-        "file.import" => (tr_noop!("Drawing, image or sound"), &["svg", "png", "jpg", "jpeg", "wav", "wave", "ogg", "oga", "mp3"]),
-        "file.import_to_library" => (tr_noop!("Sound, image or drawing"), &["wav", "wave", "ogg", "oga", "mp3", "png", "jpg", "jpeg", "svg"]),
+        "file.import" => (tr_noop!("Drawing, image or sound"), &["svg", "png", "jpg", "jpeg", "bmp", "tif", "tiff", "exr", "wav", "wave", "ogg", "oga", "mp3"]),
+        "file.import_to_library" => (tr_noop!("Sound, image or drawing"), &["wav", "wave", "ogg", "oga", "mp3", "png", "jpg", "jpeg", "bmp", "tif", "tiff", "exr", "svg"]),
         "file.export_audio" => (tr_noop!("WAV sound"), &["wav"]),
         "file.export_sprite_sheet" => (tr_noop!("PNG sprite sheet"), &["png"]),
         "file.export_video" => (tr_noop!("Video (WebM or MP4)"), &["webm", "mp4"]),
@@ -1101,25 +1101,48 @@ pub(crate) fn split_suggestion(default_name: &str) -> (Option<PathBuf>, String) 
     (dir, name)
 }
 
+/// Unit tests exercise the UI headlessly: a native picker is always cancelled there.
+/// Keep the real picker lazy so even its construction is skipped in tests.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn native_file_dialog(pick: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
+    if cfg!(test) { return None; }
+    #[cfg(all(windows, feature = "python"))]
+    let _tools = crate::win_tool_windows::PickerGuard::new();
+    pick()
+}
+
+/// All synchronous pickers use the main native window on Windows. Other platforms
+/// keep their existing behavior (macOS async sheets have their own parent).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn file_picker() -> rfd::FileDialog {
+    let dialog = rfd::FileDialog::new();
+    #[cfg(all(windows, feature = "python"))]
+    return crate::win_tool_windows::parent_picker(dialog);
+    #[cfg(not(all(windows, feature = "python")))]
+    dialog
+}
+
 /// Shows the platform's own dialog (Windows common dialog, macOS panel, Linux XDG portal), with
 /// `title` already in the interface language. `None` when cancelled.
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
 pub fn file_dialog(cmd: &str, title: &str, default_name: &str) -> Option<PathBuf> {
     let (label, exts) = filters(cmd);
-    let (label, d) = (crate::i18n::t(label), rfd::FileDialog::new().set_title(title));
-    match cmd {
-        c if reads_file(c) => d.add_filter(label, exts).pick_file(),
-        "file.export_png_sequence" | "file.export_svg_sequence" => d.pick_folder(),
-        _ => {
-            let (dir, name) = split_suggestion(default_name);
-            let d = d.add_filter(label, exts).set_file_name(name);
-            match dir {
-                Some(dir) => d.set_directory(dir),
-                None => d,
+    native_file_dialog(|| {
+        let (label, d) = (crate::i18n::t(label), crate::platform::file_picker().set_title(title));
+        match cmd {
+            c if reads_file(c) => d.add_filter(label, exts).pick_file(),
+            "file.export_png_sequence" | "file.export_svg_sequence" => d.pick_folder(),
+            _ => {
+                let (dir, name) = split_suggestion(default_name);
+                let d = d.add_filter(label, exts).set_file_name(name);
+                match dir {
+                    Some(dir) => d.set_directory(dir),
+                    None => d,
+                }
+                .save_file()
             }
-            .save_file()
         }
-    }
+    })
 }
 
 /// The answer of a file dialog to come: the path picked, `None` when cancelled.
@@ -1178,11 +1201,13 @@ pub fn start_file_dialog(cmd: &str, title: &str, default_name: &str, window: &ef
 /// ADR 0088): `label` names it in the filter, `ext` without the dot. `None` when cancelled.
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
 pub fn save_dialog(title: &str, label: &str, ext: &str, dir: Option<&std::path::Path>, default_name: &str) -> Option<PathBuf> {
-    let mut d = rfd::FileDialog::new().set_title(title).add_filter(label, &[ext]).set_file_name(default_name);
-    if let Some(dir) = dir.filter(|d| d.is_dir()) {
-        d = d.set_directory(dir);
-    }
-    d.save_file()
+    native_file_dialog(|| {
+        let mut d = crate::platform::file_picker().set_title(title).add_filter(label, &[ext]).set_file_name(default_name);
+        if let Some(dir) = dir.filter(|d| d.is_dir()) {
+            d = d.set_directory(dir);
+        }
+        d.save_file()
+    })
 }
 
 /// `save_dialog` shown as [`start_file_dialog`] shows a command's: a sheet on `window` on macOS.
@@ -1347,6 +1372,16 @@ pub fn pointer_feel(ctx: &egui::Context) {
 #[cfg(test)]
 mod profile_tests {
     use super::*;
+
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
+    #[test]
+    fn native_file_dialogs_cancel_in_tests() {
+        assert!(native_file_dialog(|| panic!("native picker must not run in a unit test")).is_none());
+        assert!(file_dialog("file.open", "Open", "unused.anicraft").is_none());
+        assert!(file_dialog("file.export_png_sequence", "Export", "unused").is_none());
+        assert!(file_dialog("file.export_svg_sequence", "Export", "unused").is_none());
+        assert!(save_dialog("Export", "JSON", "json", None, "unused.json").is_none());
+    }
 
     /// The package and the window identities are deliberately two different strings: the Launcher
     /// matches bundles and assets by the first, and docks, taskbars and window rules by the second.

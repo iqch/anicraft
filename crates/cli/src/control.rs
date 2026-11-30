@@ -595,7 +595,8 @@ pub const BRIDGE_INSTRUCTIONS: &str = "AniCraft is a 2D animation studio, and th
 has open: every edit appears there immediately and can be undone with Ctrl+Z (or edit.undo). Every edit is a command: call \
 anicraft_commands to find one (filter by words such as 'tween' or 'export'), then anicraft_run with its id and params, or \
 anicraft_run_script for several in order. Frames in params are 0-based. Commands act on the current scene, layer, frame and \
-selection, which anicraft_document reports (the person may change them between your calls). Use anicraft_render to see a \
+selection, which anicraft_document reports (the person may change them between your calls). Use anicraft_objects and \
+anicraft_object_edit for addressed open documents, authored properties and revisions. Use anicraft_render to see a \
 frame. Commands that would lose work or replace a file refuse until params include \"confirm\": true; ask the person before \
 confirming. Files can be read only inside the automation read root and written only inside the automation write root the \
 person gave this server; an error names them. If AniCraft isn't open with remote control on, the tools say how to start it.";

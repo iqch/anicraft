@@ -53,7 +53,7 @@ pub(crate) fn parts() -> Session {
         let shape = Shape { merge: true, ..Shape::filled(path, Paint::Solid(Rgba::hex(color))) };
         Arc::new(Element { id: ElementId(id), name: String::new(), transform: Affine::translate(x, y), color: ColorEffect::default(), kind: ElementKind::Shape(shape) })
     };
-    let inst = Arc::new(Element { id: ElementId(HEAD), name: String::new(), transform: Affine::translate(200.0, 110.0), color: ColorEffect::default(), kind: ElementKind::Symbol { symbol: head, loop_mode: LoopMode::Loop, first_frame: 0, blend: BlendMode::Normal, filters: Vec::new(), events: Vec::new(), pivot: None } });
+    let inst = Arc::new(Element { id: ElementId(HEAD), name: String::new(), transform: Affine::translate(200.0, 110.0), color: ColorEffect::default(), kind: ElementKind::Symbol { symbol: head, loop_mode: LoopMode::Loop, first_frame: 0, blend: BlendMode::Normal, filters: Vec::new(), events: Vec::new(), pivot: None, playback: Default::default() } });
     let l = Arc::make_mut(&mut d.timeline_mut(0).layers[0]);
     l.keyframes = vec![Arc::new({
         let mut k = Keyframe::new(0, 20);
@@ -561,4 +561,36 @@ fn evaluating_a_mixed_armature_is_fast() {
     let per = t.elapsed().as_secs_f64() * 1e3 / f64::from(n);
     println!("mixed armature (5 bones, 2 skinned shapes of 18 and 10 points, 1 instance): {per:.4} ms per evaluated frame");
     assert!(per < 2.0, "{per} ms");
+}
+
+#[test]
+fn copied_mixed_armature_remaps_every_skin_and_bone_shape() {
+    let (mut s, _) = character();
+    let timeline = s.doc.timeline(0).clone();
+    let original = armature_layer(&s).armature.clone().unwrap();
+    let copied = crate::cmds_scene::reid(&mut s, &timeline);
+    let layer = copied.layers.iter().find(|l| l.kind == LayerKind::Armature).unwrap();
+    let rig = layer.armature.as_ref().unwrap();
+    assert_eq!(rig.skins.len(), 2);
+    assert_eq!(rig.bones.len(), original.bones.len());
+    for (before, after) in original.skins.iter().zip(&rig.skins) {
+        assert_ne!(before.shape, after.shape);
+        assert!(layer.keyframes[0].elements.iter().any(|e| e.id == after.shape));
+        for point in &after.points {
+            for influence in &point.bones {
+                assert!(rig.bones.iter().any(|b| b.id == influence.0 && b.shape == Some(after.shape)));
+            }
+        }
+    }
+    for (before, after) in original.bones.iter().zip(&rig.bones) {
+        assert_ne!(before.id, after.id);
+        assert_ne!(before.parent, after.parent);
+        assert_ne!(before.child, after.child);
+        if let Some(shape) = before.shape {
+            let i = original.skins.iter().position(|skin| skin.shape == shape).unwrap();
+            assert_eq!(after.shape, Some(rig.skins[i].shape));
+        } else {
+            assert_eq!(after.shape, None);
+        }
+    }
 }

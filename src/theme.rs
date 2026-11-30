@@ -997,6 +997,20 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: Option<&UserFont>, data_font:
             defs.families.entry(family).or_default().insert(0, key);
         }
     }
+    #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+    {
+        let mut keys = Vec::new();
+        for key in defs.families.get(&FontFamily::Monospace).cloned().unwrap_or_default() {
+            if let Some(data) = defs.font_data.get(&key) {
+                let mut font = (**data).clone();
+                font.tweak.tab_size = 2.0;
+                let alias = format!("python-console:{key}");
+                defs.font_data.insert(alias.clone(), Arc::new(font));
+                keys.push(alias);
+            }
+        }
+        defs.families.insert(FontFamily::Name("python-console-mono".into()), keys);
+    }
     ctx.set_fonts(defs);
 }
 
@@ -1186,6 +1200,13 @@ pub enum Section {
 /// face (a frame number, a count).
 pub fn section<R>(ui: &mut egui::Ui, id: &str, style: Section, title: &str, detail: Option<&str>, add: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
     section_with_header(ui, id, style, title, detail, add).1
+}
+
+/// A section that starts collapsed, while remembering subsequent user changes.
+pub fn section_closed<R>(ui: &mut egui::Ui, id: &str, style: Section, title: &str, detail: Option<&str>, add: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
+    let key = ui.make_persistent_id(("section", id));
+    ui.data_mut(|d| { let _ = d.get_temp_mut_or(key, false); });
+    section(ui, id, style, title, detail, add)
 }
 
 /// [`section`], also returning its header (a panel's keyboard anchor, `a11y::anchor`).

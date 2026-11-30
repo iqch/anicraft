@@ -327,6 +327,8 @@ pub const PATH_PARAMS: &[(&str, &[(&str, Access)])] = &[
     ("file.new_from_template", &[("path", Read)]),
     ("file.open", &[("path", Read)]),
     ("file.open_recent", &[("path", Read)]),
+    ("reference.add", &[("path", Read)]),
+    ("reference.update", &[("path", Read)]),
     ("file.save", &[("path", Write)]),
     ("file.save_as", &[("path", Write)]),
     ("file.save_as_template", &[("folder", Write)]),
@@ -380,8 +382,11 @@ pub const PATH_PARAMS: &[(&str, &[(&str, Access)])] = &[
 /// folder id, a motion path), or that only edit a list kept in memory.
 pub const NOT_FILES: &[&str] = &[
     "find.goto",
+    "object_api.set_properties",
     "layer.delete",
     "layer.move",
+    "layer.duplicate",
+    "layer.move_to",
     "layer.new_folder",
     "layer.set_opacity",
     "motion.info",
@@ -418,7 +423,7 @@ pub const NOT_FILES: &[&str] = &[
 
 /// Checks the paths `params` gives command `id` against the policy in force (none: allowed).
 /// The error names the parameter and the roots.
-pub fn check_params(id: &str, params: &Value) -> Result<(), String> {
+pub fn check_params(id: &str, params: &Value, host: Option<&Path>) -> Result<(), String> {
     if !active() {
         return Ok(());
     }
@@ -427,7 +432,13 @@ pub fn check_params(id: &str, params: &Value) -> Result<(), String> {
         let one = |v: &Value| -> Result<(), String> {
             // Not text: the command's own validation says so.
             let Some(text) = v.as_str() else { return Ok(()) };
-            check(Path::new(text), *access).map_err(|e| format!("param '{key}': {e}"))
+            // External references resolve relative to the host document, not the CWD.
+            let path = if matches!(id, "reference.add" | "reference.update") && *key == "path" {
+                crate::reference_symbols::resolve_path(host, text).map_err(|e| format!("param '{key}': {e}"))?
+            } else {
+                PathBuf::from(text)
+            };
+            check(&path, *access).map_err(|e| format!("param '{key}': {e}"))
         };
         match params.get(key) {
             Some(Value::Array(list)) => list.iter().try_for_each(one)?,
@@ -607,12 +618,27 @@ mod tests {
         let _g = confine(Arc::new(roots(&s)));
         let inside = s.0.join("in").join("a.txt").display().to_string();
         let outside = s.0.join("secret").join("s.txt").display().to_string();
-        assert!(check_params("file.open", &serde_json::json!({"path": inside})).is_ok());
-        let e = check_params("file.open", &serde_json::json!({"path": outside})).unwrap_err();
+        assert!(check_params("file.open", &serde_json::json!({"path": inside}), None).is_ok());
+        let e = check_params("file.open", &serde_json::json!({"path": outside}), None).unwrap_err();
         assert!(e.starts_with("param 'path':") && e.contains("automation read root"), "{e}");
-        assert!(check_params("file.save_as", &serde_json::json!({"path": inside})).is_err(), "the read root is not written to");
-        assert!(check_params("file.drop", &serde_json::json!({"paths": [inside, outside]})).is_err());
-        assert!(check_params("draw.rect", &serde_json::json!({"path": outside})).is_ok(), "not a file parameter");
-        assert!(check_params("file.open", &serde_json::json!({"path": 7})).is_ok(), "the command refuses that itself");
+        assert!(check_params("file.save_as", &serde_json::json!({"path": inside}), None).is_err(), "the read root is not written to");
+        assert!(check_params("file.drop", &serde_json::json!({"paths": [inside, outside]}), None).is_err());
+        assert!(check_params("draw.rect", &serde_json::json!({"path": outside}), None).is_ok(), "not a file parameter");
+        assert!(check_params("file.open", &serde_json::json!({"path": 7}), None).is_ok(), "the command refuses that itself");
+    }
+
+
+    #[test]
+    fn reference_params_resolve_from_host_and_require_read_access() {
+        let s = scratch("reference-params");
+        let _g = confine(Arc::new(roots(&s)));
+        let host = s.0.join("in").join("host.anicraft");
+        let outside = s.0.join("secret").join("s.txt");
+        for id in ["reference.add", "reference.update"] {
+            assert!(check_params(id, &serde_json::json!({"path": "a.txt"}), Some(&host)).is_ok());
+            assert!(check_params(id, &serde_json::json!({"path": "../secret/s.txt"}), Some(&host)).is_err());
+            assert!(check_params(id, &serde_json::json!({"path": outside}), Some(&host)).is_err());
+            assert!(check_params(id, &serde_json::json!({"path": "a.txt"}), None).is_err());
+        }
     }
 }

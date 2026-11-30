@@ -35,6 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
         c("element.set_blend", "Blending", "", None, "{mode: normal|layer|darken|multiply|lighten|screen|overlay|hardlight|add|subtract|difference|invert|alpha|erase} on the selected movie clip and button instances", true, |s, p| s.each_layer(false, |s| set_blend(s, p))),
         c("element.set_filters", "Filters", "", None, "{filters: [{type: blur|drop_shadow|glow|bevel|gradient_glow|gradient_bevel|adjust_color, …values, enabled?: bool (default true; false switches it off, keeping its settings)}]} replaces the selected movie clip and button instances' filters (in order; [] removes them). Bevel: shadow_color, highlight_color, side: inner|outer|full, knockout; gradient filters: stops: [{offset 0..1, color \"#rrggbbaa\"}] (Gradient Glow's start and Gradient Bevel's middle stay transparent)", true, |s, p| s.each_layer(false, |s| crate::cmds_filter::set_filters(s, p))),
         c("element.set_loop", "Looping", "", None, "{loop?: loop|play_once|single_frame, first_frame?}", true, |s, p| s.each_layer(false, |s| set_loop(s, p))),
+        c("element.set_movieclip_timing", "MovieClip Playback", "", None, "{in_time?, out_time?:number|null, playing_speed?, before_first?:{in_time,out_time?,playing_speed}|null, after_last?:{in_time,out_time?,playing_speed}|null} sets per-instance source intervals in frames", true, |s, p| s.each_layer(false, |s| set_movieclip_timing(s, p))),
         c("symbol.set_kind", "Symbol Type", "", None, "{kind: graphic|movie_clip|button, symbol?: id (default: the symbols of every selected instance)}", true, set_symbol_kind),
         c(
             "symbol.set_scale_grid",
@@ -795,6 +796,49 @@ fn set_loop(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"instances": n}))
 }
 
+/// Edits a MovieClip instance's trim, speed and optional outside-content playback.
+/// The symbol in Library is never modified: two instances can have independent clocks.
+fn set_movieclip_timing(s: &mut Session, p: &Value) -> Result<Value> {
+    use anicraft_doc::ClipTimeRange;
+    let in_time = opt_f32(p, "in_time")?;
+    let speed = opt_f32(p, "playing_speed")?;
+    let out_time = if p.get("out_time").is_some() { Some(opt_f32(p, "out_time")?) } else { None };
+    let edge = |key: &str| -> Result<Option<Option<ClipTimeRange>>> {
+        match p.get(key) {
+            None => Ok(None),
+            Some(v) if v.is_null() => Ok(Some(None)),
+            Some(v) => serde_json::from_value::<ClipTimeRange>(v.clone())
+                .map(|range| Some(Some(range)))
+                .map_err(|e| EngineError::Param(format!("invalid {key} playback range: {e}"))),
+        }
+    };
+    let before = edge("before_first")?;
+    let after = edge("after_last")?;
+    if in_time.is_none() && out_time.is_none() && speed.is_none() && before.is_none() && after.is_none() {
+        return Err(EngineError::Param("pass at least one MovieClip playback parameter".into()));
+    }
+    let ids: std::collections::HashSet<_> = s.doc.library.iter().filter(|sym| sym.kind == SymbolKind::MovieClip).map(|sym| sym.id).collect();
+    let mut changed = 0;
+    for el in s.selected_elements_mut()? {
+        if let ElementKind::Symbol { symbol, playback, .. } = &mut el.kind {
+            if !ids.contains(symbol) { continue; }
+            let mut next = playback.clone();
+            if let Some(t) = in_time { next.in_time = t; }
+            if let Some(value) = out_time { next.out_time = value; }
+            if let Some(value) = speed { next.playing_speed = value; }
+            if let Some(value) = &before { next.before_first = value.clone(); }
+            if let Some(value) = &after { next.after_last = value.clone(); }
+            if !next.valid() {
+                return Err(EngineError::Param("MovieClip playback needs finite times, out_time > in_time and speed in -64..=64".into()));
+            }
+            *playback = next;
+            changed += 1;
+        }
+    }
+    if changed == 0 { return Err(EngineError::State("select a MovieClip instance".into())); }
+    Ok(json!({"instances": changed}))
+}
+
 /// A symbol's kind, for every instance of it: a graphic keeps step with the timeline it is
 /// placed on, a movie clip plays its own timeline on a loop, a button shows its Up frame.
 fn set_symbol_kind(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1001,7 +1045,7 @@ pub(crate) fn convert_to_symbol(s: &mut Session, p: &Value) -> Result<Value> {
         name: String::new(),
         transform: Affine::translate(center.x, center.y),
         color: ColorEffect::default(),
-        kind: ElementKind::Symbol { symbol: sym_id, loop_mode: LoopMode::Loop, first_frame: 0, blend: anicraft_doc::BlendMode::Normal, filters: Vec::new(), events: Vec::new(), pivot: None },
+        kind: ElementKind::Symbol { symbol: sym_id, loop_mode: LoopMode::Loop, first_frame: 0, blend: anicraft_doc::BlendMode::Normal, filters: Vec::new(), events: Vec::new(), playback: Default::default(), pivot: None },
     };
     // Children are stored relative to the registration point (the selection centre).
     let to_local = Affine::translate(-center.x, -center.y);
@@ -1429,7 +1473,7 @@ fn place_symbol(s: &mut Session, sym: SymbolId, x: f32, y: f32) -> Result<Elemen
         name: String::new(),
         transform: Affine::translate(x, y),
         color: ColorEffect::default(),
-        kind: ElementKind::Symbol { symbol: sym, loop_mode: LoopMode::Loop, first_frame: 0, blend: anicraft_doc::BlendMode::Normal, filters: Vec::new(), events: Vec::new(), pivot: None },
+        kind: ElementKind::Symbol { symbol: sym, loop_mode: LoopMode::Loop, first_frame: 0, blend: anicraft_doc::BlendMode::Normal, filters: Vec::new(), events: Vec::new(), playback: Default::default(), pivot: None },
     };
     s.editable_keyframe()?.elements.push(Arc::new(el));
     Ok(id)

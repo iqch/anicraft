@@ -139,7 +139,7 @@ pub enum ImageError {
 impl std::fmt::Display for ImageError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            ImageError::UnknownFormat => "not a PNG or JPEG image",
+            ImageError::UnknownFormat => "not a PNG, JPEG, BMP, TIFF or EXR image",
             ImageError::Unreadable => "a damaged or unsupported image",
             ImageError::BadSize => "the image is empty or larger than 8192 px a side",
         })
@@ -154,7 +154,17 @@ pub fn image_to_png(data: Vec<u8>) -> Result<Vec<u8>, ImageError> {
         return Ok(data);
     }
     if !data.starts_with(&[0xff, 0xd8, 0xff]) {
-        return Err(ImageError::UnknownFormat);
+        let kind = image::guess_format(&data).map_err(|_| ImageError::UnknownFormat)?;
+        if !matches!(kind, image::ImageFormat::Bmp | image::ImageFormat::Tiff | image::ImageFormat::OpenExr) {
+            return Err(ImageError::UnknownFormat);
+        }
+        // Verify dimensions before decoding TIFF/EXR files with large or malformed headers.
+        let dimensions = image::ImageReader::with_format(std::io::Cursor::new(&data), kind).into_dimensions().map_err(|_| ImageError::Unreadable)?;
+        let (w, h) = dimensions;
+        if w == 0 || h == 0 || w > MAX_BITMAP_EDGE || h > MAX_BITMAP_EDGE { return Err(ImageError::BadSize); }
+        let pixels = image::ImageReader::with_format(std::io::Cursor::new(&data), kind).decode()
+            .map_err(|_| ImageError::Unreadable)?.into_rgba8();
+        return encode_png(w, h, pixels.as_raw()).ok_or(ImageError::Unreadable);
     }
     let mut opts = craft_image_codecs::DecodeOptions::default();
     opts.limits.max_width = MAX_BITMAP_EDGE;

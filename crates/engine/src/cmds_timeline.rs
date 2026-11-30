@@ -46,6 +46,9 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         c("layer.new", "New Layer", "Insert/Timeline", None, "{name?}", true, new_layer),
         c("layer.new_folder", "New Folder", "Insert/Timeline", None, "{name?, wrap?: bool (default: true when several layers are selected: they go into the new folder, which lands where the top one was; false: an empty folder above the active layer)}", true, new_folder),
+        c("layer.duplicate", "Duplicate Layer", "", None, "{layer?}: duplicate a full layer or folder subtree immediately above the selected layer", true, duplicate_layer),
+        c("layer.copy", "Copy Layer", "", None, "{layer?}: copy a layer and any descendants to the layer clipboard", false, copy_layer),
+        c("layer.paste", "Paste Layer", "", None, "{layer?}: paste copied layers immediately above the target layer; keeps keyframes and hierarchy", true, paste_layer_tree),
         c("layer.delete", "Delete Layer", "Modify/Timeline", None, "{layer? | layers?: [ids] (default: every layer selected in the layer list; a folder goes with its contents)}", true, delete_layer),
         c("layer.rename", "Rename Layer", "", None, "{name, layer?}", true, rename_layer),
         c("layer.toggle_visible", "Show/Hide Layer", "", None, "{layer?, on?: bool (default: the other way), all?: true (every layer but the camera, as the eye above the layers: hides them all when all show, else shows them all)}", true, |s, p| toggle(s, p, |l| &mut l.visible, true)),
@@ -54,6 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
         c("layer.select", "Select Layer", "", None, "{layer: id} or {index}, select?: bool (also select all of its artwork at the playhead, as a click on the layer's name does; nothing on a locked or hidden layer), add?: \"toggle\" (Ctrl-click: the layer joins or leaves the layers selected with the active one) | \"range\" (Shift-click: every layer from the active one to this one) → {layer: the active layer, layers: [the selected layers, top to bottom]}", false, select_layer),
         c("layer.move_up", "Move Layer Up", "Modify/Timeline", None, "{layer?}", true, |s, p| move_layer(s, p, -1)),
         c("layer.move_down", "Move Layer Down", "Modify/Timeline", None, "{layer?}", true, |s, p| move_layer(s, p, 1)),
+        c("layer.move_to", "Reorder Layer", "", None, "{layer: id, target: id, position: before|after|inside} reorders a layer or its folder subtree. Inside accepts folders only.", true, move_layer_to_legacy),
         c(
             "layer.move",
             "Move Layer To",
@@ -837,6 +841,77 @@ fn step(s: &mut Session, d: i64) -> Result<Value> {
     Ok(json!({"frame": s.frame}))
 }
 
+/// One layer or an entire containing folder/mask/guide subtree as a snapshot.
+#[derive(Clone, Debug)]
+pub struct LayerClipboard {
+    pub layers: Vec<Arc<Layer>>,
+}
+
+/// Choose the exact layer (not only the current UI selection) and its descendants.
+fn captured_layers(s: &Session, id: LayerId) -> Result<Vec<Arc<Layer>>> {
+    let tl = s.timeline();
+    let i = tl.layers.iter().position(|layer| layer.id == id)
+        .ok_or_else(|| EngineError::State(format!("no layer with id {}", id.0)))?;
+    let range = tl.group_range(i);
+    Ok(tl.layers.get(range).unwrap_or(&[]).to_vec())
+}
+
+fn copy_layer(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = opt_u64(p, "layer")?.map_or(s.layer, LayerId);
+    let layers = captured_layers(s, id)?;
+    let count = layers.len();
+    s.layer_clipboard = Some(LayerClipboard { layers });
+    Ok(json!({"copied": count}))
+}
+
+/// Paste a snapshot using fresh IDs, remapping frame tween targets, armature joints and
+/// the nested layer tree. All operations are a single undoable engine command.
+fn insert_layer_tree(s: &mut Session, source: Vec<Arc<Layer>>, target: LayerId) -> Result<Value> {
+    let tl = s.timeline();
+    let at = tl.layers.iter().position(|l| l.id == target)
+        .ok_or_else(|| EngineError::State("the target layer no longer exists".into()))?;
+    if source.is_empty() { return Err(EngineError::State("the layer clipboard is empty".into())); }
+    if source.iter().any(|l| l.kind == LayerKind::Camera) {
+        return Err(EngineError::State("a camera layer is unique; it cannot be duplicated or pasted".into()));
+    }
+    if tl.layers.len() + source.len() > 1000 {
+        return Err(EngineError::State("too many layers (limit 1000)".into()));
+    }
+    let parent = tl.layers.get(at).and_then(|l| l.parent);
+    let used: Vec<String> = tl.layers.iter().filter(|l| l.parent == parent).map(|l| l.name.clone()).collect();
+    let source_name = source.first().map_or("Layer", |l| l.name.as_str());
+    let base = format!("{source_name} copy");
+    let name = if !used.contains(&base) { base.clone() } else {
+        (2..=1001).map(|n| format!("{base} {n}")).find(|n| !used.contains(n)).unwrap_or(base)
+    };
+    let mut cloned = crate::cmds_scene::reid(s, &anicraft_doc::Timeline { layers: source }).layers;
+    let new_id = cloned.first().map_or(LayerId(0), |l| l.id);
+    if let Some(root) = cloned.first_mut() {
+        let first = Arc::make_mut(root);
+        first.name = name;
+        first.parent = parent;
+    }
+    let count = cloned.len();
+    let tl = crate::editing::edited_mut(&mut s.doc, s.scene, &s.editing)?;
+    tl.layers.splice(at..at, cloned);
+    tl.repair_masks();
+    s.layer = new_id;
+    s.selection.clear();
+    Ok(json!({"layer": new_id.0, "layers": count}))
+}
+
+fn duplicate_layer(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = opt_u64(p, "layer")?.map_or(s.layer, LayerId);
+    let layers = captured_layers(s, id)?;
+    insert_layer_tree(s, layers, id)
+}
+
+fn paste_layer_tree(s: &mut Session, p: &Value) -> Result<Value> {
+    let target = opt_u64(p, "layer")?.map_or(s.layer, LayerId);
+    let source = s.layer_clipboard.as_ref().ok_or_else(|| EngineError::State("copy a layer first".into()))?.layers.clone();
+    insert_layer_tree(s, source, target)
+}
+
 pub(crate) fn new_layer(s: &mut Session, p: &Value) -> Result<Value> {
     add_layer(s, p, LayerKind::Normal)
 }
@@ -1284,4 +1359,26 @@ fn move_layer(s: &mut Session, p: &Value, d: i64) -> Result<Value> {
     }
     tl.repair_masks();
     Ok(json!({"index": j}))
+}
+
+/// Compatibility entry point for fork scripts. Keep the original request and response
+/// contract, but use the upstream block mover and its nesting/camera/mask guards.
+fn move_layer_to_legacy(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = opt_u64(p, "layer")?.map(LayerId).unwrap_or(s.layer);
+    let target = opt_u64(p, "target")?.map(LayerId).ok_or_else(|| EngineError::Param("target is required".into()))?;
+    let position = opt_str(p, "position")?.unwrap_or("before");
+    let landing = match position {
+        "before" => Landing::Before(target),
+        "after" => Landing::After(target),
+        "inside" => Landing::Into(target),
+        _ => return Err(EngineError::Param("position must be before, after or inside".into())),
+    };
+    let tl = crate::editing::edited_mut(&mut s.doc, s.scene, &s.editing)?;
+    let source = tl.layers.iter().position(|l| l.id == id).ok_or_else(|| EngineError::State("source layer missing".into()))?;
+    let dest = tl.layers.iter().position(|l| l.id == target).ok_or_else(|| EngineError::State("target layer missing".into()))?;
+    if tl.group_range(source).contains(&dest) {
+        return Err(EngineError::Param("cannot move a layer into or beside itself or its descendants".into()));
+    }
+    let result = move_blocks(tl, &[id], landing)?;
+    Ok(json!({"layer": id.0, "target": target.0, "position": position, "index": result["index"]}))
 }

@@ -10,7 +10,7 @@ fn inst(transform: Affine, pivot: Option<Vec2>) -> Element {
         name: String::new(),
         transform,
         color: ColorEffect::default(),
-        kind: ElementKind::Symbol { symbol: SymbolId(1), loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new(), pivot },
+        kind: ElementKind::Symbol { symbol: SymbolId(1), loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new(), pivot, playback: Default::default() },
     }
 }
 

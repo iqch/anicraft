@@ -1,4 +1,4 @@
-//! Remote control (ADR 0104, `docs/control-protocol.md`): `anicraft --control <port>` opens a
+//! Remote control (ADR 0104, `docs/control-protocol.md`): `anicraft --mcp-control <port>` opens a
 //! control port on this computer, and an assistant (through `anicraft-cli mcp --bridge`) edits
 //! the open document live. The port, its threads and the tools are `anicraft_cli::control`'s;
 //! this module runs each call on the window's session at the start of a frame, writes the
@@ -69,7 +69,7 @@ pub fn port(app: &App) -> Option<u16> {
 }
 
 /// Whether the person is in the middle of an edit a remote one must not join.
-fn person_is_dragging(app: &App, ctx: &egui::Context) -> bool {
+pub(crate) fn person_is_dragging(app: &App, ctx: &egui::Context) -> bool {
     app.drag != Drag::None || app.plugin_dialog.is_some() || app.audio_keys.is_some() || (app.s.in_gesture() && ctx.egui_is_using_pointer())
 }
 
@@ -118,13 +118,18 @@ pub fn finish(app: &mut App) {
 struct Live<'a>(&'a mut App);
 
 impl mcp::Host for Live<'_> {
+    fn object_call(&mut self,operation:&str,params:&Value)->Result<Value,String> {
+        crate::object_service::call(self.0,operation,params).map_err(|e|e.to_string())
+    }
     fn session(&self) -> &Session {
         &self.0.s
     }
     fn execute(&mut self, id: &str, params: &Value) -> Result<Value, String> {
+        if id=="object_api.set_properties" && params.get("document").is_some_and(|v|v.as_u64()!=Some(self.0.tabs.active_id())) {return Err("Wrong active document; use anicraft_object_edit for addressed edits".into());}
         let selected = self.0.s.selection.len();
         let revision = self.0.s.revision;
         let v = self.0.s.execute(id, params).map_err(|e| e.to_string())?;
+        if crate::tabs::opens_document(id) {crate::tabs::api_replaced_active(self.0);}
         // An edit to the document behind the start screen: show the document, so the person
         // sees it land (ADR 0059's start screen otherwise covers the workspace).
         if self.0.s.revision != revision {
@@ -208,4 +213,9 @@ mod tests {
         assert_eq!(anicraft_cli::control::settings_dir(), platform::config_dir());
         assert_eq!(anicraft_cli::control::control_file(), platform::config_dir().map(|d| d.join("control.json")));
     }
+}
+
+/// Legacy VectorCraft API menu; the authenticated MCP endpoint remains independent.
+pub(crate) fn button(app: &mut App, ui: &mut egui::Ui) {
+    crate::legacy_remote::button(app, ui);
 }

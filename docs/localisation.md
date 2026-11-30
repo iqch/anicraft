@@ -15,7 +15,11 @@ the same English everywhere), log output, and the `--help` text.
 
 Not yet: engine messages (errors, import reports and the body of confirmations stay English;
 their titles and buttons are translated), default names of new layers and symbols, and
-plug-in names.
+plug-in names. The egui window title-bar accessibility labels (Close window, Hide, Show)
+are supplied by egui itself and have no AniCraft translation hook. The pseudo-locale
+audit keeps these exact Button labels as framework exceptions, with an independent
+probe of the linked egui implementation. Native file pickers return cancellation in
+unit tests; real desktop builds still use the normal OS dialogs.
 
 ## Choosing a language
 

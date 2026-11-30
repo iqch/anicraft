@@ -72,6 +72,10 @@ doc_view! { app;
     library_sel: Option<LibraryItem> = None,
     library: crate::library::LibraryView = Default::default(),
     explorer: crate::movie_explorer::ExplorerView = Default::default(),
+    sequence_editor: crate::sequence_editor::SequenceEditor = Default::default(),
+    references_editor: crate::references_editor::ReferencesEditor = Default::default(),
+    reference_scene: Option<crate::reference_scene_view::ReferenceSceneView> = None,
+    fx_panel: crate::fx_panel::FxPanel = Default::default(),
     actions: crate::actions_panel::State = Default::default(),
     points: Vec<crate::pathtools::PointRef> = Vec::new(),
     raw_anchors: Vec<anicraft_engine::geom::Vec2> = Vec::new(),
@@ -222,6 +226,40 @@ fn session(app: &App, i: usize) -> Option<&Session> {
     Some(slot.parked.as_ref().map_or(&app.s, |p| &p.s))
 }
 
+/// The Python API addresses a particular tab, not whichever tab is showing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn session_by_id(app: &App, id: u64) -> Option<&Session> {
+    session(app, app.tabs.index_of(id)?)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn api_ready(app: &App) -> bool {
+    app.tabs.closing.is_none() && !app.file_dialog_open() && busy(app).is_none()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn api_infos(app: &App) -> Vec<TabInfo> {
+    if app.start.is_some() && gives_way(app) { Vec::new() } else { infos(app) }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn api_replaced_active(app: &mut App) {
+    let id = app.tabs.next_id;
+    app.tabs.next_id += 1;
+    if let Some(slot) = app.tabs.slots.get_mut(app.tabs.active) {
+        slot.id = id;
+        slot.placeholder = false;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn api_close_clean(app: &mut App, id: u64) -> bool {
+    if !api_ready(app) { return false; }
+    if app.tabs.active_id() == id { settle(app); }
+    if session_by_id(app, id).is_none_or(Session::is_dirty) { return false; }
+    close_now(app, id)
+}
+
 /// What tab `i` shows.
 pub fn info(app: &App, i: usize) -> Option<TabInfo> {
     let slot = app.tabs.slots.get(i)?;
@@ -279,6 +317,10 @@ pub fn finish_all(app: &mut App, clean: bool) {
 /// Why another document can't be shown right now, if it can't: something is open that belongs
 /// to this one and has to be finished first.
 fn busy(app: &App) -> Option<&'static str> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if app.fx_panel.has_active_editors() {
+        return Some(tr!("Close the ComposeCraft FX editors before switching documents."));
+    }
     if app.modal_open() && !app.tabs.asking() {
         Some(tr!("Finish with the open dialog first."))
     } else if app.publish.running() || app.plugin_export.is_some() {
@@ -411,7 +453,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// The tab that already has the file `id` would open.
-fn already_open(app: &App, id: &str, params: &Value) -> Option<usize> {
+pub(crate) fn already_open(app: &App, id: &str, params: &Value) -> Option<usize> {
     // A restored copy is new work, whatever file it came from.
     if params.get("unsaved") == Some(&json!(true)) {
         return None;
@@ -458,7 +500,11 @@ pub fn open(app: &mut App, id: &str, params: Value) -> Option<Value> {
     }
     if gives_way(app) {
         let v = app.perform_here(id, params)?;
+        // The tab now represents a different document; stale script handles must not alias it.
+        let id = app.tabs.next_id;
+        app.tabs.next_id += 1;
         if let Some(slot) = app.tabs.slots.get_mut(app.tabs.active) {
+            slot.id = id;
             slot.placeholder = false;
         }
         arrived(app);
@@ -542,7 +588,10 @@ fn close_now(app: &mut App, id: u64) -> bool {
     app.s.replace_document(Document::default(), None);
     let mut fresh = DocView::fresh(app);
     fresh.swap(app);
+    let new_id = app.tabs.next_id;
+    app.tabs.next_id += 1;
     if let Some(slot) = app.tabs.slots.get_mut(i) {
+        slot.id = new_id;
         slot.untitled = 1;
         slot.placeholder = true;
     }

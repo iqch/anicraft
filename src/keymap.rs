@@ -97,6 +97,8 @@ fn view_label(id: &str) -> &'static str {
         "view.panel.layer_depth" => tr_noop!("Layer Depth Panel"),
         "view.panel.timeline" => tr_noop!("Timeline Panel"),
         "view.panel.motion_editor" => tr_noop!("Motion Editor Panel"),
+        "view.panel.sequence_editor" => tr_noop!("Sequence Editor"),
+        "view.panel.python_console" => tr_noop!("Python Console"),
         "view.panel.output" => tr_noop!("Output Panel"),
         "view.panel.swatches" => tr_noop!("Swatches Panel"),
         "view.panel.tools" => tr_noop!("Tools Panel"),

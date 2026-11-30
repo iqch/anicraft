@@ -20,10 +20,10 @@ bytemuck.workspace = true
 rayon.workspace = true
 web-time.workspace = true
 thiserror.workspace = true
-
-[dev-dependencies]
-# The shaders' types, to keep them free of what a backend leaves undefined (wgpu's own naga).
 naga.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+
 
 [lints]
 workspace = true

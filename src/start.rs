@@ -107,6 +107,12 @@ fn header(app: &mut App, ui: &mut egui::Ui, ctx: &egui::Context) {
             } else {
                 ui.label(text(Type::Caption, tr!("Version {version}", version = env!("ANICRAFT_BUILT_VERSION"))));
             }
+            if let Some(revision) = crate::app::displayed_revision() {
+                ui.label(text(Type::Caption, revision)); // i18n-exempt: technical revision identifier
+            }
+            if let Some(stamp) = option_env!("ANICRAFT_BUILD_TIMESTAMP") {
+                ui.label(text(Type::Caption, tr!("Built {timestamp}", timestamp = stamp.replace('T', " "))));
+            }
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let back = ui.add(egui::Button::new(tr!("Back to the document")).shortcut_text(text(Type::Key, "Esc"))); // i18n-exempt: a key name

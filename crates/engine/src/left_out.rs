@@ -27,7 +27,12 @@ impl LeftOut {
 
     /// Notes `dl` when it was cut short.
     pub fn note(&self, dl: &DisplayList) {
-        if dl.left_out {
+        self.note_cut(dl.left_out);
+    }
+
+    /// Notes the renderer's aggregate across actual frame evaluations.
+    pub fn note_cut(&self, left_out: bool) {
+        if left_out {
             self.0.store(true, Ordering::Relaxed);
         }
     }

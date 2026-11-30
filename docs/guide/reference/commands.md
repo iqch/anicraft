@@ -1,6 +1,6 @@
 # Command reference
 
-Everything you can do in AniCraft is a command: the menus, the shortcuts, the command palette (**Ctrl+K**, macOS **⌘K**), `anicraft-cli` and AI assistants over MCP all run the same 406 commands, listed here by menu. The id is what scripts and [working headless](../working-headless.md) use; the parameters are what a command takes as JSON. Commands that change the document are one undo step each. Your own shortcuts (**Help › Keyboard Shortcuts**) replace the defaults shown here; see the [shortcut reference](shortcuts.md).
+Everything you can do in AniCraft is a command: the menus, the shortcuts, the command palette (**Ctrl+K**, macOS **⌘K**), `anicraft-cli` and AI assistants over MCP all run the same 438 commands, listed here by menu. The id is what scripts and [working headless](../working-headless.md) use; the parameters are what a command takes as JSON. Commands that change the document are one undo step each. Your own shortcuts (**Help › Keyboard Shortcuts**) replace the defaults shown here; see the [shortcut reference](shortcuts.md).
 
 This page is generated from the command registry, so it always matches the version of AniCraft it came with.
 
@@ -21,25 +21,25 @@ This page is generated from the command registry, so it always matches the versi
 - **Save as Template…** `file.save_as_template`
   Parameters: `{folder (the user templates folder), name, category? (default “My Templates”), confirm? (to replace a template of that name)} → {path, thumbnail}: the document as it is, kept as <folder>/<category>/<name>.anicraft with a picture of its first frame; the open document is unchanged`
 - **Export Frame as PNG…** `file.export_png` · File › Export
-  Parameters: `{path, frame? (in the current scene), scale?, background? (default true: the stage colour; false: transparent)}`
+  Parameters: `{path, frame? (in the current scene), scale?, source?: movie | sequence, background? (default true: the stage colour; false: transparent)}`
 - **Import to Stage…** `file.import` · File › Import · **Ctrl+R** (macOS **⌘R**) · changes the document
   Parameters: `{path (.svg, .png, .jpg; or a .wav, .ogg or .mp3 sound: onto a new layer at the playhead), x?, y? (top-left on the stage; default: centred), cx?, cy? (centred on that point instead), layer? (new (default) | active: a one-layer drawing goes into the active layer's keyframe at the playhead), match_stage?: false (SVG only: set the stage to the SVG size rounded up to whole pixels, and place it at the origin unless coordinates are given)}`
 - **Export Frame as SVG…** `file.export_svg` · File › Export
-  Parameters: `{path, frame? (in the current scene), confirm?}`
+  Parameters: `{path, frame? (in the current scene), confirm?, source?: movie | sequence}`
 - **Export Video…** `file.export_video` · File › Export
-  Parameters: `{path (.mp4 or .webm), from?, to? (movie frames), scale?, audio? (default true: the movie's sounds, Opus in WebM, AAC in MP4), ffmpeg? (path; else ANICRAFT_FFMPEG, else ffmpeg on the PATH), confirm?}`
+  Parameters: `{path (.mp4 or .webm), from?, to? (movie frames), scale?, audio? (default true: the movie's sounds, Opus in WebM, AAC in MP4), ffmpeg? (path; else ANICRAFT_FFMPEG, else ffmpeg on the PATH), confirm?, source?: movie | sequence}`
 - **Export Sprite Sheet…** `file.export_sprite_sheet` · File › Export
-  Parameters: `{path (.png; the frame map goes beside it as .json), from?, to? (movie frames), scale?, columns?, padding?, background?, confirm?}`
+  Parameters: `{path (.png; the frame map goes beside it as .json), from?, to? (movie frames), scale?, columns?, padding?, background?, confirm?, source?: movie | sequence}`
 - **Export PNG Sequence…** `file.export_png_sequence` · File › Export
-  Parameters: `{dir, from?, to? (movie frames: every scene in order), scale?, background? (default true: the stage colour; false: transparent)}`
+  Parameters: `{dir, from?, to? (movie frames: every scene in order), scale?, source?: movie | sequence, background? (default true: the stage colour; false: transparent)}`
 - **Export SVG Sequence…** `file.export_svg_sequence` · File › Export
   Parameters: `{dir, from?, to? (movie frames: every scene in order), confirm?} → one frame_00001.svg per frame (vectors, gradients and masks kept)`
 - **Export Animated GIF…** `file.export_gif` · File › Export
-  Parameters: `{path, from?, to? (movie frames: every scene in order), scale?, loop?, confirm?}`
+  Parameters: `{path, from?, to? (movie frames: every scene in order), scale?, loop?, confirm?, source?: movie | sequence}`
 - **Export Animated PNG…** `file.export_apng` · File › Export
-  Parameters: `{path (.png or .apng), from?, to? (movie frames: every scene in order), scale?, loop? (true (default): forever; false: once; or how many times it plays), background? (default false: transparent), confirm?}`
+  Parameters: `{path (.png or .apng), from?, to? (movie frames: every scene in order), scale?, loop? (true (default): forever; false: once; or how many times it plays), background? (default false: transparent), confirm?, source?: movie | sequence}`
 - **Export Animated WebP…** `file.export_webp` · File › Export
-  Parameters: `{path (.webp; lossless), from?, to? (movie frames: every scene in order), scale?, loop? (true (default): forever; false: once; or how many times it plays), background? (default false: transparent), confirm?}`
+  Parameters: `{path (.webp; lossless), from?, to? (movie frames: every scene in order), scale?, loop? (true (default): forever; false: once; or how many times it plays), background? (default false: transparent), confirm?, source?: movie | sequence}`
 - **Export Lottie Animation…** `file.export_lottie` · File › Export
   Parameters: `{path, from?, to? (movie frames: every scene in order), background? (default false: transparent), confirm?}`
 - **Export HTML Canvas…** `file.export_html` · File › Export
@@ -47,7 +47,7 @@ This page is generated from the command registry, so it always matches the versi
 - **Publish Settings…** `publish.settings_get` · **Ctrl+Shift+F12** (macOS **⇧⌘F12**)
   Parameters: `{} (the document's publish profile, and where each format would go)`
 - **Publish** `file.publish` · **Shift+F12** (macOS **⇧F12**)
-  Parameters: `{formats? ([format, …]: only these; default: the ones Publish Settings has on), confirm? (to replace files already there)}`
+  Parameters: `{formats? ([format, …]: only these; default: the ones Publish Settings has on), source? (movie | sequence; default movie), confirm? (to replace files already there)}`
 - **Recover Autosaved Documents…** `file.recovery_list`
   Parameters: `{dir (the recovery folder)}`
 - **Import Data Table…** `data.import_table` · File › Import · changes the document
@@ -169,7 +169,7 @@ This page is generated from the command registry, so it always matches the versi
 - **Mask** `layer.toggle_mask` · Modify › Timeline · changes the document
   Parameters: `{layer?} turns the layer into a mask over the layer below, or back into a normal layer. A new mask is locked: unlocked, its edge shows on the stage in the layer colour, to pick and reshape it`
 - **Layer Properties** `layer.set_properties` · Modify › Timeline · changes the document
-  Parameters: `{layer?, name?, type?: normal|mask|masked|guide|guided, mask?: coverage|alpha|luminance (a mask layer's mask type), color?, outline?: bool (view as outlines), height?: 100|200|300, opacity?: 0..100 (percent), visible?, locked?, onion?} sets several at once, as one undo step; answers with the layer's properties`
+  Parameters: `{layer?, name?, type?: normal|mask|masked|guide|guided, mask?: coverage|alpha|luminance (a mask layer's mask type), color?, outline?: bool (view as outlines), height?: 100|200|300, opacity?: 0..100 (percent), visible?, pre_visibility?: off|hold|continue, post_visibility?: off|hold|continue, locked?, onion?, motion_blur?: {enabled, shutter, samples, subpixel_x, subpixel_y, sampling?:grid|stochastic, filter?:box|gaussian|catmull_rom|sinc, curve:[{phase,visibility}]}, fx_stack?: [{instance_id:uint,package:string,enabled:bool,parameters:object}] } sets several at once, as one undo step; answers with the layer's properties`
 - **Remove Camera** `camera.remove` · Modify › Timeline · changes the document
   Parameters: `{} (removes the camera layer and its moves; asks first when the camera is animated)`
 - **Remove Parent** `layer.remove_parent` · Modify › Timeline · changes the document
@@ -190,6 +190,8 @@ This page is generated from the command registry, so it always matches the versi
   Parameters: `{scene?}`
 - **Rename Scene** `scene.rename` · Modify › Scene · changes the document
   Parameters: `{name, scene?}`
+- **Set Scene Duration** `scene.set_duration` · Modify › Scene · changes the document
+  Parameters: `{frames: positive integer (1..100000) | 0 (automatic), scene?}: minimum movie length independent of layers' last authored frame`
 - **Delete Scene** `scene.delete` · Modify › Scene · changes the document
   Parameters: `{scene?}`
 - **Move Scene Earlier** `scene.move_up` · Modify › Scene · changes the document
@@ -321,6 +323,8 @@ This page is generated from the command registry, so it always matches the versi
 
 These commands have no menu item: the panels, the stage and the timeline use them, and so can scripts and assistants.
 
+- **Import SVG from VectorCraft** `bridge.import_svg` · changes the document
+  Parameters: `{svg: UTF-8 SVG (max 48 MiB), x?, y?, mode?: update | copy | raw, isGroup?: bool, sourceDocument?, sourceObject?, sourceName?} one selected VC root; update linked AC symbols without moving instances, copy a new linked Graphic Symbol, or import raw shapes (groups always symbols)`
 - **Document Info** `doc.info`
   Parameters: `{}`
 - **Delete Template** `file.delete_template`
@@ -375,6 +379,12 @@ These commands have no menu item: the panels, the stage and the timeline use the
   Parameters: `{label, layer?, frame?}`
 - **Go to Frame** `timeline.goto`
   Parameters: `{frame}`
+- **Duplicate Layer** `layer.duplicate` · changes the document
+  Parameters: `{layer?}: duplicate a full layer or folder subtree immediately above the selected layer`
+- **Copy Layer** `layer.copy`
+  Parameters: `{layer?}: copy a layer and any descendants to the layer clipboard`
+- **Paste Layer** `layer.paste` · changes the document
+  Parameters: `{layer?}: paste copied layers immediately above the target layer; keeps keyframes and hierarchy`
 - **Rename Layer** `layer.rename` · changes the document
   Parameters: `{name, layer?}`
 - **Show/Hide Layer** `layer.toggle_visible` · changes the document
@@ -385,6 +395,8 @@ These commands have no menu item: the panels, the stage and the timeline use the
   Parameters: `{layer?, on?: bool (default: the other way), all?: true (every layer but the camera, as the square above the layers: back to artwork when all are outlines, else all as outlines)}`
 - **Select Layer** `layer.select`
   Parameters: `{layer: id} or {index}, select?: bool (also select all of its artwork at the playhead, as a click on the layer's name does; nothing on a locked or hidden layer), add?: "toggle" (Ctrl-click: the layer joins or leaves the layers selected with the active one) | "range" (Shift-click: every layer from the active one to this one) → {layer: the active layer, layers: [the selected layers, top to bottom]}`
+- **Reorder Layer** `layer.move_to` · changes the document
+  Parameters: `{layer: id, target: id, position: before|after|inside} reorders a layer or its folder subtree. Inside accepts folders only.`
 - **Move Layer To** `layer.move` · changes the document
   Parameters: `{layer? | layers?: [ids] (default: every layer selected in the layer list; they land together, in the order they had), before?: layer id | after?: layer id | into?: folder id} moves layers anywhere in the stack, as a drag in the timeline does; a folder, mask or guide moves with everything in it. before / after: it lands just above that layer, or just below it and whatever it holds, beside it (in the same folder, or under the same mask or guide: normal layers only). into: it becomes the first layer in that folder. None of them: the bottom of the stack, outside every folder`
 - **Layer Type** `layer.set_type` · changes the document
@@ -399,8 +411,10 @@ These commands have no menu item: the panels, the stage and the timeline use the
   Parameters: `{opacity: 0..100 (percent), layer?} how strongly the layer shows, in the movie and every export: its artwork is drawn together and then faded, so its overlapping parts don't show through each other. A folder's opacity fades the layers in it; mask and guide artwork ignore it (ADR 0111) → {layer, opacity}`
 - **Mask Type** `layer.set_mask` · changes the document
   Parameters: `{mask: coverage|alpha|luminance, layer?} how a mask layer reveals the layers it masks: coverage (its fills' area), alpha (its artwork's opacity: gradients and faded shapes make soft edges) or luminance (its brightness: white shows, black hides; SVG's mask) (ADR 0070)`
+- **Update ComposeCraft FX Script** `layer.fx.script.set` · changes the document
+  Parameters: `{scene:uint,layer:uint,fx:uint,script:object} atomically updates one embedded composition graph in any scene, preserving other FX and undo history`
 - **Get Layer Properties** `layer.properties`
-  Parameters: `{layer?} the layer's name, type, mask type (mask layers), colour, outline, height (percent), opacity (percent), visible, locked and onion`
+  Parameters: `{layer?} the layer's name, type, mask type (mask layers), colour, outline, height (percent), opacity (percent), visible, pre_visibility, post_visibility, locked, onion, motion_blur, fx_stack and optional video`
 - **Camera** `camera.set` · changes the document
   Parameters: `{x?, y? (camera centre, stage px), dx?, dy? (pan by), zoom? (%, 5–2000), zoom_by? (factor), rotation? (°), rotate_by? (°), reset?: bool, frame?, and the colour effect as element.set_color_effect takes it: style?: none|brightness|tint|advanced, brightness? (%), tint? (#rrggbb), tint_amount? (%), red_multiplier? … blue_offset? (the camera has no opacity: no alpha values)}`
 - **Camera Info** `camera.info`
@@ -519,6 +533,54 @@ These commands have no menu item: the panels, the stage and the timeline use the
   Parameters: `{layer?, frame?} → the shape tween's hints: letter, start and end points, and whether each is on an edge`
 - **Go to Scene** `scene.select`
   Parameters: `{scene: index}`
+- **List External References** `reference.list`
+  Parameters: `{}`
+- **List Referenced Symbols** `reference.catalog`
+  Parameters: `{namespace,kind?} → symbols; kind scenes also exposes its library`
+- **List Referenced Scenes** `reference.scene_catalog`
+  Parameters: `{namespace} → scenes and frame counts`
+- **Referenced Scene Layer Visibility** `reference.scene_visibility` · changes the document
+  Parameters: `{namespace,scene,layer,visible}; host override applied to every linked use of scene`
+- **Referenced Scene Layer Motion Blur** `reference.scene_motion_blur` · changes the document
+  Parameters: `{namespace,scene,layer,enabled}; host override applied to linked MovieClips and render`
+- **Place Referenced Scene MovieClip** `reference.scene_place` · changes the document
+  Parameters: `{namespace,scene,x?,y?}; linked MovieClip on active local keyframe`
+- **Refresh All References** `reference.refresh` · changes the document
+  Parameters: `{} → warnings; updates source catalogs (undoable when changed)`
+- **Enable or Disable Reference** `reference.set_enabled` · changes the document
+  Parameters: `{kind,namespace,enabled}; preserves the link and source catalogue`
+- **Enable Referenced Scenes** `reference.set_import_scenes` · changes the document
+  Parameters: `{kind,namespace,enabled}; moves reference between symbols-only and scenes+symbols`
+- **Reload Reference** `reference.reload` · changes the document
+  Parameters: `{kind,namespace} → warnings; refresh just this source and its catalog`
+- **Rename Reference Namespace** `reference.rename` · changes the document
+  Parameters: `{kind,namespace,new_namespace}; updates scene clips and linked symbol handles`
+- **Update Reference** `reference.update` · changes the document
+  Parameters: `{kind,namespace,new_namespace?,path}; atomically changes source and namespace`
+- **Place Linked Symbol** `reference.symbol_place` · changes the document
+  Parameters: `{namespace,symbol,x?,y?}; keeps a symbolic link, not a copied asset`
+- **Replace Symbol Instance** `reference.symbol_replace` · changes the document
+  Parameters: `{layer,id,symbol_id? | namespace,symbol}; updates one stage instance preserving transform and timeline`
+- **Add External Reference** `reference.add` · changes the document
+  Parameters: `{kind:'symbols'|'scenes',namespace,path}; two independent namespace scopes`
+- **Remove External Reference** `reference.remove` · changes the document
+  Parameters: `{kind:'symbols'|'scenes',namespace}; leaves missing linked symbols and scene clips relinkable`
+- **List Sequence Clips** `sequence.list`
+  Parameters: `{}`
+- **Rename Sequence** `sequence.rename` · changes the document
+  Parameters: `{name}`
+- **Add Sequence Clip** `sequence.clip_add` · changes the document
+  Parameters: `{name?,source:{kind:'local',scene:index}|{kind:'referenced',namespace,scene},track?,start?,length?,source_in?,source_out?,speed?,opacity?}`
+- **Edit Sequence Clip** `sequence.clip_update` · changes the document
+  Parameters: `{id, name?, track?, start?, length?, source_in?, source_out?, speed?, opacity?, source?, retime?: [{at,source_frame},...]}`
+- **Remove Sequence Clip** `sequence.clip_remove` · changes the document
+  Parameters: `{id}`
+- **Edit Description** `description.set` · changes the document
+  Parameters: `{scene: index, layer?: id, text: string}`
+- **Export Descriptions** `description.export`
+  Parameters: `{} -> {version:1, scenes:[...]} nested scene and layer descriptions`
+- **Import Descriptions** `description.merge` · changes the document
+  Parameters: `{version:1, scenes:[...]} merge by scene and hierarchical layer names, never delete existing work`
 - **Artwork on Multiple Frames** `frames.artwork`
   Parameters: `{first, last} lists every element Edit Multiple Frames shows in frames first..=last (0-based): [layer, frame (its keyframe's first frame), id] with stage bounds; the playhead's elements as they look there`
 - **Move on Multiple Frames** `frames.edit_multiple` · changes the document
@@ -569,6 +631,8 @@ These commands have no menu item: the panels, the stage and the timeline use the
   Parameters: `{filters: [{type: blur|drop_shadow|glow|bevel|gradient_glow|gradient_bevel|adjust_color, …values, enabled?: bool (default true; false switches it off, keeping its settings)}]} replaces the selected movie clip and button instances' filters (in order; [] removes them). Bevel: shadow_color, highlight_color, side: inner|outer|full, knockout; gradient filters: stops: [{offset 0..1, color "#rrggbbaa"}] (Gradient Glow's start and Gradient Bevel's middle stay transparent)`
 - **Looping** `element.set_loop` · changes the document
   Parameters: `{loop?: loop|play_once|single_frame, first_frame?}`
+- **MovieClip Playback** `element.set_movieclip_timing` · changes the document
+  Parameters: `{in_time?, out_time?:number|null, playing_speed?, before_first?:{in_time,out_time?,playing_speed}|null, after_last?:{in_time,out_time?,playing_speed}|null} sets per-instance source intervals in frames`
 - **Symbol Type** `symbol.set_kind` · changes the document
   Parameters: `{kind: graphic|movie_clip|button, symbol?: id (default: the symbols of every selected instance)}`
 - **9-Slice Scaling** `symbol.set_scale_grid` · changes the document

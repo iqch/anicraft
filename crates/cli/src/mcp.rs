@@ -35,7 +35,7 @@ pub const INSTRUCTIONS: &str = "AniCraft is a 2D animation studio. Every edit is
 anicraft_commands to find one (filter by words such as 'tween' or 'export'), then anicraft_run \
 with its id and params, or anicraft_run_script for several in order. Frames in params are \
 0-based. Commands act on the current scene, layer, frame and selection, which anicraft_document \
-reports. Use anicraft_render to see a frame. Edits can be undone with edit.undo. Commands that \
+reports. Use anicraft_objects and anicraft_object_edit for addressed authored data; read the revision before editing. Use anicraft_render to see a frame. Edits can be undone with edit.undo. Commands that \
 would lose work or replace a file refuse until params include \"confirm\": true; ask the person \
 before confirming. Files can be read only inside the automation read root and written only inside the \
 automation write root the person gave this server; an error names them.";
@@ -88,6 +88,20 @@ pub fn tools() -> Value {
             "annotations": {"readOnlyHint": true, "openWorldHint": false}
         },
         {
+            "name":"anicraft_objects",
+            "title":"Read authored documents and objects",
+            "description":"Structured object API. Use documents to find IDs, document.contents for scenes/references/layer tree and revision, layer.details for authored keys (keys:true) or an object (start and path), scene.details, document.metadata, templates (optional allowed folder), fx.catalog, or ui (live only). Scene indices and key starts are zero-based. Read-only reference snapshots are in contents.",
+            "inputSchema":{"type":"object","properties":{"operation":{"type":"string","enum":["documents","document.info","document.contents","document.metadata","scene.details","layer.details","templates","fx.catalog","ui"]},"params":{"type":"object","description":"document ID; revision and scene index for details; layer ID, keys, start, path as needed; folder for user templates"}},"required":["operation"]},
+            "annotations":{"readOnlyHint":true,"openWorldHint":false}
+        },
+        {
+            "name":"anicraft_object_edit",
+            "title":"Edit addressed AniCraft objects",
+            "description":"Use anicraft_objects first. object.set_properties requires document, revision, scene, target (scene/layer/keyframe/object/effect), changes, layer/start/path/fx/package where applicable. Other operations: document.save/save_copy/save_as_template/activate/close/undo/redo, documents.new/open/new_from_template. Explicit overwrite:true only after user consent; close refuses dirty live tabs. Undo/redo and document.set_metadata (value) require revision. Headless replaces its single session and requires confirm:true for dirty replacement. No Python execution.",
+            "inputSchema":{"type":"object","properties":{"operation":{"type":"string","enum":["object.set_properties","document.save","document.save_copy","document.save_as_template","document.activate","document.close","document.undo","document.redo","document.set_metadata","documents.new","documents.open","documents.new_from_template"]},"params":{"type":"object","description":"Address and operation-specific values; see tool description and object API documentation"}},"required":["operation","params"]},
+            "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":false,"openWorldHint":false}
+        },
+        {
             "name": "anicraft_render",
             "title": "Look at a frame",
             "description": "A frame of the current scene as a PNG picture, exactly as exported. `frame` is 0-based (default: the current frame); `scale` defaults to 0.5 of the stage size.",
@@ -121,13 +135,20 @@ pub trait Host {
     fn session(&self) -> &Session;
     /// Runs one command; the error is the engine's message.
     fn execute(&mut self, id: &str, params: &Value) -> Result<Value, String>;
+    fn object_call(&mut self, _operation:&str, _params:&Value)->Result<Value,String> {
+        Err("This host does not implement addressed object operations".into())
+    }
 }
 
 impl Host for Session {
+    fn object_call(&mut self,operation:&str,params:&Value)->Result<Value,String> {
+        crate::object_api::call(self,operation,params).map_err(|e|e.to_string())
+    }
     fn session(&self) -> &Session {
         self
     }
     fn execute(&mut self, id: &str, params: &Value) -> Result<Value, String> {
+        if id=="object_api.set_properties" && params.get("document").is_some_and(|v|v.as_u64()!=Some(self.object_document_id)) { return Err("Wrong document ID".into()); }
         Session::execute(self, id, params).map_err(|e| e.to_string())
     }
 }
@@ -135,7 +156,7 @@ impl Host for Session {
 /// Whether a tool can change the document (the app holds these back while the person is in
 /// the middle of a drag or typing, so the two edits never share an undo step).
 pub fn tool_changes_document(name: &str) -> bool {
-    !matches!(name, "anicraft_commands" | "anicraft_document" | "anicraft_render")
+    !matches!(name, "anicraft_commands" | "anicraft_document" | "anicraft_render" | "anicraft_objects")
 }
 
 /// Runs one tool with no automation roots: for callers that are not an agent's entry point
@@ -158,6 +179,18 @@ pub fn call_tool_in<H: Host + ?Sized>(h: &mut H, name: &str, args: &Value, roots
         crate::execute_in(roots, || h.execute(id, &params)).map_err(|e| format!("{id}: {e}"))
     };
     Ok(match name {
+        "anicraft_objects" | "anicraft_object_edit" => {
+            let operation=args["operation"].as_str().ok_or("operation must be text")?;
+            let read=matches!(operation,"documents"|"document.info"|"document.contents"|"document.metadata"|"scene.details"|"layer.details"|"templates"|"fx.catalog"|"ui");
+            let write=matches!(operation,"object.set_properties"|"document.save"|"document.save_copy"|"document.save_as_template"|"document.activate"|"document.close"|"document.undo"|"document.redo"|"document.set_metadata"|"documents.new"|"documents.open"|"documents.new_from_template");
+            if (name=="anicraft_objects"&&!read)||(name=="anicraft_object_edit"&&!write) { return Err("Operation is not allowed by this tool".into()); }
+            let params=args.get("params").cloned().unwrap_or_else(||json!({}));
+            if !params.is_object(){return Err("params must be an object".into());}
+            if params.to_string().len()>16*1024*1024{return Err("Object request exceeds 16 MiB".into());}
+            match crate::execute_in(roots,||h.object_call(operation,&params)){
+                Ok(v)=>text_result(&v,false),Err(e)=>text_result(&Value::String(e),true)
+            }
+        },
         "anicraft_commands" => {
             let filter = args.get("filter").and_then(Value::as_str).unwrap_or("").to_lowercase();
             let words: Vec<&str> = filter.split_whitespace().collect();
@@ -361,13 +394,35 @@ mod tests {
         assert!(handle(&mut s, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
         assert_eq!(call(&mut s, 3, "ping", json!({}))["result"], json!({}));
         let names: Vec<String> = call(&mut s, 4, "tools/list", json!({}))["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap().to_string()).collect();
-        assert_eq!(names, ["anicraft_commands", "anicraft_run", "anicraft_run_script", "anicraft_document", "anicraft_render"]);
+        assert_eq!(names, ["anicraft_commands", "anicraft_run", "anicraft_run_script", "anicraft_document", "anicraft_objects", "anicraft_object_edit", "anicraft_render"]);
         // Protocol errors carry JSON-RPC codes.
         assert_eq!(call(&mut s, 5, "nope", json!({}))["error"]["code"], -32601);
         assert_eq!(handle(&mut s, "{oops").unwrap()["error"]["code"], -32700);
         assert_eq!(call(&mut s, 6, "tools/call", json!({"name": "nope"}))["error"]["code"], -32602);
     }
 
+
+    #[test]
+    fn addressed_objects_share_revision_and_engine_undo() {
+        let mut s=Session::default();
+        let rows=text(&tool(&mut s,"anicraft_objects",json!({"operation":"documents"})));
+        let id=rows[0]["id"].as_u64().unwrap();
+        let p=text(&tool(&mut s,"anicraft_objects",json!({"operation":"document.contents","params":{"document":id}})));
+        let rev=p["revision"].as_u64().unwrap();
+        let layer=p["scenes"][0]["timeline"][0]["parameters"]["id"].as_u64().unwrap();
+        let address=json!({"document":id,"revision":rev,"scene":0,"layer":layer,"target":"layer","changes":{"name":"MCP test","opacity":0.5}});
+        let edit=json!({"operation":"object.set_properties","params":address});
+        assert_eq!(tool(&mut s,"anicraft_object_edit",edit.clone())["isError"],false);
+        assert_eq!(tool(&mut s,"anicraft_object_edit",edit)["isError"],true);
+        assert_eq!(s.doc.scenes[0].timeline.layers[0].name,"MCP test");
+        let now=s.revision;
+        assert_eq!(tool(&mut s,"anicraft_object_edit",json!({"operation":"document.undo","params":{"document":id,"revision":now}}))["isError"],false);
+        assert_ne!(s.doc.scenes[0].timeline.layers[0].name,"MCP test");
+        assert!(call_tool(&mut s,"anicraft_objects",&json!({"operation":"documents.new"})).is_err());
+        assert_eq!(tool(&mut s,"anicraft_object_edit",json!({"operation":"documents.new","params":{"confirm":true}}))["isError"],false);
+        assert_ne!(s.object_document_id,id);
+        assert_eq!(tool(&mut s,"anicraft_objects",json!({"operation":"document.info","params":{"document":id}}))["isError"],true);
+    }
 
     /// The headless server keeps an assistant's commands inside its roots (ADR 0124), and the
     /// refusal it reads names the root.

@@ -8,6 +8,7 @@ pub use anicraft_audio as audio;
 pub use anicraft_actions as actions;
 
 pub mod aids;
+pub mod references;
 pub mod parenting;
 pub mod armature;
 pub mod spring;
@@ -26,6 +27,9 @@ mod hints;
 pub mod nine_slice;
 pub mod library;
 pub mod motion;
+pub mod motion_blur;
+mod layer_fx;
+pub mod fx_curve;
 pub mod path_table;
 pub mod width;
 pub mod stroke_style;
@@ -45,6 +49,10 @@ pub use easing::{CustomEase, EaseDir, EaseFamily, EasePoint, Easing, Handle, MAX
 pub use color_effect::{ADVANCED_ADD, ADVANCED_MUL, ColorEffect, ColorStyle, ColorTransform};
 pub use hints::{HINT_TOLERANCE, HintSide, MAX_SHAPE_HINTS, ShapeHint, hint_index, hint_letter, nearest_outline, placed_on, shapes_centre};
 pub use library::{FolderId, LibraryEntry, LibraryFolder, LibraryItem, LibraryTree, NameError};
+pub use references::LinkedSymbol;
+pub use references::{FileReference, References, SceneSource, Sequence, SequenceClip, RetimeKey};
+pub use motion_blur::{ExposurePoint, MotionBlur, SamplingMode, SubpixelFilter, MAX_GRID_SUBPIXEL, MAX_EXPOSURE_POINTS, MAX_MOTION_SAMPLES, MAX_SUBPIXEL, MAX_SHUTTER_FRAMES};
+pub use layer_fx::{LayerFx, MAX_LAYER_FX, MAX_FX_PARAMS, COMPOSECRAFT_FX_PACKAGE, COMPOSECRAFT_CONTEXT_PARAM, validate_composecraft_context, validate_layer_fx};
 pub use motion::{KeyRef, MotionTween, OnPath, PROPERTIES, Pin, PinError, Property, PropertyKey, Props, Track, filter_properties, motion_path, own_value};
 pub use sound::{EnvelopePoint, FrameSound, Sound, SoundEffect, SoundFormat, SoundId, SoundSync};
 pub use width::{MAX_WIDTH_FACTOR, MAX_WIDTH_POINTS, ProfilePreset, WidthPoint, WidthProfile};
@@ -57,7 +65,7 @@ pub use aids::{Aids, GUIDE_REACH, Grid, Guide, GuideAxis, MAX_GUIDES};
 pub use nine_slice::symbol_box;
 pub use rich_text::{BaselineShift, CharStyle, MAX_TEXT_RUNS, MAX_URL, ParagraphStyle, StyleSummary, TextFill, TextRun, safe_url};
 pub use armature::{Armature, Bone, BoneId, JointAngle, Limits, Pose};
-pub use eval::{DisplayItem, DisplayList, Group, MAX_EVAL_ELEMENTS, MAX_SYMBOL_DEPTH, evaluate, evaluate_guided, evaluate_layer_elements, evaluate_shown, evaluate_player, evaluate_scene, evaluate_scene_camera, evaluate_timeline, evaluate_timeline_at, guide_walk, instance_start};
+pub use eval::{DisplayItem, DisplayList, Group, MAX_EVAL_ELEMENTS, MAX_SYMBOL_DEPTH, evaluate, evaluate_guided, evaluate_layer_elements, evaluate_shown, evaluate_player, evaluate_scene, evaluate_scene_camera, evaluate_scene_fractional, evaluate_scene_camera_fractional, evaluate_timeline, evaluate_timeline_at, guide_walk, instance_start};
 pub use actions::{Action, ButtonEvent, EventHandler, FrameScript, Language, PluginScript, SourceScript};
 
 use anicraft_geom::{Affine, FillRule, Path, Rect, Vec2};
@@ -81,6 +89,16 @@ impl Rgba {
     pub const fn new(r: f32, g: f32, b: f32, a: f32) -> Self {
         Rgba { r, g, b, a }
     }
+    /// Default colour of a newly-created stage; invalid values fall back to white.
+    /// Hex values may be written as #RRGGBB, RRGGBB or 0xRRGGBB.
+    pub fn default_stage_color() -> Self {
+        let Ok(raw) = std::env::var("ANICRAFT_DEFAULT_STAGE_COLOR") else { return Self::WHITE };
+        let raw = raw.trim().trim_start_matches('#');
+        let raw = raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")).unwrap_or(raw);
+        if raw.len() != 6 || !raw.bytes().all(|c| c.is_ascii_hexdigit()) { return Self::WHITE; }
+        u32::from_str_radix(raw, 16).map_or(Self::WHITE, Self::hex)
+    }
+
     /// From `0xRRGGBB`.
     pub fn hex(rgb: u32) -> Self {
         Rgba::new(((rgb >> 16) & 0xff) as f32 / 255.0, ((rgb >> 8) & 0xff) as f32 / 255.0, (rgb & 0xff) as f32 / 255.0, 1.0)
@@ -561,6 +579,122 @@ impl LoopMode {
     }
 }
 
+fn movie_speed_one() -> f32 { 1.0 }
+fn movie_speed_is_one(value: &f32) -> bool { *value == 1.0 }
+
+/// A source-time interval played when a trimmed MovieClip reaches outside its own frames.
+/// Values are in source frames, with an exclusive `out_time` (None means the last frame + 1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClipTimeRange {
+    #[serde(default)]
+    pub in_time: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_time: Option<f32>,
+    #[serde(default = "movie_speed_one", skip_serializing_if = "movie_speed_is_one")]
+    pub playing_speed: f32,
+}
+
+impl Default for ClipTimeRange {
+    fn default() -> Self {
+        Self { in_time: 0.0, out_time: None, playing_speed: 1.0 }
+    }
+}
+
+impl ClipTimeRange {
+    pub fn valid(&self) -> bool {
+        self.in_time.is_finite() && self.in_time.abs() <= 1_000_000.0
+            && self.out_time.is_none_or(|t| t.is_finite() && t.abs() <= 1_000_000.0 && t > self.in_time)
+            && self.playing_speed.is_finite() && self.playing_speed.abs() <= 64.0
+    }
+
+    pub fn sample(&self, offset: f32, length: u32) -> Option<f32> {
+        let source_end = length.max(1) as f32;
+        let start = self.in_time.clamp(0.0, source_end - 1.0);
+        let end = self.out_time.unwrap_or(source_end).clamp(start + 0.001, source_end);
+        let speed = if self.playing_speed.is_finite() { self.playing_speed.clamp(-64.0, 64.0) } else { 1.0 };
+        let time = start + (offset * speed).rem_euclid(end - start);
+        time.is_finite().then_some(time.clamp(0.0, source_end - 0.0001))
+    }
+}
+
+/// Independent playback controls for one MovieClip instance on the Stage.
+/// The main window may extend before source frame 0 or beyond its duration. In those
+/// portions, `before_first` and `after_last` can repeat another source interval; when
+/// absent, the artwork is transparent. Legacy instances use [0, source duration) in a loop.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MovieClipTiming {
+    #[serde(default)]
+    pub in_time: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub out_time: Option<f32>,
+    #[serde(default = "movie_speed_one", skip_serializing_if = "movie_speed_is_one")]
+    pub playing_speed: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_first: Option<ClipTimeRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_last: Option<ClipTimeRange>,
+}
+
+impl Default for MovieClipTiming {
+    fn default() -> Self {
+        Self { in_time: 0.0, out_time: None, playing_speed: 1.0, before_first: None, after_last: None }
+    }
+}
+
+impl MovieClipTiming {
+    pub fn is_default(&self) -> bool { *self == Self::default() }
+
+    pub fn valid(&self) -> bool {
+        self.in_time.is_finite() && self.in_time.abs() <= 1_000_000.0
+            && self.out_time.is_none_or(|t| t.is_finite() && t.abs() <= 1_000_000.0 && t > self.in_time)
+            && self.playing_speed.is_finite() && self.playing_speed.abs() <= 64.0
+            && self.before_first.as_ref().is_none_or(ClipTimeRange::valid)
+            && self.after_last.as_ref().is_none_or(ClipTimeRange::valid)
+    }
+
+    /// `elapsed` is the host timeline's time relative to the instance's first frame.
+    /// Returned source time may be fractional; `None` means invisible in that portion.
+    pub fn sample(&self, elapsed: f32, length: u32) -> Option<f32> {
+        let source_end = length.max(1) as f32;
+        if !elapsed.is_finite() || !self.valid() { return None; }
+        let start = self.in_time;
+        let end = self.out_time.unwrap_or(source_end).max(start + 0.001);
+        let raw = start + (elapsed * self.playing_speed).rem_euclid(end - start);
+        if raw < 0.0 {
+            self.before_first.as_ref().and_then(|edge| edge.sample(raw, length))
+        } else if raw >= source_end {
+            self.after_last.as_ref().and_then(|edge| edge.sample(raw - source_end, length))
+        } else {
+            Some(raw)
+        }
+    }
+}
+
+#[cfg(test)]
+mod movieclip_time_tests {
+    use super::{ClipTimeRange, MovieClipTiming};
+
+    #[test]
+    fn trimmed_instances_have_independent_speed() {
+        let clip = MovieClipTiming { in_time: 2.0, out_time: Some(6.0), playing_speed: 2.0, ..Default::default() };
+        assert_eq!(clip.sample(0.0, 12), Some(2.0));
+        assert_eq!(clip.sample(1.0, 12), Some(4.0));
+        assert_eq!(clip.sample(2.0, 12), Some(2.0));
+        assert_eq!(MovieClipTiming::default().sample(13.0, 12), Some(1.0));
+    }
+
+    #[test]
+    fn outer_source_regions_use_individual_ranges() {
+        let mut clip = MovieClipTiming { in_time: -2.0, out_time: Some(13.0), ..Default::default() };
+        assert_eq!(clip.sample(0.0, 10), None);
+        assert_eq!(clip.sample(14.0, 10), None);
+        clip.before_first = Some(ClipTimeRange { in_time: 1.0, out_time: Some(4.0), playing_speed: 1.0 });
+        clip.after_last = Some(ClipTimeRange { in_time: 6.0, out_time: Some(9.0), playing_speed: 1.0 });
+        assert_eq!(clip.sample(0.0, 10), Some(2.0));
+        assert_eq!(clip.sample(14.0, 10), Some(8.0));
+    }
+}
+
 /// Unique id of a symbol in the library.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SymbolId(pub u64);
@@ -583,6 +717,9 @@ pub enum ElementKind {
         loop_mode: LoopMode,
         #[serde(default)]
         first_frame: u32,
+        /// Source-time trimming and playback rate for this instance (MovieClip only).
+        #[serde(default, skip_serializing_if = "MovieClipTiming::is_default")]
+        playback: MovieClipTiming,
         /// How the instance blends with what is below it (movie clips and buttons).
         #[serde(default, skip_serializing_if = "BlendMode::is_normal")]
         blend: BlendMode,
@@ -1145,7 +1282,11 @@ fn element_bounds(doc: &Document, el: &Element, xf: &Affine, depth: usize, work:
             r
         }
         ElementKind::Symbol { symbol, .. } => {
-            let Some(sym) = work.symbol(doc, *symbol) else { return Rect::EMPTY };
+            let Some(sym) = work.symbol(doc, *symbol) else {
+                return if !work.ran_out() && doc.references.linked_symbol(*symbol).is_some() {
+                    Rect::new(-25.0, -25.0, 50.0, 50.0).transformed(xf)
+                } else { Rect::EMPTY };
+            };
             let mut r = Rect::EMPTY;
             for layer in &sym.timeline.layers {
                 if !work.spend(1) {
@@ -1358,11 +1499,35 @@ pub enum LayerKind {
 /// Deepest nesting of folders (and a mask inside them) that is kept.
 pub const MAX_LAYER_DEPTH: usize = 16;
 
+/// How a layer behaves before its first or after its last authored frame.
+/// `Hold` freezes internal symbol time at the boundary, while `Continue` allows it to
+/// advance with the scene clock. Neither mode fills gaps between internal keyframes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutsideFrameMode {
+    #[default]
+    Off,
+    Hold,
+    Continue,
+}
+
+impl OutsideFrameMode {
+    pub const ALL: [OutsideFrameMode; 3] = [OutsideFrameMode::Off, OutsideFrameMode::Hold, OutsideFrameMode::Continue];
+    pub fn is_off(&self) -> bool { *self == Self::Off }
+    pub fn key(self) -> &'static str {
+        match self { Self::Off => "off", Self::Hold => "hold", Self::Continue => "continue" }
+    }
+    pub fn from_key(key: &str) -> Option<Self> { Self::ALL.into_iter().find(|value| value.key() == key) }
+}
+
 /// A timeline layer. Keyframes are `Arc`-shared (see [`Keyframe`]).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Layer {
     pub id: LayerId,
     pub name: String,
+    /// Per-layer notes, saved with the movie.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     #[serde(default)]
     pub kind: LayerKind,
     /// The folder this layer is in, or the mask layer it is masked by. A layer sits below its
@@ -1372,6 +1537,19 @@ pub struct Layer {
     pub parent: Option<LayerId>,
     #[serde(default = "yes")]
     pub visible: bool,
+    /// Outside the first keyed frame: hidden, frozen, or visible with running symbols.
+    /// Gaps between authored keyframes are never filled.
+    #[serde(default, skip_serializing_if = "OutsideFrameMode::is_off")]
+    pub pre_visibility: OutsideFrameMode,
+    /// Outside the last keyed frame: hidden, frozen, or visible with running symbols.
+    #[serde(default, skip_serializing_if = "OutsideFrameMode::is_off")]
+    pub post_visibility: OutsideFrameMode,
+    /// Temporal exposure / motion blur for this layer, disabled unless explicitly enabled.
+    #[serde(default, skip_serializing_if = "MotionBlur::is_default")]
+    pub motion_blur: MotionBlur,
+    /// Artist-assigned FX instances, bottom-to-top in execution order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fx_stack: Vec<LayerFx>,
     #[serde(default)]
     pub locked: bool,
     /// View as Outlines (ADR 0061): the stage draws the layer's artwork as hairlines in
@@ -1508,9 +1686,14 @@ pub const MAX_LAYER_HEIGHT: u8 = 3;
 impl PartialEq for Layer {
     fn eq(&self, o: &Layer) -> bool {
         // Every field is named, so a new one cannot be left out (as in `Shape::eq`).
-        let Layer { id, name, kind, parent, visible, locked, outline, color, onion, height_rows, keyframes, depth, depth_keys, attached, volume, muted, armature, mask_mode, opacity, rig_parent, video } = self;
+        let Layer { id, name, description, pre_visibility, post_visibility, motion_blur, fx_stack, kind, parent, visible, locked, outline, color, onion, height_rows, keyframes, depth, depth_keys, attached, volume, muted, armature, mask_mode, opacity, rig_parent, video } = self;
         *id == o.id
             && *name == o.name
+            && *description == o.description
+            && *pre_visibility == o.pre_visibility
+            && *post_visibility == o.post_visibility
+            && *motion_blur == o.motion_blur
+            && *fx_stack == o.fx_stack
             && *kind == o.kind
             && *parent == o.parent
             && *visible == o.visible
@@ -1548,9 +1731,14 @@ impl Layer {
         Layer {
             id,
             name: name.into(),
+            description: String::new(),
             kind: LayerKind::Normal,
             parent: None,
             visible: true,
+            pre_visibility: OutsideFrameMode::Off,
+            post_visibility: OutsideFrameMode::Off,
+            motion_blur: MotionBlur::default(),
+            fx_stack: Vec::new(),
             locked: false,
             outline: false,
             color: default_layer_color(),
@@ -1604,6 +1792,30 @@ impl Layer {
     }
     pub fn keyframe_at(&self, frame: u32) -> Option<&Keyframe> {
         self.keyframe_index_at(frame).and_then(|i| self.keyframes.get(i)).map(|k| &**k)
+    }
+    /// The authored frame whose artwork is shown. Empty layers and internal keyframe gaps
+    /// never show artwork. Outside the authored range the first/last frame is sampled
+    /// when the respective mode is Hold or Continue. Editing still needs a real keyframe.
+    pub fn displayed_frame(&self, frame: u32) -> Option<u32> {
+        if self.keyframe_index_at(frame).is_some() {
+            return Some(frame);
+        }
+        let first = self.keyframes.first()?;
+        if frame < first.start {
+            return (self.pre_visibility != OutsideFrameMode::Off).then_some(first.start);
+        }
+        let last = self.keyframes.last()?;
+        if frame >= last.end() {
+            return (self.post_visibility != OutsideFrameMode::Off).then_some(last.end().saturating_sub(1));
+        }
+        None
+    }
+    /// Clock used by the nested symbol instances. In Hold the artwork and its internal
+    /// animation both freeze at the boundary; Continue retains the scene's actual time.
+    pub fn display_clock(&self, frame: u32) -> Option<u32> {
+        let sampled = self.displayed_frame(frame)?;
+        let mode = if frame < sampled { self.pre_visibility } else if frame > sampled { self.post_visibility } else { OutsideFrameMode::Continue };
+        Some(if mode == OutsideFrameMode::Hold { sampled } else { frame })
     }
     /// Index of the keyframe starting exactly at `frame`.
     pub fn keyframe_starting_at(&self, frame: u32) -> Option<usize> {
@@ -1931,7 +2143,7 @@ pub struct Stage {
 
 impl Default for Stage {
     fn default() -> Self {
-        Stage { width: 1280, height: 720, fps: 24.0, background: Rgba::WHITE }
+        Stage { width: 1280, height: 720, fps: 24.0, background: Rgba::default_stage_color() }
     }
 }
 
@@ -1955,6 +2167,13 @@ fn clamp_frames(l: &mut Layer) {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Scene {
     pub name: String,
+    /// Scene-level text notes, independent from every layer.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Minimum playable/exportable duration, independent of the last layer's keyed frame.
+    /// Zero keeps legacy automatic length from the timeline. It never truncates keyed data.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub duration_frames: u32,
     #[serde(default)]
     pub timeline: Timeline,
     /// The scene's guides (View › Guides, ADR 0076), in stage pixels. Animate keeps guides per
@@ -1963,9 +2182,16 @@ pub struct Scene {
     pub guides: Vec<Guide>,
 }
 
+fn is_zero_u32(value: &u32) -> bool { *value == 0 }
+
 impl Scene {
     pub fn new(name: impl Into<String>) -> Scene {
-        Scene { name: name.into(), timeline: Timeline::default(), guides: Vec::new() }
+        Scene { name: name.into(), description: String::new(), duration_frames: 0, timeline: Timeline::default(), guides: Vec::new() }
+    }
+
+    /// Duration of the scene for every output: stage, player, and all export formats.
+    pub fn frame_count(&self) -> u32 {
+        self.timeline.frame_count().max(self.duration_frames).max(1)
     }
 }
 
@@ -1983,6 +2209,18 @@ pub struct Document {
     pub stage: Stage,
     pub scenes: Vec<Arc<Scene>>,
     pub library: Vec<Arc<Symbol>>,
+    /// Resolved artwork for external symbol instances (session-only; never saved).
+    #[serde(skip)]
+    pub resolved_symbols: Vec<Arc<Symbol>>,
+    /// Transient bitmaps referenced by resolved external symbols.
+    #[serde(skip)]
+    pub resolved_bitmaps: Vec<Arc<Bitmap>>,
+    /// External libraries and scenes; kept by namespace and source file.
+    #[serde(default, skip_serializing_if = "references_is_empty")]
+    pub references: References,
+    /// Non-linear editing timeline (independent from the sequential scene player).
+    #[serde(default, skip_serializing_if = "sequence_is_empty")]
+    pub sequence: Sequence,
     /// Images, shown through [`Paint::Bitmap`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bitmaps: Vec<Arc<Bitmap>>,
@@ -1996,6 +2234,9 @@ pub struct Document {
     /// (ADR 0013 tier 1); empty when there is none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub document_class: String,
+    /// Script-owned JSON metadata; saved with the AniCraft document.
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub user_metadata: serde_json::Value,
     /// File › Publish Settings: the formats Publish writes and their options (ADR 0060).
     #[serde(default, skip_serializing_if = "publish_is_default")]
     pub publish: Arc<publish::PublishProfile>,
@@ -2015,6 +2256,10 @@ pub struct Document {
     /// Next free id for layers, elements and symbols.
     pub next_id: u64,
 }
+
+fn references_is_empty(refs: &References) -> bool { refs.symbol_libraries.is_empty() && refs.scenes.is_empty() && refs.linked_symbols.is_empty() && refs.scene_visibility.is_empty() && refs.scene_motion_blur.is_empty() }
+
+fn sequence_is_empty(sequence: &Sequence) -> bool { sequence.name.is_empty() && sequence.clips.is_empty() }
 
 fn default_swatches() -> Arc<Vec<Swatch>> {
     Arc::new(swatch::default_set())
@@ -2036,6 +2281,10 @@ struct DocumentFile {
     #[serde(default)]
     library: Vec<Arc<Symbol>>,
     #[serde(default)]
+    references: References,
+    #[serde(default)]
+    sequence: Sequence,
+    #[serde(default)]
     bitmaps: Vec<Arc<Bitmap>>,
     #[serde(default)]
     sounds: Vec<Arc<Sound>>,
@@ -2043,6 +2292,8 @@ struct DocumentFile {
     library_tree: Arc<LibraryTree>,
     #[serde(default)]
     document_class: String,
+    #[serde(default)]
+    user_metadata: serde_json::Value,
     #[serde(default)]
     publish: Arc<publish::PublishProfile>,
     #[serde(default = "default_swatches")]
@@ -2061,9 +2312,9 @@ impl From<DocumentFile> for Document {
     fn from(f: DocumentFile) -> Document {
         let mut scenes = f.scenes;
         if let Some(tl) = f.timeline {
-            scenes.insert(0, Arc::new(Scene { name: "Scene 1".into(), timeline: tl, guides: Vec::new() }));
+            scenes.insert(0, Arc::new(Scene { name: "Scene 1".into(), description: String::new(), duration_frames: 0, timeline: tl, guides: Vec::new() }));
         }
-        Document { stage: f.stage, scenes, library: f.library, bitmaps: f.bitmaps, sounds: f.sounds, library_tree: f.library_tree, document_class: f.document_class, publish: f.publish, aids: f.aids, swatches: f.swatches, eases: f.eases, data: f.data, next_id: f.next_id }
+        Document { stage: f.stage, scenes, library: f.library, resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), references: f.references, sequence: f.sequence, bitmaps: f.bitmaps, sounds: f.sounds, library_tree: f.library_tree, document_class: f.document_class, user_metadata: f.user_metadata, publish: f.publish, aids: f.aids, swatches: f.swatches, eases: f.eases, data: f.data, next_id: f.next_id }
     }
 }
 
@@ -2097,14 +2348,14 @@ static NO_TIMELINE: Timeline = Timeline { layers: Vec::new() };
 impl PartialEq for Document {
     fn eq(&self, o: &Document) -> bool {
         // Every field is named, so a new one cannot be left out (as in `Shape::eq`).
-        let Document { stage, scenes, library, bitmaps, sounds, library_tree, document_class, publish, swatches, aids, eases, data, next_id } = self;
-        *stage == o.stage && *next_id == o.next_id && *document_class == o.document_class && arcs_eq(scenes, &o.scenes) && arcs_eq(library, &o.library) && arcs_eq(bitmaps, &o.bitmaps) && arcs_eq(sounds, &o.sounds) && arc_eq(library_tree, &o.library_tree) && arc_eq(publish, &o.publish) && arc_eq(aids, &o.aids) && arc_eq(swatches, &o.swatches) && arc_eq(eases, &o.eases) && arc_eq(data, &o.data)
+        let Document { stage, scenes, library, resolved_symbols: _, resolved_bitmaps: _, references, sequence, user_metadata, bitmaps, sounds, library_tree, document_class, publish, swatches, aids, eases, data, next_id } = self;
+        *stage == o.stage && *references == o.references && *sequence == o.sequence && *user_metadata == o.user_metadata && *next_id == o.next_id && *document_class == o.document_class && arcs_eq(scenes, &o.scenes) && arcs_eq(library, &o.library) && arcs_eq(bitmaps, &o.bitmaps) && arcs_eq(sounds, &o.sounds) && arc_eq(library_tree, &o.library_tree) && arc_eq(publish, &o.publish) && arc_eq(aids, &o.aids) && arc_eq(swatches, &o.swatches) && arc_eq(eases, &o.eases) && arc_eq(data, &o.data)
     }
 }
 
 impl Default for Document {
     fn default() -> Self {
-        let mut d = Document { stage: Stage::default(), scenes: vec![Arc::new(Scene::new("Scene 1"))], library: Vec::new(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Arc::default(), document_class: String::new(), publish: Arc::default(), aids: Arc::default(), swatches: default_swatches(), eases: Arc::default(), data: Arc::default(), next_id: 1 };
+        let mut d = Document { stage: Stage::default(), scenes: vec![Arc::new(Scene::new("Scene 1"))], library: Vec::new(), resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), references: References::default(), sequence: Sequence::default(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Arc::default(), document_class: String::new(), user_metadata: serde_json::Value::Null, publish: Arc::default(), aids: Arc::default(), swatches: default_swatches(), eases: Arc::default(), data: Arc::default(), next_id: 1 };
         let id = LayerId(d.alloc_id());
         d.timeline_mut(0).layers.push(Arc::new(Layer::new(id, "Layer 1")));
         d
@@ -2119,13 +2370,13 @@ impl Document {
         id
     }
     pub fn bitmap(&self, id: BitmapId) -> Option<&Bitmap> {
-        self.bitmaps.iter().find(|b| b.id == id).map(|b| &**b)
+        self.bitmaps.iter().chain(self.resolved_bitmaps.iter()).find(|b| b.id == id).map(|b| &**b)
     }
     pub fn sound(&self, id: SoundId) -> Option<&Sound> {
         self.sounds.iter().find(|s| s.id == id).map(|s| &**s)
     }
     pub fn symbol(&self, id: SymbolId) -> Option<&Symbol> {
-        self.library.iter().find(|s| s.id == id).map(|s| &**s)
+        self.library.iter().chain(self.resolved_symbols.iter()).find(|s| s.id == id).map(|s| &**s)
     }
     /// Scene `i`'s main timeline (an empty one when there is no such scene).
     pub fn timeline(&self, i: usize) -> &Timeline {
@@ -2143,24 +2394,27 @@ impl Document {
     }
     /// The whole movie's length: every scene, one after the other.
     pub fn frame_count(&self) -> u32 {
-        self.scenes.iter().map(|s| s.timeline.frame_count()).fold(0u32, u32::saturating_add).max(1)
+        self.scenes.iter().map(|s| s.frame_count()).fold(0u32, u32::saturating_add).max(1)
     }
     /// Which scene a movie frame falls in, and the frame within that scene.
     pub fn locate(&self, movie_frame: u32) -> (usize, u32) {
         let mut f = movie_frame;
         for (i, s) in self.scenes.iter().enumerate() {
-            let n = s.timeline.frame_count();
+            let n = s.frame_count();
             if f < n {
                 return (i, f);
             }
             f -= n;
         }
+        // Do not clamp away post-visibility at the end of the last scene. Explicit
+        // requests for later frames must reach the layer evaluator unchanged.
         let last = self.scenes.len().saturating_sub(1);
-        (last, self.timeline(last).frame_count().saturating_sub(1))
+        let last_duration = self.scenes.get(last).map_or(0, |s| s.frame_count());
+        (last, f.saturating_add(last_duration))
     }
     /// The movie frame where scene `i` starts.
     pub fn scene_start(&self, i: usize) -> u32 {
-        self.scenes.iter().take(i).map(|s| s.timeline.frame_count()).fold(0u32, u32::saturating_add)
+        self.scenes.iter().take(i).map(|s| s.frame_count()).fold(0u32, u32::saturating_add)
     }
     /// Every timeline: the scenes', then the library symbols', then the groups' inside them (ADR
     /// 0073), so whatever walks every timeline (Library uses, sounds, paths) sees inside groups.
@@ -2292,6 +2546,9 @@ impl Document {
             max_id = max_id.max(s.id.0);
         }
         self.sanitize_library_tree(&mut max_id);
+        // Sequence clips share the same stable ID allocator as document elements.
+        for clip in &self.sequence.clips { max_id = max_id.max(clip.id); }
+        for binding in &self.references.linked_symbols { max_id = max_id.max(binding.id.0); }
         self.sanitize_data(&mut max_id);
         self.next_id = self.next_id.max(max_id.saturating_add(1));
     }
@@ -2493,6 +2750,50 @@ mod parenting_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merged_document_fields_roundtrip_together() -> Result<(), serde_json::Error> {
+        let mut doc = sample::demo();
+        doc.sequence.name = "Edit".into();
+        doc.references.linked_symbols.push(LinkedSymbol { id: SymbolId(9000), namespace: "ext".into(), symbol: "Ball".into(), folder: String::new(), source_kind: Default::default(), scene: None });
+        doc.user_metadata = serde_json::json!({"pipeline": "test"});
+        Arc::make_mut(&mut doc.data).tables.push(Arc::new(DataTable::new(DataId(9001), "Table", vec![DataColumn { name: "X".into(), values: vec![Some(2.0)] }], None)));
+        let layer = Arc::make_mut(&mut doc.timeline_mut(0).layers[0]);
+        layer.description = "notes".into();
+        layer.pre_visibility = OutsideFrameMode::Continue;
+        layer.post_visibility = OutsideFrameMode::Hold;
+        layer.motion_blur.enabled = true;
+        layer.fx_stack.push(LayerFx { instance_id: 1, package: COMPOSECRAFT_FX_PACKAGE.into(), enabled: false, parameters: Default::default() });
+        layer.opacity = 0.5;
+        let el = Arc::make_mut(&mut Arc::make_mut(&mut layer.keyframes[0]).elements[0]);
+        assert!(matches!(&el.kind, ElementKind::Symbol { .. }));
+        if let ElementKind::Symbol { pivot, playback, .. } = &mut el.kind {
+            *pivot = Some(Vec2::new(12.0, 3.0));
+            playback.playing_speed = 2.0;
+        }
+        let encoded = serde_json::to_string(&doc)?;
+        let mut restored: Document = serde_json::from_str(&encoded)?;
+        assert_eq!(doc, restored);
+        restored.sanitize();
+        assert!(restored.next_id > 9001);
+        assert_eq!(restored.sequence.name, "Edit");
+        assert_eq!(restored.references.linked_symbols[0].id, SymbolId(9000));
+        Ok(())
+    }
+
+    #[test]
+    fn budgeted_evaluation_includes_resolved_library_symbols() {
+        let mut doc = sample::demo();
+        let count = evaluate_scene(&doc, 0, 0).items.len();
+        assert!(count > 0);
+        doc.resolved_symbols = std::mem::take(&mut doc.library);
+        let display = evaluate_scene(&doc, 0, 0);
+        assert_eq!(display.items.len(), count);
+        assert!(!display.left_out);
+        let fractional = evaluate_scene_fractional(&doc, 0, 0.0);
+        assert_eq!(fractional.items.len(), count);
+        assert!(!fractional.left_out);
+    }
 
     #[test]
     fn hex_with_signs_is_rejected() {

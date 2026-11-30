@@ -300,12 +300,20 @@ pub fn from_json(text: &str) -> Result<Document, EngineError> {
     Ok(doc)
 }
 
-pub fn load(path: &std::path::Path) -> Result<Document, EngineError> {
+pub(crate) fn load_unresolved(path: &std::path::Path) -> Result<Document, EngineError> {
     let len = crate::vfs::len(path)?;
     if len > MAX_FILE_BYTES {
         return Err(EngineError::Format(format!("file is {len} bytes; the limit is {MAX_FILE_BYTES}")));
     }
     from_json(&crate::vfs::read_to_string(path)?)
+}
+
+/// Every normal file open, including headless/CLI rendering, sees linked symbols.
+/// Resolver file reads use `load_unresolved` so no external source can recurse into itself.
+pub fn load(path: &std::path::Path) -> Result<Document, EngineError> {
+    let mut doc = load_unresolved(path)?;
+    crate::reference_symbols::refresh(&mut doc, Some(path));
+    Ok(doc)
 }
 
 pub fn save(doc: &Document, path: &std::path::Path) -> Result<(), EngineError> {
@@ -357,6 +365,33 @@ mod tests {
             let back = from_json(&to_json(&d).unwrap()).unwrap();
             assert_eq!(back.stage.background.r, 0.0);
         }
+    }
+
+    #[test]
+    fn merged_project_envelope_preserves_fork_and_upstream_fields() {
+        use anicraft_doc::{DataColumn, DataId, DataTable, ElementKind, LayerFx, LinkedSymbol, OutsideFrameMode, SymbolId, COMPOSECRAFT_FX_PACKAGE};
+        let mut d = sample::demo();
+        d.sequence.name = "Edit".into();
+        d.references.linked_symbols.push(LinkedSymbol { id: SymbolId(9000), namespace: "ext".into(), symbol: "Ball".into(), folder: String::new(), source_kind: Default::default(), scene: None });
+        d.user_metadata = serde_json::json!({"pipeline": "test"});
+        Arc::make_mut(&mut d.data).tables.push(Arc::new(DataTable::new(DataId(9001), "Table", vec![DataColumn { name: "X".into(), values: vec![Some(2.0)] }], None)));
+        let layer = Arc::make_mut(&mut d.timeline_mut(0).layers[0]);
+        layer.description = "notes".into();
+        layer.pre_visibility = OutsideFrameMode::Continue;
+        layer.post_visibility = OutsideFrameMode::Hold;
+        layer.motion_blur.enabled = true;
+        layer.fx_stack.push(LayerFx { instance_id: 1, package: COMPOSECRAFT_FX_PACKAGE.into(), enabled: false, parameters: Default::default() });
+        layer.opacity = 0.5;
+        let element = Arc::make_mut(&mut Arc::make_mut(&mut layer.keyframes[0]).elements[0]);
+        let ElementKind::Symbol { pivot, playback, .. } = &mut element.kind else { panic!("expected sample symbol") };
+        *pivot = Some(anicraft_geom::Vec2::new(12.0, 3.0));
+        playback.playing_speed = 2.0;
+        d.sanitize();
+        let encoded = to_json(&d).unwrap();
+        let restored = from_json(&encoded).unwrap();
+        assert_eq!(restored, d);
+        assert_eq!(restored.sequence.name, "Edit");
+        assert_eq!(restored.references.linked_symbols[0].id, SymbolId(9000));
     }
 
     #[test]

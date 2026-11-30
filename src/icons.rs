@@ -87,6 +87,8 @@ pub enum Icon {
     Plus,
     Trash,
     Copy,
+    SaveJson,
+    LoadJson,
     Ellipsis,
     PanelProperties,
     PanelSwatches,
@@ -99,7 +101,7 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 81] = [
+    pub const ALL: [Icon; 83] = [
         Icon::PanelProperties,
         Icon::PanelSwatches,
         Icon::PanelLibrary,
@@ -111,6 +113,8 @@ impl Icon {
         Icon::Plus,
         Icon::Trash,
         Icon::Copy,
+        Icon::SaveJson,
+        Icon::LoadJson,
         Icon::Ellipsis,
         Icon::ClipStage,
         Icon::InsertFrame,
@@ -295,6 +299,8 @@ impl Icon {
             Icon::Plus => ("plus", false),
             Icon::Trash => ("trash", false),
             Icon::Copy => ("copy", false),
+            Icon::SaveJson => ("save_json", false),
+            Icon::LoadJson => ("load_json", false),
             Icon::Ellipsis => ("ellipsis", false),
             // The panels, as icons in a dock collapsed to icons (ADR 0087; AniCraft originals,
             // on Lucide's grid): sliders, swatches, books, a tree, a clock turning back, a
@@ -311,6 +317,8 @@ impl Icon {
 }
 
 static FILES: &[(&str, &str)] = &[
+    ("save_json", include_str!("../assets/icons/save_json.svg")),
+    ("load_json", include_str!("../assets/icons/load_json.svg")),
     ("mouse-pointer-2", include_str!("../assets/icons/mouse-pointer-2.svg")),
     ("navigation", include_str!("../assets/icons/navigation.svg")),
     ("scaling", include_str!("../assets/icons/scaling.svg")),

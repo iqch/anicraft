@@ -741,7 +741,7 @@ impl<'a> Builder<'a> {
         // Blend modes by Animate's names; unknown ones stay Normal.
         let blend = el.attr("blendMode").and_then(BlendMode::from_key).unwrap_or_default();
         let filters = self.filters(el);
-        let mut e = Element { id: ElementId(self.doc.alloc_id()), name: String::new(), transform: m, color: fx, kind: ElementKind::Symbol { symbol, loop_mode, first_frame, blend, filters, events: Vec::new(), pivot: None } };
+        let mut e = Element { id: ElementId(self.doc.alloc_id()), name: String::new(), transform: m, color: fx, kind: ElementKind::Symbol { symbol, loop_mode, first_frame, blend, filters, events: Vec::new(), pivot: None, playback: Default::default() } };
         // The instance name actions address it by (ADR 0024); one they couldn't is reported.
         if let Some(name) = el.attr("name").map(str::trim).filter(|n| !n.is_empty()) {
             if anicraft_doc::actions::valid_instance_name(name) {
@@ -1615,17 +1615,22 @@ fn import_from_with_budget<'a>(read: &'a Reader<'a>, fonts: Option<&'a Fonts>, b
     // Every DOMTimeline is a scene, in order.
     let scenes: Vec<&X> = root.list("timelines").iter().filter(|t| t.name == "DOMTimeline").take(anicraft_doc::MAX_SCENES).collect();
     for (i, (tl, schema_timeline)) in scenes.iter().zip(&schema.timelines).enumerate() {
-        let name: String =
-            tl.attr("name").filter(|n| !n.trim().is_empty()).map_or_else(|| format!("Scene {}", i + 1), |n| n.chars().take(256).collect());
+        let name: String = tl.attr("name")
+            .filter(|n| !n.trim().is_empty())
+            .map_or_else(|| format!("Scene {}", i + 1), |n| n.chars().take(256).collect());
         let timeline = b.timeline(tl, schema_timeline);
-        b.doc.scenes.push(Arc::new(Scene { name, timeline, guides: Vec::new() }));
+        let mut scene = Scene::new(name);
+        scene.timeline = timeline;
+        b.doc.scenes.push(Arc::new(scene));
     }
     if !b.doc.library_tree.folders.is_empty() {
         b.report.keep("library folders");
     }
     if b.doc.scenes.is_empty() {
         let timeline = Timeline { layers: vec![Arc::new(Layer::new(LayerId(b.doc.alloc_id()), "Layer 1"))] };
-        b.doc.scenes.push(Arc::new(Scene { name: "Scene 1".into(), timeline, guides: Vec::new() }));
+        let mut scene = Scene::new("Scene 1");
+        scene.timeline = timeline;
+        b.doc.scenes.push(Arc::new(scene));
     }
     Ok((b.doc, b.report))
 }

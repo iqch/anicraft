@@ -32,6 +32,9 @@ mod cmds_motion;
 mod cmds_retime;
 mod cmds_hints;
 mod cmds_layer;
+mod cmds_object_api;
+pub mod object_api;
+pub mod fx_catalog;
 pub mod cmds_library;
 pub mod cmds_macro;
 pub mod cmds_paint;
@@ -48,6 +51,8 @@ mod cmds_recovery;
 mod cmds_script;
 pub mod cmds_plugin;
 mod cmds_scene;
+mod cmds_references;
+mod descriptions;
 pub mod cmds_sound;
 pub mod cmds_audio_keys;
 pub mod cmds_data;
@@ -71,6 +76,9 @@ pub mod multi;
 pub mod onion;
 pub mod recovery;
 pub mod render_service;
+pub mod sequence_eval;
+mod export_frames;
+pub mod reference_symbols;
 pub mod selection;
 pub mod snap;
 pub mod trace;
@@ -165,6 +173,7 @@ pub fn commands() -> Vec<CommandSpec> {
     v.extend(cmds_recovery::specs());
     v.extend(cmds_timeline::specs());
     v.extend(cmds_layer::specs());
+    v.extend(cmds_object_api::specs());
     v.extend(cmds_camera::specs());
     v.extend(parenting::specs());
     v.extend(cmds_bone::specs());
@@ -174,6 +183,8 @@ pub fn commands() -> Vec<CommandSpec> {
     v.extend(cmds_ease::specs());
     v.extend(cmds_hints::specs());
     v.extend(cmds_scene::specs());
+    v.extend(cmds_references::specs());
+    v.extend(descriptions::specs());
     v.extend(cmds_frames::specs());
     v.extend(onion::specs());
     v.extend(multi::specs());
@@ -410,6 +421,8 @@ pub struct Session {
     pub selection: Selection,
     /// Bumped on every document change, undo and redo (UI invalidation).
     pub revision: u64,
+    /// Stable for this Session document; replaced by New/Open, never serialized.
+    pub object_document_id: u64,
     /// Identity of the current document content (equal ids ⇒ identical content).
     pub state: StateId,
     saved_state: Option<StateId>,
@@ -433,6 +446,9 @@ pub struct Session {
     pub clipboard: cmds_modify::Clipboard,
     /// Copied frames (Copy Frames), separate from copied artwork.
     pub frame_clipboard: cmds_frames::FrameClipboard,
+    /// Copied complete layer / folder tree for Duplicate Layer, Copy Layer, Paste Layer.
+    /// This is session-only and does not enter the document or undo history.
+    pub layer_clipboard: Option<cmds_timeline::LayerClipboard>,
     /// A copied ease (Copy Ease, ADR 0081), for Paste Ease.
     pub ease_clipboard: Option<anicraft_doc::Easing>,
     /// A command is editing a motion tween's target (auto-key, ADR 0016).
@@ -584,6 +600,7 @@ impl Session {
             layer,
             selection: Selection::default(),
             revision: 1,
+            object_document_id: state,
             state,
             saved_state: Some(state),
             path: None,
@@ -596,6 +613,7 @@ impl Session {
             dl_cache: RefCell::new(None),
             clipboard: cmds_modify::Clipboard::default(),
             frame_clipboard: cmds_frames::FrameClipboard::default(),
+            layer_clipboard: None,
             layer_sel: Vec::new(),
             ease_clipboard: None,
             motion_edit: None,
@@ -643,6 +661,21 @@ impl Session {
     /// and the title treat it as unsaved work.
     pub fn mark_unsaved(&mut self) {
         self.saved_state = None;
+    }
+
+    /// Script-owned metadata is a document edit, not transient Python state.
+    /// In particular it participates in Undo and the unsaved-work guard.
+    pub fn set_user_metadata(&mut self, value: Value) {
+        if self.doc.user_metadata == value {
+            return;
+        }
+        self.end_gesture();
+        self.heal_cut();
+        let before = self.snapshot("Update script metadata");
+        self.doc.user_metadata = value;
+        self.state = history::fresh_state();
+        self.revision += 1;
+        self.history.record(before, &self.doc);
     }
 
     /// The confirmation running `id` with `params` needs right now (ADR 0004).
@@ -732,7 +765,20 @@ impl Session {
         self.style = style;
         self.revision = rev + 1;
         self.path = path;
+        let upgraded = cmds_references::refresh_open_catalogs(&mut self.doc, self.path.as_deref());
+        reference_symbols::refresh(&mut self.doc, self.path.as_deref());
+        // A legacy document acquires a persisted reference catalog: request a save.
+        if upgraded { self.mark_unsaved(); }
         self.history.budget_bytes = budget;
+    }
+
+    /// A source was reloaded without changing the authored document. Force fresh render tiles.
+    pub(crate) fn external_sources_changed(&mut self) {
+        let clean = self.saved_state == Some(self.state);
+        self.state = history::fresh_state();
+        if clean { self.saved_state = Some(self.state); }
+        self.drop_caches();
+        self.revision = self.revision.saturating_add(1);
     }
 
     /// Drops what the session keeps only to draw faster (its display list and the picture of an
@@ -755,6 +801,8 @@ impl Session {
         swap(&mut self.text_style, &mut from.text_style);
         swap(&mut self.clipboard, &mut from.clipboard);
         swap(&mut self.frame_clipboard, &mut from.frame_clipboard);
+        // The layer clipboard contains document-local symbol and bitmap IDs.
+        // Keep it with its document until cross-document remapping is implemented.
         swap(&mut self.ease_clipboard, &mut from.ease_clipboard);
         swap(&mut self.filter_clipboard, &mut from.filter_clipboard);
         swap(&mut self.plugins, &mut from.plugins);
@@ -770,7 +818,7 @@ impl Session {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
         // An agent's command names files inside its automation roots only (ADR 0124); checked
         // first, so neither the confirmation below nor the command looks at a refused file.
-        access::check_params(id, params).map_err(EngineError::State)?;
+        access::check_params(id, params, self.path.as_deref()).map_err(EngineError::State)?;
         // Irreversible loss (unsaved work, files on disk) needs explicit consent, whoever asks.
         if let Some(c) = self.confirmation(id, params)
             && c.irreversible
@@ -1121,7 +1169,11 @@ impl Session {
     // ----- queries ---------------------------------------------------------------------------
 
     pub fn frame_count(&self) -> u32 {
-        self.timeline().frame_count()
+        if self.editing.is_empty() {
+            self.doc.scenes.get(self.scene).map_or(1, |scene| scene.frame_count())
+        } else {
+            self.timeline().frame_count()
+        }
     }
 
     pub fn active_layer(&self) -> Option<&Layer> {
@@ -1340,7 +1392,7 @@ impl Session {
             "frames": self.frame_count(),
             "frame": self.frame,
             "scene": self.scene,
-            "scenes": self.doc.scenes.iter().map(|s| json!({"name": s.name, "frames": s.timeline.frame_count()})).collect::<Vec<_>>(),
+            "scenes": self.doc.scenes.iter().map(|s| json!({"name": s.name, "frames": s.frame_count()})).collect::<Vec<_>>(),
             "movie_frames": self.doc.frame_count(),
             "layer": self.layer.0,
             // The layers selected in the layer list, the active one among them (ADR 0131).
@@ -1427,6 +1479,9 @@ pub fn element_label(doc: &Document, e: &Element) -> String {
     };
     if e.name.is_empty() { kind } else { format!("{} ({kind})", e.name) }
 }
+
+#[cfg(test)]
+mod layer_copy_tests;
 
 #[cfg(test)]
 mod tests;

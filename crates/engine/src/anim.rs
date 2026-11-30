@@ -1,8 +1,8 @@
 //! Animated PNG and animated WebP export (ADR 0063): full colour and real alpha, for the web
 //! and chat apps, where an animated GIF has 256 colours and 1-bit transparency.
 //!
-//! Both formats share one pipeline. Frames render in parallel, a batch at a time (memory stays
-//! bounded), as GIF export does. A frame identical to the one before it is merged into that
+//! Both formats share one pipeline. Ordinary frames render in parallel, a batch at a time
+//! (memory stays bounded), as GIF export does. Embedded FX frames use the inner ROI pool. A frame identical to the one before it is merged into that
 //! frame's delay. Every other frame is cut down to the rectangle that changed since the frame
 //! before and compressed in parallel as an image of its own (a PNG, or a lossless WebP); the
 //! compressed data is then put into one file in order, by hand, chunk by chunk:
@@ -342,7 +342,9 @@ pub(crate) fn plays(p: &Value) -> Result<u32> {
 pub fn export(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     let path = PathBuf::from(str_req(p, "path")?);
     // The whole movie: every scene in order.
-    let last = s.doc.frame_count().saturating_sub(1);
+    let src = crate::export_frames::source(p)?;
+    let last = crate::export_frames::last(&s.doc, src)?;
+    crate::export_frames::preflight(&s.doc, s.path.as_deref(), src)?;
     let from = opt_u32(p, "from")?.unwrap_or(0).min(last);
     let to = opt_u32(p, "to")?.unwrap_or(last).min(last);
     if to < from {
@@ -373,15 +375,23 @@ pub fn export(s: &mut Session, p: &Value, kind: Kind) -> Result<Value> {
     let mut prev: Option<Vec<u8>> = None;
     let cut = crate::left_out::LeftOut::default();
     let frames: Vec<u32> = (from..=to).collect();
+    let mut resolver = crate::sequence_eval::SequenceResolver::default();
     for (b, chunk) in frames.chunks(batch).enumerate() {
-        let images: Vec<Vec<u8>> = chunk
-            .par_iter()
-            .map(|&f| {
-                let (pm, _) = render(&cut.evaluate(doc, f), &view)?;
+        let images: Vec<Vec<u8>> = if src == crate::export_frames::Source::Sequence {
+            chunk.iter().map(|&f| {
+                let dl = crate::export_frames::display(doc, s.path.as_deref(), f, src, &mut resolver)?;
+                cut.note(&dl);
+                let (pm, _) = render(&dl, &view)?;
                 crate::publish::tick(job, 1)?;
                 Ok(pm.to_rgba8())
-            })
-            .collect::<Result<_>>()?;
+            }).collect::<Result<_>>()?
+        } else {
+            crate::export_frames::map_movie_frames(doc, chunk.iter().copied(), |f| {
+                let pm = crate::cmds_file::render_movie_noting(doc, f, scale, view.background, &cut)?;
+                crate::publish::tick(job, 1)?;
+                Ok(pm.to_rgba8())
+            })?
+        };
         // A frame like the one before it only lengthens that frame's delay.
         let mut fresh: Vec<usize> = Vec::new();
         let mut last_seen: Option<&[u8]> = prev.as_deref();

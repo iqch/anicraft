@@ -277,6 +277,7 @@ fn note_left_out(app: &mut App) {
 }
 
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    if app.reference_scene.is_some() { crate::reference_scene_view::show_stage(app, ui); return; }
     // View › Rulers along the top and the left (ADR 0076); the stage view in what is left.
     let (canvas, bars) = crate::rulers::layout(app, ui.max_rect());
     let now = ui.input(|i| i.time);
@@ -420,6 +421,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let hint_marks = if hint_tools { crate::shape_hints::markers(app) } else { Vec::new() };
     let hint_at = |p: Pos2| crate::shape_hints::hit(&hint_marks, p, to_screen);
     let hint_hot = pointer.and_then(hint_at);
+    // Test the Free Transform handles before any canvas guides or object picking.
+    // Otherwise a marker or guide next to a corner can suppress rotation entirely.
+    let transform_enabled = app.tool == Tool::Transform && !preview && !panning && crate::shape_envelope::shown(app).is_none();
+    let free_zone_at = |p| {
+        if !transform_enabled { None }
+        else if multi { sel_rect.and_then(|r| xf_zone(r, p)) }
+        else { xf_frame.and_then(|f| f.zone(to_screen, p)) }
+    };
+    let transform_zone = pointer.and_then(free_zone_at);
 
     let xf = crate::pathtools::Xf { origin, zoom };
     // Pen pressure, when a tablet reports it (the Brush tool's width follows it).
@@ -445,6 +455,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if resp.hovered() {
         let icon = match app.tool {
             _ if panning => CursorIcon::Grab,
+            _ if app.drag == Drag::None && matches!(transform_zone, Some(XfKind::Rotate)) => CursorIcon::None,
             _ if let Drag::Guide { index, .. } = app.drag => crate::rulers::cursor(app, index),
             _ if let Some(i) = guide_hot => crate::rulers::cursor(app, i),
             _ if let Drag::SliceGuide { guide } = app.drag => guide.cursor(),
@@ -524,12 +535,31 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if resp.drag_started() {
         let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(canvas.center());
         let sp = to_stage(press);
+        let free_zone = free_zone_at(press).and_then(|kind| {
+            if multi { sel_bounds.map(|bounds| (kind, bounds, None)) }
+            else { xf_frame.map(|frame| (kind, frame.b, Some(frame))) }
+        });
         app.drag = if panning {
             Drag::Pan
         } else if paused {
             Drag::None
         } else if through {
             crate::camera_tool::select_press(app, to_v(sp), shift)
+        } else if let Some((kind, bounds, frame)) = free_zone {
+            // Use the same oriented box for hit testing and the entire gesture.
+            // Shape hints and guides must not intercept its handles.
+            if let Some(frame) = frame {
+                if kind != XfKind::Pivot {
+                    app.s.begin_gesture(tr_noop!("Free Transform"));
+                } else if frame.keeps {
+                    app.s.begin_gesture(tr_noop!("Move Transformation Point"));
+                }
+                app.xf.drag = Some(frame);
+                Drag::Transform { kind, start: sp, bounds, applied: Affine::IDENTITY }
+            } else {
+                app.s.begin_gesture(tr_noop!("Free Transform"));
+                Drag::MultiTransform { kind, start: sp, bounds, applied: Affine::IDENTITY }
+            }
         } else if let Some(i) = crate::rulers::guide_at(app, geo, press) {
             // The Selection tool on a guide moves it; onto a ruler, deletes it (ADR 0076).
             crate::rulers::drag_start(app, i)
@@ -937,6 +967,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let slop = 3.0 / zoom.max(1e-3);
         if !open_text_at(app, sp, slop) {
             match app.s.hit_test(to_v(sp), slop) {
+                // Missing linked symbols are not editable local symbols: offer replacements.
+                Some((layer, id)) if crate::references_editor::missing_at(app, layer, id) => {
+                    app.references_editor.relink = Some((layer, id));
+                }
                 // A symbol instance (ADR 0045), a group (ADR 0073) or a drawing object (ADR 0080)
                 // opens for editing in place.
                 Some((layer, id)) if app.s.elements_on(layer).iter().any(|e| e.id == id && anicraft_engine::editing::opens(e)) => {
@@ -1007,6 +1041,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
             });
             ui.separator();
+            crate::library::replace_selected_stage_symbol(app, ui);
             for id in ["modify.convert_to_symbol", "modify.break_apart", "modify.group", "modify.ungroup"] {
                 crate::menus::cmd_item(app, ui, id);
             }
@@ -1080,9 +1115,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         // Reference videos (ADR 0116): their pictures for this frame, on the stage alone. The
         // ones not decoded yet are on their way, and bring a repaint.
         let reference = crate::video_import::stage_frames(app, ui.ctx(), &pic.doc, pic.frame, true);
-        let jobs: Vec<(TileSpec, FrameJob)> = visible.into_iter().map(|t| { let j = make_job_for(raster, state, &pic.doc, pic.frame, t.view, onion).through_camera(preview).inside(pic.front.clone()).with_reference(reference.clone()); (t, j) }).collect();
+        let jobs: Vec<(TileSpec, FrameJob)> = visible.into_iter().map(|t| { let j = make_job_for(raster, state, &pic.doc, pic.frame, t.view, onion).through_camera(preview).inside(pic.front.clone()).with_reference(reference.clone()).preview_effects(app.preview_motion_blur, app.preview_fx); (t, j) }).collect();
         let keys: Vec<u64> = jobs.iter().map(|(_, j)| j.key).collect();
         let missing: Vec<usize> = (0..jobs.len()).filter(|&i| !app.stage_cache.has(keys[i])).collect();
+        let composition_preview = jobs.iter().any(|(_, job)| job.uses_composecraft_fx());
         let set = jobs.first().map(|(_, j)| j.set);
         // A zoom that is still changing draws nothing new: this frame's zoom level is gone by
         // the next, so its tiles would never be looked at (and in the browser they would be
@@ -1097,6 +1133,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             // and the one before, and lets the pictures of every other go (ADR 0132). A zoom
             // level passed through on the way is not one of them.
             svc.show(set);
+            if missing.is_empty() { let _ = svc.request_batch(Vec::new()); }
         }
 
         if !missing.is_empty()
@@ -1109,12 +1146,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             // background worker as one batch; older tiles cover the gap meanwhile.
             // The very first picture has nothing older to stand in for it, so it counts too.
             let edited = app.stage_cache.shown_state != Some(state);
-            let immediate = !app.playing
+            // Temporal sampling can take many render passes per tile. Keep it off the UI
+            // thread even when ordinary edits normally draw synchronously.
+            let (picture_scene, _) = pic.doc.locate(pic.frame);
+            let temporal_preview = pic.doc.timeline(picture_scene).layers.iter().any(|layer| {
+                app.preview_motion_blur && layer.visible && layer.motion_blur.enabled && layer.motion_blur.valid() && layer.motion_blur.shutter > 0.0
+            });
+            let immediate = !temporal_preview && !app.playing
                 && edited
                 && match app.prefs.render_mode {
                     RenderMode::Immediate => true,
                     RenderMode::Background => false,
-                    RenderMode::Auto => app.stage_cache.ms <= IMMEDIATE_BUDGET_MS,
+                    RenderMode::Auto => !composition_preview && app.stage_cache.ms <= IMMEDIATE_BUDGET_MS,
                 };
             let batch: Vec<FrameJob> = missing.iter().map(|&i| jobs[i].1.clone()).collect();
             // Moving around the picture already on screen (a pan, a zoom come to rest): with
@@ -1135,13 +1178,37 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             for (&i, img) in missing.iter().zip(results) {
                 if let Some(img) = img {
                     ms += img.ms;
+                    // Capture the execution outcome on the UI thread. This also records
+                    // successful but visually empty output, not just runtime errors.
+                    if app.fx_panel.diagnostics.capturing_stage() {
+                        let (scene_index, _) = jobs[i].1.doc.locate(img.frame);
+                        let fx_labels: Vec<_> = jobs[i].1.doc.timeline(scene_index).layers.iter()
+                            .filter(|layer| layer.visible)
+                            .flat_map(|layer| layer.fx_stack.iter()
+                                .filter(|fx| fx.enabled && fx.package == anicraft_engine::doc::COMPOSECRAFT_FX_PACKAGE)
+                                .map(move |fx| format!("{} / FX #{}", layer.name, fx.instance_id)))
+                            .collect();
+                        let fx_summary = if jobs[i].1.preview_fx && !fx_labels.is_empty() { fx_labels.join(", ") } else { "none/bypassed".to_owned() };
+                        app.fx_panel.diagnostics.stage(jobs[i].1.scene, scene_index, img.frame, &fx_summary, &img);
+                    }
                     if img.error.is_none() {
+                        // This is a non-fatal fallback: show the exact FX failure
+                        // once in the status bar while keeping ordinary artwork visible.
+                        if let Some(message) = img.fallback.as_deref().filter(|message| message.starts_with("ComposeCraft FX error:")) {
+                            let previous = app.stage_cache.drawn_by.as_ref().and_then(|(_, reason)| reason.as_deref());
+                            if previous != Some(message) { error = Some(message.to_owned()); }
+                        }
                         app.stage_cache.drawn_by = Some((img.gpu, img.fallback.clone()));
                     }
                     if let Some(e) = app.stage_cache.upload(ui.ctx(), &img, &jobs[i].0, &keys) {
                         error = Some(e);
                     }
                 }
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            for message in anicraft_engine::render::drain_composecraft_fx_errors() {
+                app.fx_panel.diagnostics.error(&message);
+                if error.is_none() { error = Some(tr!("ComposeCraft FX: {message}", message = message)); }
             }
             if ms > 0.0 {
                 // Wall-clock cost of showing the whole view (tiles render in parallel, so the
@@ -1150,7 +1217,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 // worker.
                 let cores = std::thread::available_parallelism().map_or(1, |n| n.get()) as f32;
                 let tiles = missing.len().max(1) as f32;
-                let batch_ms = if immediate { wall } else { ms / cores.min(tiles) };
+                // FX tiles are not independent full-frame calculations; they
+                // reuse a native Stage raster and run through the shared ROI pool.
+                let batch_ms = if immediate { wall } else if composition_preview { ms } else { ms / cores.min(tiles) };
                 app.stage_cache.ms = batch_ms * keys.len() as f32 / tiles;
             }
             if let Some(e) = error {
@@ -1176,16 +1245,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         // during playback, the next frames' visible tiles.
         if let Some(svc) = app.stage_cache.service.as_ref().filter(|_| !zooming) {
             let mut ahead: Vec<FrameJob> = Vec::new();
-            if app.playing && !editing {
+            if composition_preview && ready < keys.len() {
+                // No speculative full-frame work while the visible FX frame is pending.
+            } else if app.playing && !editing {
                 let n = app.s.frame_count().max(1);
-                for d in 1..=LOOKAHEAD.min(n - 1) {
+                let horizon = if composition_preview { 1 } else { LOOKAHEAD };
+                for d in 1..=horizon.min(n - 1) {
                     let f = (frame + d) % n;
                     // With the pictures already decoded for that frame (none are asked for).
                     let then = anicraft_engine::video::shown(&app.video, &app.s.doc, start + f, false).frames;
-                    ahead.extend(jobs.iter().map(|(t, _)| make_job_for(raster, state, &app.s.doc, start + f, t.view, None).through_camera(preview).with_reference(then.clone())));
+                    ahead.extend(jobs.iter().map(|(t, _)| make_job_for(raster, state, &app.s.doc, start + f, t.view, None).through_camera(preview).with_reference(then.clone()).preview_effects(app.preview_motion_blur, app.preview_fx)));
                 }
             } else {
-                ahead.extend(tiles_for(z, stage_px, px, 1, bg, pasteboard).into_iter().filter(|t| !jobs.iter().any(|(v, _)| v.rect == t.rect)).map(|t| make_job_for(raster, state, &pic.doc, pic.frame, t.view, onion).through_camera(preview).with_reference(reference.clone())));
+                ahead.extend(tiles_for(z, stage_px, px, 1, bg, pasteboard).into_iter().filter(|t| !jobs.iter().any(|(v, _)| v.rect == t.rect)).map(|t| make_job_for(raster, state, &pic.doc, pic.frame, t.view, onion).through_camera(preview).with_reference(reference.clone()).preview_effects(app.preview_motion_blur, app.preview_fx)));
             }
             svc.prefetch(ahead);
         }
@@ -5253,6 +5325,8 @@ mod xf_tests {
         assert_eq!(xf_zone(r, pos2(99.0, 130.0)), Some(XfKind::Skew { hx: -1, hy: 0 }));
         assert_eq!(xf_zone(r, pos2(301.0, 130.0)), Some(XfKind::Skew { hx: 1, hy: 0 }));
         assert_eq!(xf_zone(r, pos2(312.0, 212.0)), Some(XfKind::Rotate));
+        assert_eq!(xf_zone(r, pos2(90.0, 90.0)), Some(XfKind::Rotate));
+        assert_eq!(xf_zone(r, pos2(310.0, 190.0)), Some(XfKind::Rotate));
         assert_eq!(xf_zone(r, pos2(200.0, 150.0)), Some(XfKind::Move));
         assert_eq!(xf_zone(r, pos2(500.0, 500.0)), None);
     }

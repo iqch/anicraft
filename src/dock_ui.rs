@@ -183,9 +183,11 @@ pub fn panel_icon(p: Panel) -> Icon {
         Panel::LayerDepth => Icon::Onion,
         Panel::Timeline => Icon::Layer,
         Panel::MotionEditor => Icon::Guide,
+        Panel::SequenceEditor => Icon::Layer,
         Panel::Actions => Icon::PanelActions,
         Panel::Output => Icon::PanelOutput,
         Panel::Tools => Icon::Select,
+        Panel::PythonConsole => Icon::PanelOutput,
     }
 }
 
@@ -588,7 +590,7 @@ fn group_ui(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, rect: Rect,
     let Some(shown) = g.shown() else { return };
     let header = if side.stacks() {
         let header = Rect::from_min_size(rect.min, vec2(rect.width(), BAND_H));
-        band_header(ui, side, g, header, first_group, layout, acts);
+        band_header(app, ui, side, g, header, first_group, layout, acts);
         header
     } else {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt(("dock_header", shown.id())));
@@ -613,7 +615,7 @@ fn group_ui(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, rect: Rect,
 
 /// A side dock's group header: a band (fold chevron, the tabs, collapsing the dock to icons
 /// on the first, the panel menu).
-fn band_header(ui: &mut egui::Ui, side: Side, g: &Group, rect: Rect, first_group: bool, layout: &Layout, acts: &mut Vec<Act>) {
+fn band_header(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, rect: Rect, first_group: bool, layout: &Layout, acts: &mut Vec<Act>) {
     let Some(shown) = g.shown() else { return };
     let at = Where::Docked { side, folded: g.folded, tabs: g.tabs.len() };
     let p = ui.painter().clone();
@@ -642,6 +644,21 @@ fn band_header(ui: &mut egui::Ui, side: Side, g: &Group, rect: Rect, first_group
         if icon_button(ui, r, Id::unique(("dock_collapse", side)), icon, tr!("Collapse to icons"), None).clicked() {
             acts.push(Act::Collapse(side, true));
         }
+    }
+    // Side docks have no transport row. Keep the scene selector in the same header band,
+    // directly before the panel controls instead of spending a second content row on it.
+    if shown == Panel::Timeline {
+        let selector_w = (rect.width() - 145.0).clamp(76.0, 124.0);
+        let selector_rect = Rect::from_min_size(pos2(right - selector_w - 4.0, rect.top() + 3.0), vec2(selector_w, rect.height() - 6.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(selector_rect).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt("side_timeline_scene"));
+        child.set_clip_rect(selector_rect.intersect(ui.clip_rect()));
+        crate::reference_scene_view::scene_dropdown_compact(app, &mut child, "timeline", selector_w - 6.0);
+        right -= selector_w + 4.0;
+        let effects_rect = Rect::from_min_size(pos2(right - 65.0, rect.top() + 3.0), vec2(65.0, rect.height() - 6.0));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(effects_rect).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt("side_timeline_effects"));
+        child.set_clip_rect(effects_rect.intersect(ui.clip_rect()));
+        crate::timeline::preview_effect_buttons(app, &mut child);
+        right -= 65.0;
     }
     // The tab strip ends before the buttons: a name never runs under them (ADR 0083). Tabs too
     // wide for it shrink, their names cut with an ellipsis (the whole name is in the tooltip);
@@ -730,8 +747,9 @@ pub(crate) fn icon_button(ui: &mut egui::Ui, r: Rect, id: Id, icon: Icon, name: 
     resp.on_hover_text(name)
 }
 
-/// A top or bottom dock's group header: its tabs in a row (and the timeline's own tools beside
-/// them, as in Animate), the panel menu at the end. Returns the header's rect.
+/// A top or bottom dock's group header: tabs and panel menu on the first row.
+/// Timeline transport uses a second row so additional editor tabs cannot consume its width.
+/// Returns the full header rect.
 fn row_header(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, group: Rect, layout: &Layout, acts: &mut Vec<Act>) -> Rect {
     let shown = g.shown();
     let at = Where::Docked { side, folded: g.folded, tabs: g.tabs.len() };
@@ -743,11 +761,6 @@ fn row_header(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, group: Re
             if let (Some(p), Some(r)) = (shown, &anchor) {
                 a11y::anchor(ui, region(p), group, r);
             }
-            if shown == Some(Panel::Timeline) {
-                ui.add_space(4.0);
-                let w = ui.available_width() - MENU_W - 8.0;
-                crate::timeline::header_tools(app, ui, w);
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let (r, _) = ui.allocate_exact_size(vec2(MENU_W - 2.0, 24.0), Sense::hover());
                 if let Some(p) = shown {
@@ -755,6 +768,26 @@ fn row_header(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, group: Re
                 }
             });
         });
+        if shown == Some(Panel::Timeline) {
+            ui.horizontal(|ui| {
+                const SCENE_W: f32 = 142.0;
+                const PREVIEW_W: f32 = 61.0;
+                ui.add_space(4.0);
+                // Scene selection and preview toggles stay pinned to the right of the transport.
+                // The transport alone scrolls horizontally when the dock is narrow.
+                let w = (ui.available_width() - SCENE_W - PREVIEW_W - 14.0).max(40.0);
+                ui.allocate_ui_with_layout(egui::vec2(w, 25.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    crate::timeline::header_tools(app, ui, w);
+                });
+                ui.allocate_ui_with_layout(egui::vec2(PREVIEW_W, 25.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    crate::timeline::preview_effect_buttons(app, ui);
+                });
+                ui.add_space(2.0);
+                ui.allocate_ui_with_layout(egui::vec2(SCENE_W, 25.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    crate::reference_scene_view::scene_dropdown_compact(app, ui, "timeline", SCENE_W - 4.0);
+                });
+            });
+        }
     });
     out.response.rect
 }
@@ -768,6 +801,8 @@ pub(crate) fn tab_row(app: &mut App, ui: &mut egui::Ui, at: Where, tabs: &[Panel
         // Dragged, the tab moves its panel (a drag begins only once the pointer moves, so a
         // click still shows it).
         let r = ui.selectable_label(on, text(Type::Heading, crate::i18n::t(tab.label()))).interact(Sense::drag());
+        #[cfg(test)]
+        ui.ctx().data_mut(|data| data.insert_temp(Id::unique(("dock_row_tab_rect", tab.id())), r.rect));
         if r.drag_started() && app.dock_view.drag.is_none() {
             app.dock_view.drag = Some(Drag::Panel(*tab));
             let vp = ui.ctx().viewport_id();
@@ -789,6 +824,7 @@ fn tab_tip(p: Panel) -> &'static str {
     match p {
         Panel::Timeline => tr!("Layers and frames"),
         Panel::MotionEditor => tr!("Property curves of the motion tween at the playhead (double-click a motion span)"),
+        Panel::SequenceEditor => tr!("Non-linear scene montage: clips, trims, retiming and export"),
         _ => tr!("Drag the tab to dock the panel elsewhere, stack it with others or float it"),
     }
 }
@@ -992,8 +1028,15 @@ pub fn panel_body(app: &mut App, ui: &mut egui::Ui, p: Panel) {
                 pad(12, 8).show(ui, |ui| crate::layer_depth::panel(app, ui))
             });
         }
+        Panel::PythonConsole => {
+            #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+            crate::python::console(app, ui);
+            #[cfg(not(all(feature = "python", not(target_arch = "wasm32"))))]
+            ui.label(tr!("Python support is not enabled in this build"));
+        }
         Panel::Timeline => crate::timeline::show(app, ui),
         Panel::MotionEditor => crate::motion_editor::show(app, ui),
+        Panel::SequenceEditor => crate::sequence_editor::panel(app, ui),
         Panel::Actions => {
             scroll("actions").show(ui, |ui| {
                 held(ui);
@@ -1668,7 +1711,7 @@ mod tests {
     fn dragging_the_timeline_tab_docks_it_above_the_stage() {
         let (mut app, ctx) = app();
         settle(&ctx, &mut app);
-        let tab = drawn(&app, Over::Group(Side::Bottom)).map(|d| d.header.left_center() + vec2(40.0, 0.0));
+        let tab = ctx.data(|data| data.get_temp::<Rect>(Id::unique(("dock_row_tab_rect", Panel::Timeline.id())))).map(|r| r.center());
         let stage = app.dock_view.stage;
         let (Some(tab), Some(stage)) = (tab, stage) else { panic!("drawn") };
         drag(&ctx, &mut app, tab, pos2(stage.center().x, stage.top() + 20.0));
@@ -1677,7 +1720,7 @@ mod tests {
         assert_eq!(app.prefs.workspaces.live.get("essentials"), Some(&app.dock), "kept as the arrangement of Essentials");
         // Dropped on the right dock's Library header: stacked there as a tab.
         let library = app.dock_view.drawn.iter().find(|d| d.first == Panel::Library).map(|d| d.header.center());
-        let tab = drawn(&app, Over::Group(Side::Top)).map(|d| d.header.left_center() + vec2(40.0, 0.0));
+        let tab = ctx.data(|data| data.get_temp::<Rect>(Id::unique(("dock_row_tab_rect", Panel::Timeline.id())))).map(|r| r.center());
         let (Some(library), Some(tab)) = (library, tab) else { panic!("drawn") };
         drag(&ctx, &mut app, tab, library);
         let Some(Place::Docked { side: Side::Right, group, .. }) = app.dock.place(Panel::Timeline) else { panic!("{:?}", app.dock.place(Panel::Timeline)) };

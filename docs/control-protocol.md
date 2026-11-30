@@ -1,5 +1,7 @@
 # The live control port
 
+In this fork, `--control <port>` keeps the upstream authenticated MCP service unchanged. The separate, explicitly enabled localhost JSON API for VectorCraft Bridge uses `--bridge-control <port>` (for example `7980`). Use different ports if both services are enabled. The bridge protocol is not the MCP protocol and does not use its token or file-access policy; enable it only for trusted local clients. Existing VectorCraft launchers must change the AniCraft argument from `--control` to `--bridge-control`.
+
 `anicraft --control <port>` opens the AniCraft window as usual and also listens on a port on this
 computer, so an assistant (or a script) can edit the open document while you watch. Every edit
 appears in the window at once and undoes with Ctrl+Z, like your own. The status bar says

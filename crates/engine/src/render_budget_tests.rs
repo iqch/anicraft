@@ -38,7 +38,7 @@ fn view_tiles(doc: &Document, state: u64, frame: u32, z: f32, (vw, vh): (f32, f3
 /// A rasterizer that hands back blank pictures of the right size at once: what the cache keeps
 /// doesn't depend on who drew it.
 fn blank() -> Rasterizer {
-    Arc::new(|_: &DisplayList, v: &View| Ok((Raster::Premul8(vec![0; v.width as usize * v.height as usize * 4]), RenderStats::default())))
+    Arc::new(|_: &FrameJob, _: &DisplayList, v: &View| Ok((Raster::Premul8(vec![0; v.width as usize * v.height as usize * 4]), RenderStats::default())))
 }
 
 /// The stage's frame: say which set is shown, then draw what is missing.
@@ -138,7 +138,7 @@ fn what_the_screen_needs_is_drawn_before_look_ahead() {
     let order: Arc<Mutex<Vec<u32>>> = Arc::default();
     let go: Arc<(Mutex<bool>, Condvar)> = Arc::default();
     let (o, g) = (order.clone(), go.clone());
-    let raster: Rasterizer = Arc::new(move |_: &DisplayList, v: &View| {
+    let raster: Rasterizer = Arc::new(move |_: &FrameJob, _: &DisplayList, v: &View| {
         o.lock().unwrap_or_else(PoisonError::into_inner).push(v.width);
         let mut open = g.0.lock().unwrap_or_else(PoisonError::into_inner);
         while !*open {

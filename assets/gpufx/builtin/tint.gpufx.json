@@ -1,0 +1,9 @@
+{
+  "id": "anicraft.builtin.tint",
+  "name": "Tint",
+  "shader": "tint.wgsl",
+  "parameters": [
+    {"name": "tint", "type": "color", "default": [1.0, 0.2, 0.2, 1.0]},
+    {"name": "amount", "type": "float", "default": 1.0}
+  ]
+}

@@ -1,0 +1,9 @@
+{
+  "id": "anicraft.builtin.blur",
+  "name": "Blur",
+  "shader": "blur.wgsl",
+  "passes": ["blur.wgsl", "blur_vertical.wgsl"],
+  "parameters": [
+    {"name": "width", "type": "float", "default": 7.0}
+  ]
+}

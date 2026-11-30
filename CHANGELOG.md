@@ -1,6 +1,111 @@
+# AC-FX-R22 — 2026-11-28
+
+Integrate published craft-compositor CORE-R18 ROI scheduling into AniCraft. Auto Stage FX use the background coordinator, with small native-stage tile groups and visible requests ahead of look-ahead. Parallelize FX boundary copies/color conversions and tile presentation; keep ordered movie-frame coordination for embedded FX exports and frame-parallel ordinary exports. Refresh editor source rasters from immutable CPU snapshots with state/frame/session checks; retain the Stage join on close. Add ROI pool diagnostics and regression tests. See `docs/composecraft-parallel-rendering.md` for the build/update procedure, limits and unverified status.
+
+# AC-FX-R21 — 2026-11-26
+
+Avoid holding the fixed Stage FX cache mutex during rendering or nested Rayon work. Schedule FX tile batches outside the outer tile-parallel loop; ordinary tile batches remain parallel. Explicitly stop IPC and the render service during accepted close and skip unstarted jobs in an in-flight worker batch; bound the ComposeCraft child reap loop and retain session files when child exit is unconfirmed. Extend opt-in ANICRAFT_FREEZE_LOG with render/IPC/shutdown markers and watchdog coverage through GUI teardown. No forced process exit or detached render worker.
+
+# AC-FX-R20 — 2026-11-26
+
+Reissue the complete consumer manifest set (root, render and engine) together so installing the Git-source delta cannot leave direct dependencies on the retired ComposeCraft crate paths. All shared compositor dependencies inherit the root workspace declarations; native and test target scopes remain unchanged. No changes to rendering or the standalone engine. Cargo.lock is intentionally left for Cargo to resolve on the consumer machine.
+
+# AC-FX-R19 — 2026-11-26
+
+AniCraft resolves `composition-core` and `composecraft-runtime` from the public https://github.com/iqch/craft-compositor Git repository, branch `main`, just like ComposeCraft R12.48. The independently tested engine baseline is CORE-R06. No sibling ComposeCraft or craft-compositor checkout is required for ordinary builds. Cargo records the resolved Git SHA in Cargo.lock; verify that it matches ComposeCraft and commit the updated lockfile. Upgrade the shared Git source in both applications together, or use the engine's bind-consumers.py with a verified SHA. Cargo-deny permits this Git source and the existing craft-nurbs source. Rendering, remote protocol, and target-specific dependency declarations are unchanged. Git HEAD, application compilation and packaging checks were not verified in the patch-authoring environment.
+
+# AC-FX-R18 — 2026-11-26
+
+AniCraft now links the same independent craft-compositor engine as ComposeCraft. No path into the ComposeCraft application repository remains in Cargo manifests. Rendering code and remote protocol are unchanged. Initial path source is the sibling craft-compositor checkout; bind both consumers to the same Git commit using the engine migration script. Cargo must resolve and update the lockfile at the first build. Rust compilation and license verification pending.
+
+# AC-FX-R17 — 2026-11-26
+
+- Transfer float32 layer input and current frame for the shared ComposeCraft runtime, alongside the display PNG.
+- Use the same sRGB-to-linear conversion and one-based absolute frame in embedded FX. Requires CC R12.45.
+
+## AC-FX-R16 (2026-11-26)
+
+* Converts premultiplied sRGB AniCraft layer samples to premultiplied linear RGB at the ComposeCraft runtime boundary and converts the result back to sRGB. Alpha and crop coordinates remain unchanged.
+* Adds a linear Invert regression covering opaque, semitransparent and fully transparent pixels.
+
+## AC-FX-R15 (2026-11-25)
+
+* Remote FX sessions send separate full Stage-space layer bounds and alpha-derived content bounds. The Viewer outline represents the layer surface rather than the visible shape.
+* Embedded output uses the ComposeCraft R12.36 native-coordinate adapter. Rectangular Stages no longer stretch square Reader or Merge results. Explicit Fit nodes remain available for intentional resizing.
+* Adds a regression test for a transparent layer whose raster-space boundary still covers the full Stage.
+
+## AC-FX-R14 — Embedded AC_RESULT raster resolution contract (2026-11-25)
+
+- Requires ComposeCraft R12.35 runtime (rebuild AniCraft to link it). Fixes the Stage regression found after R12 when the saved graph has a smaller natural output format than the host Stage, such as a 768×768 OFX/Read branch rendered into 1280×720 Stage.
+- The runtime now evaluates the saved AC_RESULT Writer through an in-memory output format adapter, keeping input Reader/OFX dimensions intact. The original JSON graph remains unchanged; the adapter is transient.
+- The Fit kernel maps half-open Crop metadata into destination coordinates. The Stage remains the same size at all zoom levels.
+- Regression tests belong to ComposeCraft `composecraft-runtime` and `composition-node-basic`. This patch updates AniCraft diagnostic source revision; functional fix is supplied by the ComposeCraft runtime patch. Windows build and GUI testing pending.
+
+## AC-FX-R12 — Make Stage ComposeCraft FX independent of zoom and tile ROI (2026-11-25)
+
+- Fix zoom-dependent ComposeCraft effects in AniCraft Stage preview. Previously each CPU Stage tile executed the complete composition using only its tile-sized input buffer; changing zoom or panning changed the effective input resolution, repeated Crop coordinates per tile and produced visible vertical seams.
+- Evaluate the entire FX composition once at native Stage resolution (1:1, premultiplied RGBA32F) and cache the result by document state/frame, camera and temporal-preview mode. Resample only the finished image into screen tiles. Stage zoom, tile boundaries and pan no longer determine the working resolution of Crop, Pan, Merge, OFX or other graph nodes.
+- Preserve background compositing and Motion Blur preview; avoid rerunning the full FX graph on every tile. Bounded 128 MiB full-frame cache (one oversized frame may exceed the budget; max surface remains governed by the renderer).
+- Add native Crop integration test for zoom, split tiles and fixed crop coordinates, plus fractional-zoom sampling seam regression test. Update the AniCraft revision shown in the title.
+- This change affects **AniCraft only**; ComposeCraft itself is unchanged. Static checks completed; Windows Cargo build and GUI tests remain required.
+
+## AC-FX-R11 — Send layer destination bounds to remote ComposeCraft (2026-11-25)
+
+- AniCraft computes a half-open bounding rectangle of nontransparent pixels in the selected layer's incoming FX frame, preserving the transparent Stage canvas and excluding unrelated layers. This area represents the host layer's currently visible extent, not a forecast of effects generated by the edited graph.
+- Before starting the editor and again on every V/Refresh request, AniCraft writes `SESSION.bounds.json` alongside the source PNG. The format contains canvas dimensions and `[left,top,right,bottom]` pixel bounds; an empty layer is `[0,0,0,0]`. Session cleanup includes the sidecar.
+- ComposeCraft R12.34 reads the metadata and displays a 1px dashed destination boundary rather than its old Crop-derived outline. This patch changes no renderer pixels, FX scripts or runtime JSON schema.
+- Added pixel-bound regression coverage. Windows compilation and interactive integration tests are required.
+
+## AC-FX-R10 — Fix source snapshot Arc mutability (2026-11-25)
+
+- Fix Windows compilation errors E0596 / E0594 in `src/composecraft_fx.rs` by using the document model's copy-on-write layer accessor and `Arc::make_mut` for per-layer visibility changes.
+- Keep the live AniCraft document untouched while building the remote ComposeCraft input raster; add regression coverage for preservation of the preceding FX and unrelated layers.
+- No ComposeCraft changes. Requires verification with `cargo test -p anicraft --bin anicraft source_snapshot_preserves_live_layers_and_preceding_fx` and a Windows build.
+
+## AC-FX-R09 — Remote raster preview, refresh and Crop clipping (2026-11-25)
+
+- Before launching the ComposeCraft FX editor, AniCraft renders a transparent-background source image of the affected layer (including its hierarchy) with the edited effect and later FX excluded. The raster is sent as a private session PNG and displayed immediately in ComposeCraft.
+- ComposeCraft `V` or Viewer Refresh requests a fresh frame; AniCraft responds while the script editor is open and cleans up the session files on exit. The graph JSON still syncs separately.
+- Embedded Crop raster metadata now masks its output outside the specified rectangular crop on the affected layer, without shrinking the AniCraft Stage or changing other layers.
+- Regression tests cover Crop raster bounds and Stage transparency. R12.28 build confirmation does not establish R12.29 or AC-FX-R09 functionality; Windows tests are pending.
+
+## AC-FX-R08 — Mask rotated Stage before executing the embedded graph (2026-11-25)
+
+- Pixel samples within the transformed Stage's axis-aligned bounding box but outside the actual Stage now enter ComposeCraft FX as transparent RGBA, not as surrounding pasteboard pixels.
+- The existing output write mask remains active: pixels outside the Stage are unchanged, and results inside the Stage retain their original location.
+- Added a rotated Stage regression test covering the masked runtime input and the resulting image. The real Windows runtime and GUI still require operator verification.
+
+## AC-FX-R07 — Stage-local embedded composition and nonfatal FX errors (2026-11-25)
+
+- Execute embedded ComposeCraft FX only in the intersection of the current tile with the actual transformed Stage rectangle. Preserve all pixels outside Stage.
+- When a ComposeCraft FX fails or panics, leave its input layer pixels unchanged; continue later FX in the stack, and log the reason through ComposeCraft FX Diagnostics. No pixels are sent to external editor processes.
+- Cover the motion-blur CPU path as well as ordinary Stage rendering; avoid repeated messages for identical failures; bind the AniCraft source revision as AC-FX-R07.
+- Native Windows compile and full GUI verification required. Rebuild AniCraft after installing ComposeCraft R12.27 or R12.28 to embed the latest runtime.
+
 # Changelog
 
 ## Unreleased
+
+* **AC-FX-R06: executable and embedded ComposeCraft runtime revision diagnostics.**
+  * Window title, Layer FX Diagnostics and the startup log identify both the AniCraft source revision and the specific embedded ComposeCraft runtime source revision. The script-only editor/Stage rendering contract is unchanged; rebuild AniCraft after ComposeCraft runtime changes.
+
+* **AC-FX-R04: egui 0.36.2 build compatibility and warning cleanup.**
+  * ComposeCraft FX Diagnostics uses `egui::Id::new`, supported by AniCraft's pinned egui 0.36.2; ComposeCraft's fork-only `Id::unique` is not used in AniCraft.
+  * Removed an unused Library import and the unused `movie_clip_frame` helper (no callers); there are no changes to rendering, FX evaluation, remoting or the existing diagnostic window behavior.
+
+* **AC-FX-R03: embedded ComposeCraft/Stage diagnostics.**
+  * A non-modal, bounded Stage / ComposeCraft FX journal is available from Layer FX: one entry per picture revision/frame/result, including scene, FX instances, CPU/GPU selection, image size, sampled pixel occupancy and fallback/error reason. It also captures Stage passes with no ComposeCraft FX for investigating missing ordinary shapes.
+  * Editor session lifecycle and script updates are reported without transferring image data. ComposeCraft runtime errors carry FX instance, frame and input size. The preview still preserves artwork on an FX failure, while export remains strict.
+  * Copy all, clear and a Stage-capture toggle are available; tests cover RGBA sampling, deduplication and bounded history.
+
+* **AC-FX-R02: preserve Stage geometry when an embedded composition fails.**
+  * A bad ComposeCraft script no longer blanks an entire Stage tile; the interactive Stage displays the unfiltered scene and reports the FX error in the status bar. Final exports continue to fail explicitly rather than silently omitting an FX.
+  * CPU/temporal preview recover separately from FX errors and keep ordinary keyframed shapes visible. Added regression tests for an invalid graph and a valid default Reader → Writer passthrough on a keyframe.
+
+* **AC-FX-R01: ComposeCraft composition layer/folder FX (native alpha)**.
+  * Layer FX stack stores the complete graph in the document; the existing CPU renderer executes it in-process using the shared ComposeCraft runtime, including OpenFX.
+  * Each FX instance opens its own external ComposeCraft editor; changes synchronize as JSON without passing raster data between applications.
+  * One `AC_LAYER` input and one `AC_RESULT` output. Native-only initial implementation; see `docs/integration/composecraft-fx.md`.
 
 ## 0.3.0 (2026-11-28)
 

@@ -244,11 +244,11 @@ pub(crate) fn import_limited(data: &[u8], max_converted: usize, max_edges: usize
         if timeline.layers.is_empty() {
             timeline.layers.push(Arc::new(Layer::new(LayerId(doc.alloc_id()), "Layer 1")));
         }
-        doc.scenes.push(Arc::new(Scene { name: page.label.clone(), timeline, guides: Vec::new() }));
+        doc.scenes.push(Arc::new(Scene { timeline, ..Scene::new(page.label.clone()) }));
     }
     if doc.scenes.is_empty() {
         let timeline = Timeline { layers: vec![Arc::new(Layer::new(LayerId(doc.alloc_id()), "Layer 1"))] };
-        doc.scenes.push(Arc::new(Scene { name: "Scene 1".into(), timeline, guides: Vec::new() }));
+        doc.scenes.push(Arc::new(Scene { timeline, ..Scene::new("Scene 1") }));
         report.skip("scenes (no readable page record)");
     }
     doc.sanitize();
@@ -835,7 +835,7 @@ fn instance(inst: &archive::InstanceRec, ctx: &mut Ctx) -> Option<Element> {
         name: String::new(),
         transform: m,
         color: color_effect(&inst.color),
-        kind: ElementKind::Symbol { symbol, loop_mode, first_frame: u32::from(inst.first_frame).min(MAX_FRAME), blend, filters: Vec::new(), events: Vec::new(), pivot },
+        kind: ElementKind::Symbol { symbol, loop_mode, first_frame: u32::from(inst.first_frame).min(MAX_FRAME), playback: Default::default(), blend, filters: Vec::new(), events: Vec::new(), pivot },
     };
     let name = inst.name.trim();
     if !name.is_empty() {

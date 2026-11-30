@@ -72,8 +72,19 @@ fn strip(app: &mut App, ui: &mut egui::Ui, f: &Float, layout: &Layout, anchor: b
             });
         }
         if shown == Some(Panel::Timeline) {
-            let w = ui.available_width() - MENU_W - 8.0;
-            crate::timeline::header_tools(app, ui, w);
+            const SCENE_W: f32 = 142.0;
+            const PREVIEW_W: f32 = 61.0;
+            let w = (ui.available_width() - MENU_W - SCENE_W - PREVIEW_W - 14.0).max(40.0);
+            ui.allocate_ui_with_layout(vec2(w, 25.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                crate::timeline::header_tools(app, ui, w);
+            });
+            ui.allocate_ui_with_layout(vec2(PREVIEW_W, 25.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                crate::timeline::preview_effect_buttons(app, ui);
+            });
+            ui.add_space(2.0);
+            ui.allocate_ui_with_layout(vec2(SCENE_W, 25.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                crate::reference_scene_view::scene_dropdown_compact(app, ui, "timeline", SCENE_W - 4.0);
+            });
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (r, _) = ui.allocate_exact_size(vec2(MENU_W - 2.0, 24.0), Sense::hover());
@@ -146,7 +157,8 @@ fn inside(app: &mut App, ctx: &egui::Context, f: &Float, layout: &Layout, acts: 
 fn own_window(app: &mut App, ctx: &egui::Context, f: &Float, layout: &Layout, acts: &mut Vec<Act>) {
     let Some(p) = f.shown() else { return };
     let title = crate::i18n::t(p.label()).to_string();
-    let mut builder = egui::ViewportBuilder::default().with_title(title.clone()).with_inner_size(f.size).with_min_inner_size([crate::dock::MIN_FLOAT, 120.0]);
+    let min_size = [crate::dock::MIN_FLOAT, 120.0];
+    let mut builder = egui::ViewportBuilder::default().with_title(title.clone()).with_inner_size(f.size).with_min_inner_size(min_size);
     if let Some(at) = f.at.filter(|_| crate::platform::window_positions()) {
         builder = builder.with_position(at);
     }
@@ -182,7 +194,11 @@ fn own_window(app: &mut App, ctx: &egui::Context, f: &Float, layout: &Layout, ac
         }
         // The app's shortcuts with Ctrl (⌘) or Alt still work over it (Undo, Save, Test Movie),
         // unless a text field has the keyboard.
-        let commands: Vec<&'static str> = if ui.ctx().text_edit_focused() {
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        let console_focus = crate::python::console_has_keyboard(ui.ctx());
+        #[cfg(not(all(feature = "python", not(target_arch = "wasm32"))))]
+        let console_focus = false;
+        let commands: Vec<&'static str> = if console_focus || ui.ctx().text_edit_focused() {
             Vec::new()
         } else {
             ui.input_mut(|i| shortcuts.iter().filter(|(m, _, id)| (m.command || m.ctrl || m.alt) && !id.starts_with("view.") && !id.starts_with("tool.")).filter_map(|(m, k, id)| i.consume_key(*m, *k).then_some(*id)).collect())

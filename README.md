@@ -1,14 +1,4 @@
 <p align="center">
-  <a href="https://getartcraft.com/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="docs/brand/artcraft-logo-white.svg">
-      <img alt="ArtCraft" src="docs/brand/artcraft-logo.svg" width="200">
-    </picture>
-  </a>
-</p>
-
-
-<p align="center">
   <img src="assets/app-icon/hicolor/256x256/apps/ai.storyteller.anicraft.png" width="128" height="128" alt="AniCraft icon: an engraved rabbit on a yellow tile">
 </p>
 
@@ -45,6 +35,8 @@
   <a href="https://getartcraft.com/apps">All Crafting Apps</a>
 </p>
 
+**Fork extensions and upstream collaboration:** [What this fork adds](#extensions-in-the-iqch-fork) | [Proposal for AniCraft maintainers](UPSTREAM_PROPOSAL.md) | [Engineering documentation](docs/iqch/README.md).
+
 <br>
 
 <p align="center">
@@ -61,6 +53,7 @@
   <a href="#made-in-anicraft">Made in AniCraft</a> ·
   <a href="#why-anicraft">Why AniCraft</a> ·
   <a href="#features">Features</a> ·
+  <a href="#extensions-in-the-iqch-fork">Fork extensions</a> ·
   <a href="#quick-start">Quick start</a> ·
   <a href="#status">Status</a> ·
   <a href="#downloads">Downloads</a> ·
@@ -150,6 +143,43 @@ The sample animation, exported as an animated GIF by AniCraft's own renderer fro
 * **Shortcut editor (`F1`)**: interactive keymap editor to customize, rebind or clear any tool or command shortcut.
 * **Command palette (`Ctrl+K`)**: quick fuzzy search and execution of all engine commands.
 * **Safety & recovery**: tiered confirmation for destructive actions, unsaved-changes guards, crash-recovery autosave, and non-overwriting untitled imports.
+
+## Extensions in the iqch fork
+
+This fork builds on the [upstream AniCraft project](https://github.com/storytold/anicraft)
+with extensions for connected animation and digital production workflows. The Features
+section above describes the upstream foundation; the following highlights the areas
+added or extended in this fork, rather than claiming every underlying capability as new.
+
+### Animation and production workflow
+
+* **External references**: link symbol libraries and scenes from other `.anicraft` documents, organize them by namespace, refresh or relink sources, and inspect referenced scenes in the Stage and Timeline without modifying the source. [Details](docs/iqch/external-references.md).
+* **Sequence Editor**: non-linear assembly of local and referenced scenes on multiple tracks, with overlapping clips, trimming, signed playback speed, retiming and opacity. [Details](docs/iqch/sequence-editor.md).
+* **Layer timing and scene duration**: independent scene length and Off / Hold / Continue modes before and after each layer's authored frame range. [Details](docs/iqch/layer-boundaries-and-scene-duration.md).
+* **Motion blur**: configurable shutter, exposure curve, temporal and subpixel sampling, stochastic sampling and reconstruction filters, with layer/folder settings and preview bypass. [Details](docs/iqch/layer-motion-blur-and-gpu-effects.md).
+* **Layer and folder effects**: ordered, reorderable and individually bypassable FX, with parameterized WGSL effect packages and embedded ComposeCraft graph execution, including OpenFX hosting. ComposeCraft serves as the external graph editor; AniCraft renders the saved graph locally. Typed per-instance Context, parameter bindings and AnimCurve splines support procedural animation driven by fractional frame time. [Details](docs/iqch/composecraft-context.md).
+
+### Pipeline integration and extensibility
+
+* **VectorCraft exchange**: transfer supported vector and raster artwork into AniCraft in update, copy or raw mode; refresh shared graphic symbols while retaining their animated instances, and transfer a top-level group as one symbol. [Details](docs/iqch/vectorcraft-exchange.md).
+* **Production metadata**: persistent scene and layer descriptions, independent Movie Explorer note editors, and JSON export/merge for production hand-offs. [Details](docs/iqch/scene-and-layer-descriptions.md).
+* **Embedded Python scripting**: optional CPython runtime, a dockable multi-tab script editor and output console, startup scripts, custom menus, PySide6 tools and asynchronous callbacks. The object API supports addressed document, scene, layer, keyframe and artwork operations, including Motion Blur and individual FX parameters, with native undo and revision checks. [Embedding](docs/iqch/python-embedding.md) · [Object API](docs/iqch/python-object-api.md).
+* **Extended Agent API / MCP**: builds on the existing upstream MCP interface with structured object reads and addressed edits, including inactive document tabs in live mode. Python and MCP share Engine operations and validation; headless MCP has its own document session. [Details](docs/iqch/agent-object-api.md).
+* **Shared Rust libraries**: [craft-nurbs](https://github.com/iqch/craft-nurbs) for reusable NURBS functionality and [craft-compositor](https://github.com/iqch/craft-compositor) for a common GUI-independent composition runtime. [Integration design](UPSTREAM_PROPOSAL.md#4-shared-libraries-and-integration-boundaries).
+
+### Upstream collaboration and verification
+
+These are experimental production-oriented extensions, not a separate claim of production readiness.
+The Windows merged baseline passed its release build and workspace tests; the later R74 embedded
+Python API passed **156/156 automated checks**. The R75 effects API, R76 structured MCP interface,
+and end-to-end compositor/GUI scenarios have separate outstanding integration checks.
+This overview describes the fork relative to its integrated upstream baseline, not a current
+commit-by-commit comparison with upstream main.
+
+**[Proposal for AniCraft maintainers](UPSTREAM_PROPOSAL.md)** ·
+[Engineering documentation](docs/iqch/README.md) ·
+[Verification and reproduction](docs/iqch/verification.md) ·
+[Cross-platform build and optional Python](docs/iqch/cross-platform-build.md)
 
 ## Quick start
 
@@ -352,7 +382,3 @@ Forks and modified versions must remove them.
 
 <sub>Adobe, Animate and Flash are trademarks or registered trademarks of Adobe Inc. in the United States and/or other countries. AniCraft is an independent, open-source project and is not affiliated with, sponsored by or endorsed by Adobe Inc.; these names are used only to describe the workflows and file formats it is compatible with.</sub>
 
-<p align="center">
-  <a href="https://getartcraft.com/"><img alt="ArtCraft" src="docs/brand/artcraft-mark.svg" width="28"></a><br>
-  <sub>Made by the <a href="https://getartcraft.com/">ArtCraft</a> team and community.</sub>
-</p>

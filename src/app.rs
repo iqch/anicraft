@@ -383,6 +383,8 @@ impl PolyStarOptions {
 
 pub struct App {
     #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) legacy_remote: crate::legacy_remote::Remote,
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) updates: crate::updates::Updates,
     /// The live control port, with `--control` (ADR 0104).
     #[cfg(not(target_arch = "wasm32"))]
@@ -413,11 +415,16 @@ pub struct App {
     pub convert: Option<crate::convert_symbol::ConvertDialog>,
     /// The Layer Properties dialog while it is open (ADR 0061).
     pub layer_props: Option<crate::layer_props::LayerPropsDialog>,
+    /// Floating, non-modal FX stack editor; follows the active local layer.
+    pub fx_panel: crate::fx_panel::FxPanel,
     /// Open the timeline's Frame View menu on the next frame (screenshots, the audit).
     pub tl_frame_view_open: bool,
     /// How far the timeline header's content overflowed its width last frame (points; ≤ 0: it
     /// fits). Checked by a test at the default window size.
     pub tl_header_spill: f32,
+    /// Temporary Timeline preview overrides. Exports and saved layer settings are unaffected.
+    pub preview_motion_blur: bool,
+    pub preview_fx: bool,
     /// Open this layer's colour popup on the next frame (screenshots, the audit).
     pub tl_color_open: Option<anicraft_engine::doc::LayerId>,
     pub convert_last: crate::convert_symbol::Last,
@@ -439,6 +446,9 @@ pub struct App {
     pub data_reimport: Option<anicraft_engine::doc::DataId>,
     pub show_about: bool,
     pub show_files: bool,
+    pub sequence_editor: crate::sequence_editor::SequenceEditor,
+    pub references_editor: crate::references_editor::ReferencesEditor,
+    pub reference_scene: Option<crate::reference_scene_view::ReferenceSceneView>,
     pub show_licenses: bool,
     pub shot: Option<Shot>,
     pub cursor_stage: Option<egui::Pos2>,
@@ -728,6 +738,16 @@ const SYSTEM_LOOK_EVERY: f64 = 4.0;
 /// How finished this version is, shown next to the version number (docs/release.md). English:
 /// translated where the interface shows it (`--version` prints it as is).
 pub const RELEASE_STAGE: &str = tr_noop!("early alpha");
+/// Internal revision, displayed only when explicitly enabled.
+pub const SOURCE_REVISION: &str = "AC-R76";
+pub fn displayed_revision() -> Option<&'static str> {
+    static SHOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    (*SHOW.get_or_init(|| std::env::var("ANICRAFT_SHOW_REVISION").is_ok_and(|value| value.trim().eq_ignore_ascii_case("ON")))).then_some(SOURCE_REVISION)
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub const COMPOSECRAFT_RUNTIME_REVISION: &str = composecraft_runtime::SOURCE_REVISION;
+#[cfg(target_arch = "wasm32")]
+pub const COMPOSECRAFT_RUNTIME_REVISION: &str = "not embedded"; // i18n-exempt: runtime revision identifier, also used in diagnostics
 
 /// View-state keys, as Animate users know them: `(keys, action)`.
 pub const VIEW_SHORTCUTS: &[(&str, &str)] = &[
@@ -768,7 +788,7 @@ pub const VIEW_SHORTCUTS: &[(&str, &str)] = &[
 ];
 
 /// View actions without a default key: they can be given one in the shortcut editor.
-pub const VIEW_UNBOUND: &[&str] = &["view.panel.align", "view.panel.layer_depth", "view.panel.motion_editor"];
+pub const VIEW_UNBOUND: &[&str] = &["view.panel.align", "view.panel.layer_depth", "view.panel.motion_editor", "view.panel.sequence_editor", "view.panel.python_console"];
 
 impl App {
     /// Show the last update's result once the native window begins drawing.
@@ -827,6 +847,8 @@ impl App {
         session.style.object_drawing = false;
         let mut app = App {
             #[cfg(not(target_arch = "wasm32"))]
+            legacy_remote: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
             updates: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             remote: None,
@@ -848,8 +870,11 @@ impl App {
             prompt: None,
             convert: None,
             layer_props: None,
+            fx_panel: Default::default(),
             tl_frame_view_open: false,
             tl_header_spill: 0.0,
+            preview_motion_blur: true,
+            preview_fx: true,
             tl_color_open: None,
             convert_last: Default::default(),
             shape_dialog: None,
@@ -863,6 +888,9 @@ impl App {
             shape_last: Default::default(),
             show_about: false,
             show_files: false,
+            sequence_editor: Default::default(),
+            references_editor: Default::default(),
+            reference_scene: None,
             show_licenses: false,
             shot: shot.map(|path| Shot { path, frames: 0, requested: false, image: None, width: None }),
             cursor_stage: None,
@@ -1104,6 +1132,9 @@ impl App {
                 }
                 if id == "view.hide_edges" {
                     self.status_ok(if self.s.aids.hide_edges { tr!("Selection edges hidden") } else { tr!("Selection edges shown") });
+                }
+                if crate::tabs::opens_document(id) {
+                    self.reference_scene = None;
                 }
                 Some(v)
             }
@@ -3514,6 +3545,12 @@ impl App {
     /// The single entry point for user-initiated commands: asks first when the engine says the
     /// command needs confirmation (ADR 0004), otherwise runs it.
     pub fn request(&mut self, id: &str, mut params: Value) {
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        if matches!(id, "file.new" | "file.new_sample" | "file.new_from_template") {
+            crate::python::trace_document(&format!("request.begin:{id}"));
+        }
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        crate::python::trace("request.before_confirmation");
         // A saved command from a file goes into the user's commands folder (ADR 0097).
         if id == "macro.import"
             && params.get("folder").is_none()
@@ -3542,7 +3579,11 @@ impl App {
             self.confirm = Some(dialogs::PendingConfirm { id: id.to_string(), params, conf: c, dont_ask: false });
             return;
         }
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        crate::python::trace("request.before_perform");
         self.perform(id, params);
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        crate::python::trace("request.after_perform");
     }
 
     /// Runs a command and reports the outcome; routine destructive edits say how to undo. A
@@ -3572,7 +3613,11 @@ impl App {
         let selected = self.s.selection.len();
         // A browser's autosaved copy opens as a file (ADR 0036): it is a restore all the same.
         let restored = autosave::restored_session(id, &params);
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        crate::python::trace("perform.before_engine_run");
         let v = self.run(id, params)?;
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        crate::python::trace("perform.after_engine_run");
         if let Some(session) = restored {
             self.view.fit = true;
             self.frame_sel = None;
@@ -3583,7 +3628,11 @@ impl App {
             self.status_ok(tr!("Restored “{name}”. It isn't saved yet: Save to keep it.", name = name));
             return Some(v);
         }
-        self.announce(id, &v, selected);
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        crate::python::trace("perform.before_announce");
+        anicraft_engine::access::unconfined(|| self.announce(id, &v, selected));
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        crate::python::trace("perform.after_announce");
         Some(v)
     }
 
@@ -3592,8 +3641,13 @@ impl App {
     pub(crate) fn announce(&mut self, id: &str, v: &Value, selected: usize) {
         match id {
             "file.new" | "file.new_sample" | "file.new_from_template" | "file.open" | "file.open_recent" => {
+                crate::movie_explorer::reset_editors(self);
                 // The document is here: the start screen has done its job (ADR 0059).
+                #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+                crate::python::trace("announce.before_start_none");
                 self.start = None;
+                #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+                crate::python::trace("announce.after_start_none");
                 if !id.starts_with("file.new")
                     && let Some(path) = self.s.path.clone().or_else(|| v["imported"].as_str().map(PathBuf::from))
                 {
@@ -3602,6 +3656,8 @@ impl App {
                 self.view.fit = true;
                 self.library_sel = crate::library::first_item(&self.s.doc);
                 self.decode_sounds();
+                #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+                crate::python::trace("announce.after_decode_sounds");
                 match v.get("report").and_then(Value::as_str) {
                     // An imported file: say what came across and what didn't, and that saving
                     // makes a new .anicraft document.
@@ -4316,6 +4372,12 @@ impl App {
         if self.modal_open() || self.key_capture.is_some() {
             return;
         }
+        // The script editor and the read-only transcript own their text shortcuts.
+        // In particular, don't turn clipboard events into document commands.
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        if crate::python::console_has_keyboard(ctx) {
+            return;
+        }
         // Alt+letter opens a menu (ADR 0064), before the tool letters: egui would match those
         // with Alt held too.
         let alt_bound = |k: Key| self.shortcuts.iter().any(|(m, key, _)| *key == k && m.alt && !m.ctrl && !m.command && !m.shift);
@@ -4565,7 +4627,10 @@ impl App {
     }
 
     fn update_title(&mut self, ctx: &egui::Context) {
-        let title = crate::tabs::window_title(self);
+        let mut title = crate::tabs::window_title(self);
+        if let Some(revision) = displayed_revision() {
+            title = format!("{title} [{revision} / {COMPOSECRAFT_RUNTIME_REVISION}]"); // i18n-exempt: product and revision identifiers
+        }
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -4627,6 +4692,10 @@ impl App {
             } else {
                 ui.label(tr!("Version {version} · {stage}", version = env!("ANICRAFT_BUILT_VERSION"), stage = crate::i18n::t(RELEASE_STAGE)));
             }
+            if let Some(revision) = displayed_revision() {
+                ui.label(tr!("Revision: {revision}", revision = revision));
+            }
+            ui.label(format!("ComposeCraft: {COMPOSECRAFT_RUNTIME_REVISION}")); // i18n-exempt: technical build identity
             ui.label(tr!("Open-source 2D vector animation studio, written in Rust."));
             ui.label(trn!("{n} engine command — all available headless via anicraft-cli.", "{n} engine commands — all available headless via anicraft-cli.", commands().len()));
             ui.colored_label(T.text_dim, "MIT OR Apache-2.0"); // i18n-exempt: licence identifiers
@@ -4823,34 +4892,65 @@ impl eframe::App for App {
     /// A clean exit (saved, or the user chose Don't Save) removes this session's recovery
     /// copy; otherwise the work is written once more and offered at the next start.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // The Test Movie window's place, for next time (ADR 0062).
-        crate::test_movie::remember_place(self);
-        // And the floating panels' windows (ADR 0075).
-        crate::dock_ui::remember(self);
-        // Every open document (ADR 0112): unsaved work nobody decided about is kept for the
-        // next start.
-        let clean = self.allow_close || self.shot.is_some();
-        crate::tabs::finish_all(self, clean);
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        crate::python::console_finish();
         #[cfg(not(target_arch = "wasm32"))]
-        if crate::platform::stable_services_allowed() {
-            self.updates.finish();
+        {
+            crate::freeze_diag::mark(crate::freeze_diag::Phase::ExitBegin);
+            self.legacy_remote.stop();
+            crate::remote::finish(self);
+        }
+        // The Test Movie window's place, for next time (ADR 0062).
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            let _trace = anicraft_render::lifecycle_trace::span("shutdown.remember_windows");
+            crate::test_movie::remember_place(self);
+            crate::dock_ui::remember(self);
+        }
+        let clean = self.allow_close || self.shot.is_some();
+        {
+            #[cfg(not(target_arch = "wasm32"))]
+            let _trace = anicraft_render::lifecycle_trace::span("shutdown.recovery");
+            crate::tabs::finish_all(self, clean);
         }
         #[cfg(not(target_arch = "wasm32"))]
-        crate::remote::finish(self);
-        // Last, and once: macOS has no code path after `run_native`, so a clean quit is finished
-        // here. Elsewhere `main`'s return path calls the same hook, which by then is a no-op.
-        #[cfg(not(target_arch = "wasm32"))]
-        if let Some(hook) = self.at_exit.take() {
-            hook();
+        {
+            self.fx_panel.shutdown_editors();
+            {
+                let _trace = anicraft_render::lifecycle_trace::span("shutdown.stage_service");
+                drop(self.stage_cache.service.take());
+            }
+            if crate::platform::stable_services_allowed() {
+                self.updates.finish();
+            }
+            if let Some(hook) = self.at_exit.take() {
+                hook();
+            }
+            crate::freeze_diag::mark(crate::freeze_diag::Phase::ExitCallbackDone);
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(all(windows, feature = "python"))]
+        if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
+            let frame = &*frame;
+            return crate::win_tool_windows::with_root_frame(frame, || self.ui_with_frame(ui, frame));
+        }
+        self.ui_with_frame(ui, frame);
+    }
+}
+
+impl App {
+    fn ui_with_frame(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         // Stage work on the window's device is submitted only while this frame runs (ADR 0105).
         let _in_frame = crate::gpu_stage::in_frame(ui.ctx());
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_file_dialog();
         self.frame(ui);
+        #[cfg(all(windows, feature = "python"))]
+        if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
+            crate::win_tool_windows::root_dialog(self.modal_open() || self.key_capture.is_some() || self.recovery.show);
+        }
         // A few frames drawn: the window started (#207).
         crate::startup::frame();
         #[cfg(not(target_arch = "wasm32"))]
@@ -4903,6 +5003,13 @@ impl App {
             let safe = crate::updates::safe_to_install(self);
             if self.updates.show(&ctx, safe) {
                 return;
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            crate::freeze_diag::mark(crate::freeze_diag::Phase::FrameBegin);
+            if ctx.input(|i| i.viewport().close_requested()) {
+                anicraft_render::lifecycle_trace::event("ui.close_requested");
             }
         }
         self.handle_screenshot(&ctx);
@@ -4961,6 +5068,34 @@ impl App {
         crate::warp_tool::upkeep(self);
         // An open button shows its hit area over its other states, in the theme's colour (ADR 0057).
         self.s.hit_area = Some(theme::hit_area());
+        #[cfg(not(target_arch = "wasm32"))]
+        let imported_from_bridge = {
+            let mut remote = std::mem::take(&mut self.legacy_remote);
+            let imported = if crate::remote::person_is_dragging(self, &ctx) {
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                false
+            } else { remote.poll(self) };
+            crate::freeze_diag::mark(crate::freeze_diag::Phase::RemoteDone);
+            self.legacy_remote = remote;
+            imported
+        };
+        #[cfg(all(not(feature = "python"), not(target_arch = "wasm32")))]
+        let _ = imported_from_bridge;
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        {
+            crate::python::console_autosave(&ctx);
+            // Defer Python/Qt processing after an SVG or bitmap bridge import.
+            if imported_from_bridge {
+                crate::python::trace("frame.python_tick.deferred_after_bridge_import");
+                ctx.request_repaint();
+            } else {
+                crate::freeze_diag::mark(crate::freeze_diag::Phase::PythonBegin);
+                crate::python::trace("frame.before_python_tick");
+                if crate::python::tick(self) { ctx.request_repaint_after(std::time::Duration::from_millis(16)); }
+                crate::python::trace("frame.after_python_tick");
+                crate::freeze_diag::mark(crate::freeze_diag::Phase::PythonDone);
+            }
+        }
         let volume = self.playback_volume();
         self.sound.set_volume(volume);
         self.tick_playback(&ctx);
@@ -4979,11 +5114,29 @@ impl App {
         if self.start.is_some() {
             // The start screen takes the workspace's place (ADR 0059); the menus stay.
             egui::Panel::bottom("status_bar").exact_size(28.0).frame(bar(T.chrome)).show(ui, |ui| panels::status_bar(self, ui));
+            #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+            crate::python::trace("frame.start_screen.before");
             egui::CentralPanel::default().frame(egui::Frame::NONE.fill(T.pasteboard)).show(ui, |ui| crate::start::show(self, ui));
+            #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+            crate::python::trace("frame.start_screen.after");
         } else {
+            #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+            crate::python::trace("frame.workspace.before");
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::freeze_diag::mark(crate::freeze_diag::Phase::WorkspaceBegin);
             self.workspace(ui);
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::freeze_diag::mark(crate::freeze_diag::Phase::WorkspaceDone);
+            #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+            crate::python::trace("frame.workspace.after");
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::freeze_diag::mark(crate::freeze_diag::Phase::WindowsBegin);
         self.windows(&ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::freeze_diag::mark(crate::freeze_diag::Phase::FrameDone);
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        crate::python::trace_frame_done();
     }
 
     /// The editor's panels (ADR 0075): the edit bar and status bar, then the tools, the docks
@@ -4996,7 +5149,11 @@ impl App {
         self.view.sync_display_scale(ui.ctx().pixels_per_point());
         egui::Panel::top("edit_bar").exact_size(theme::TARGET + 8.0).frame(bar(T.panel)).show(ui, |ui| panels::edit_bar(self, ui));
         egui::Panel::bottom("status_bar").exact_size(28.0).frame(bar(T.chrome)).show(ui, |ui| panels::status_bar(self, ui));
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        crate::python::trace("workspace.before_dock");
         crate::dock_ui::workspace(self, ui);
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        crate::python::trace("workspace.after_dock");
     }
 
     /// Dialogs and floating windows, the close guard and the end-of-frame upkeep.
@@ -5011,6 +5168,11 @@ impl App {
         crate::aids_dialog::window(self, &ctx);
         crate::templates::save_window(self, &ctx);
         crate::layer_props::window(self, &ctx);
+        crate::fx_panel::poll(self, &ctx);
+        crate::fx_panel::show(self, &ctx);
+        crate::fx_panel::show_diagnostics(self, &ctx);
+        crate::movie_explorer::editor_windows(self, &ctx);
+        crate::references_editor::show(self, &ctx);
         self.about_window(&ctx);
         dialogs::show_all(self, &ctx);
         autosave::window(self, &ctx);

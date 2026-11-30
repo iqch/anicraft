@@ -299,6 +299,26 @@ mod imp {
         fn rasterizer(self: Arc<Self>) -> Rasterizer;
     }
 
+    fn collect_layer_fx(doc: &anicraft_engine::doc::Document) -> Vec<anicraft_gpu::LayerFxStack> {
+        fn push_timeline(out: &mut Vec<anicraft_gpu::LayerFxStack>, tl: &anicraft_engine::doc::Timeline) {
+            for layer in &tl.layers {
+                if matches!(layer.kind, anicraft_engine::doc::LayerKind::Normal | anicraft_engine::doc::LayerKind::Armature)
+                    && layer.fx_stack.iter().any(|fx| fx.enabled)
+                {
+                    out.push(anicraft_gpu::LayerFxStack { layer: layer.id, fx: layer.fx_stack.clone() });
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for scene in &doc.scenes {
+            push_timeline(&mut out, &scene.timeline);
+        }
+        for symbol in &doc.library {
+            push_timeline(&mut out, &symbol.timeline);
+        }
+        out
+    }
+
     impl StageDevice for GpuRenderer {
         fn adapter(&self) -> String {
             self.adapter.clone()
@@ -319,17 +339,23 @@ mod imp {
                 e => e.to_string(),
             };
             if g.shared {
-                Arc::new(move |dl, view| match g.render_texture(dl, view) {
-                    Ok(t) => {
-                        let (width, height, stats) = (t.width, t.height, t.stats);
-                        Ok((Raster::Native { image: Arc::new(t), width, height }, stats))
+                Arc::new(move |job, dl, view| {
+                    let layer_fx = if job.preview_fx { collect_layer_fx(&job.doc) } else { Vec::new() };
+                    match g.render_texture_with_layer_fx_document(dl, view, &layer_fx, &job.doc) {
+                        Ok(t) => {
+                            let (width, height, stats) = (t.width, t.height, t.stats);
+                            Ok((Raster::Native { image: Arc::new(t), width, height }, stats))
+                        }
+                        Err(e) => Err(why(e)),
                     }
-                    Err(e) => Err(why(e)),
                 })
             } else {
-                Arc::new(move |dl, view| match g.render(dl, view, Output::Premul8) {
-                    Ok(f) => Ok((Raster::Premul8(f.premul8), f.stats)),
-                    Err(e) => Err(why(e)),
+                Arc::new(move |job, dl, view| {
+                    let layer_fx = if job.preview_fx { collect_layer_fx(&job.doc) } else { Vec::new() };
+                    match g.render_with_layer_fx_document(dl, view, Output::Premul8, &layer_fx, &job.doc) {
+                        Ok(f) => Ok((Raster::Premul8(f.premul8), f.stats)),
+                        Err(e) => Err(why(e)),
+                    }
                 })
             }
         }
@@ -545,7 +571,7 @@ mod imp {
                 }
             }
             fn rasterizer(self: Arc<Self>) -> Rasterizer {
-                Arc::new(move |dl, view| {
+                Arc::new(move |_, dl, view| {
                     if let Some(e) = self.broken() {
                         return Err(format!("GPU error: {e}"));
                     }

@@ -136,7 +136,7 @@ fn filtered_scratch_counts_the_extra_allocations_for_higher_filter_quality() {
     shadow.set_param(FilterParam::Quality, 1.0);
     job.layers.push(LayerJob {
         at: 0, job: Box::new(Job { binned: bin(), layers: vec![] }), view: v,
-        ops: vec![anicraft_render::filters::resolve(&shadow, 1.0)],
+        ops: vec![anicraft_render::filters::resolve(&shadow, 1.0)], fx: vec![],
     });
     let low_quality = cost(&job);
     shadow.set_param(FilterParam::Quality, 3.0);
@@ -655,7 +655,7 @@ fn nine_slice_sample() -> anicraft_doc::Document {
     let mut l = Layer::new(LayerId(3), "art");
     l.keyframes = vec![std::sync::Arc::new(k)];
     d.library.push(std::sync::Arc::new(Symbol { id: SymbolId(4), name: "Panel".into(), kind: SymbolKind::MovieClip, linkage: None, scale_grid_kept: None, scale_grid: Some(ScaleGrid { left: 8.0, right: 52.0, top: 8.0, bottom: 22.0 }), timeline: Timeline { layers: vec![std::sync::Arc::new(l)] } }));
-    let inst = |id, xf| el(id, xf, ElementKind::Symbol { symbol: SymbolId(4), loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new(), pivot: None });
+    let inst = |id, xf| el(id, xf, ElementKind::Symbol { symbol: SymbolId(4), loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: Vec::new(), events: Vec::new(), pivot: None, playback: Default::default() });
     let mut k = Keyframe::new(0, 1);
     k.elements.push(inst(5, Affine::translate(10.0, 10.0).mul(&Affine::scale(4.5, 1.2))));
     k.elements.push(inst(6, Affine::translate(30.0, 70.0).mul(&Affine::scale(2.0, 3.5))));
@@ -816,6 +816,7 @@ fn degenerate_geometry_bins_without_trouble() {
         clip,
         group,
         layer: None,
+        root_layer: LayerId(1),
         hairline: false,
     };
     // A fill naming a layer that isn't there draws nothing.
@@ -1157,7 +1158,7 @@ fn failed_filtered_renders_keep_uploads_charged_until_the_queue_fence() {
         let mut dl = list(items.clone());
         dl.items.push(bitmap_item(Path::rect(52.0, 6.0, 10.0, 10.0), &oversized, true, Affine::IDENTITY));
         dl.groups.push(filtered_group(vec![anicraft_doc::Filter::Blur { blur_x: 4.0, blur_y: 4.0, quality: 1 }]));
-        let (mut job, _, _, _) = g.prepare(&dl, &view, Binning::Cpu).unwrap();
+        let (mut job, _, _, _) = g.prepare(&dl, &view, Binning::Cpu, &[]).unwrap();
         let [child] = job.layers.as_mut_slice() else { panic!("expected one filtered child") };
 
         let (cached, _) = g.cached_images();
@@ -1168,17 +1169,17 @@ fn failed_filtered_renders_keep_uploads_charged_until_the_queue_fence() {
             for item in &mut items {
                 item.group = None;
             }
-            *child.job = g.prepare(&list(items), &child.view, binning).unwrap().0;
+            *child.job = g.prepare(&list(items), &child.view, binning, &[]).unwrap().0;
             let binned = &child.job.binned;
             let plan = binned.gpu.as_ref().expect("the filtered child must have a GPU binning plan");
             assert!(!plan.headers.is_empty() && !binned.op_heads.is_empty(), "the child must upload both index ranges");
             let mut cost = Cost::default();
             job.cost(&mut cost);
-            g.run_readback(&job, &view, Output::Premul8, cost.filtered_scratch()).map(|_| ())
+            g.run_readback(&job, &view, Output::Premul8, cost.filtered_scratch(), None).map(|_| ())
         } else if texture {
-            g.render_texture_with(&dl, &view, binning).map(|_| ())
+            g.render_texture_with(&dl, &view, binning, &[]).map(|_| ())
         } else {
-            g.render_with(&dl, &view, Output::Premul8, binning).map(|_| ())
+            g.render_with(&dl, &view, Output::Premul8, binning, &[]).map(|_| ())
         };
         assert!(matches!(result, Err(GpuError::NeedsFull(NeedsFull::Bitmaps))), "{result:?}");
         assert_eq!(g.cached_images().0, cached + 1, "the child's bitmap must be uploaded before recording fails");
@@ -1472,17 +1473,17 @@ fn gpu_binned_frames_match_the_oracle() {
     // Where the GPU stage runs (lavapipe in CI included), its binning must too.
     assert_eq!(g.gpu_binning_off(), None);
     for (name, dl, v) in gpu_binned_scenes() {
-        let f = g.render_with(&dl, &v, Output::Premul8, Binning::Gpu).unwrap();
+        let f = g.render_with(&dl, &v, Output::Premul8, Binning::Gpu, &[]).unwrap();
         assert!(f.gpu_binned, "{name}");
         let (oracle, _) = render(&dl, &v).unwrap();
         let d = compare_premul8(&f.premul8, &oracle.to_premul_rgba8()).unwrap();
         assert!(d.mean <= MEAN_TARGET / 16.0 && d.max <= 2, "{name}: {d:?}");
-        let t = g.render_texture_with(&dl, &v, Binning::Gpu).unwrap();
+        let t = g.render_texture_with(&dl, &v, Binning::Gpu, &[]).unwrap();
         assert!(t.gpu_binned && g.read_texture(&t).unwrap() == f.premul8, "{name}: the texture holds the read-back bytes");
     }
     // Masks and groups stay on the CPU's binning, and still draw right.
     for (name, dl, v) in composited_scenes() {
-        let f = g.render_with(&dl, &v, Output::Premul8, Binning::Gpu).unwrap();
+        let f = g.render_with(&dl, &v, Output::Premul8, Binning::Gpu, &[]).unwrap();
         let uses = |dl: &DisplayList| dl.items.iter().any(|i| i.clip.is_some() || i.group.is_some());
         assert_eq!(f.gpu_binned, !uses(&dl), "{name}: binned on the GPU {}", f.gpu_binned);
         let (oracle, _) = render(&dl, &v).unwrap();

@@ -3,7 +3,8 @@
 //! The stage is drawn from **tiles** (ADR 0007): fixed-size pieces of the stage at a zoom level,
 //! each a [`FrameJob`]. The UI asks for the tiles it needs as one **batch**. The worker takes the
 //! whole batch, evaluates the scene **once per (state, frame, onion)** (the job's `scene`), and
-//! renders the tiles in parallel. Newer batches replace older pending ones (latest wins), so a
+//! renders ordinary tiles in parallel. Embedded FX use a shared ROI pool and small groups of
+//! presentations of one native Stage raster. Newer batches replace older pending ones, so a
 //! drag or a fast pan never builds a backlog. Jobs carry a `Document` clone, which is O(layers)
 //! thanks to structural sharing. Keys hash the document *state id*, so undoing back to a state
 //! already rendered is a cache hit.
@@ -33,11 +34,13 @@ use crate::editing::Front;
 use crate::history::StateId;
 use crate::onion::OnionSkin;
 use anicraft_doc::{DisplayList, Document, evaluate_scene, evaluate_scene_camera};
-use anicraft_render::{RenderStats, View, render};
+use anicraft_render::{Pixmap, RenderStats, View, render};
+use anicraft_geom::{Affine, Vec2};
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 use web_time::Instant;
 
@@ -59,6 +62,9 @@ pub struct FrameJob {
     /// Seen through the scene's camera (View › Preview Through Camera, ADR 0027): what the
     /// movie shows, rather than the stage as edited.
     pub camera: bool,
+    /// View-only global bypass controls; do not affect export or Document.
+    pub preview_motion_blur: bool,
+    pub preview_fx: bool,
     /// A symbol open in place, in front of the picture (ADR 0045): onion skin composes its own
     /// frames (ADR 0051). Set with [`FrameJob::inside`].
     pub front: Option<Arc<Front>>,
@@ -68,6 +74,27 @@ pub struct FrameJob {
 }
 
 impl FrameJob {
+    /// Embedded graphs already split their native raster into CORE-R18 ROI bands.
+    pub fn uses_composecraft_fx(&self) -> bool {
+        let (scene, _) = self.doc.locate(self.frame);
+        self.preview_fx && anicraft_render::scene_uses_composecraft_fx(&self.doc, scene)
+    }
+
+    pub fn preview_effects(mut self, motion_blur: bool, fx: bool) -> FrameJob {
+        if !motion_blur || !fx {
+            let mix = |k: u64| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (k, "preview_effects", motion_blur, fx).hash(&mut h);
+                h.finish()
+            };
+            self.key = mix(self.key);
+            self.scene = mix(self.scene);
+        }
+        self.preview_motion_blur = motion_blur;
+        self.preview_fx = fx;
+        self
+    }
+
     /// The same job with the reference videos' pictures `frames` under the artwork, keyed
     /// apart by which pictures they are.
     pub fn with_reference(mut self, frames: Option<Arc<Vec<crate::video::RefFrame>>>) -> FrameJob {
@@ -131,6 +158,9 @@ impl FrameJob {
         };
         if let Some(frames) = &self.reference {
             crate::video::fill(&mut dl, frames);
+        }
+        if !self.preview_fx {
+            for group in &mut dl.groups { group.filters = Arc::from(Vec::new()); }
         }
         dl
     }
@@ -218,7 +248,7 @@ pub enum Raster {
 
 /// Draws a display list in place of the CPU oracle, or says why it can't (then the oracle
 /// draws it).
-pub type Rasterizer = Arc<dyn Fn(&DisplayList, &View) -> Result<(Raster, RenderStats), String> + Send + Sync>;
+pub type Rasterizer = Arc<dyn Fn(&FrameJob, &DisplayList, &View) -> Result<(Raster, RenderStats), String> + Send + Sync>;
 
 /// What onion settings add to a key: nothing when they show nothing.
 fn onion_key(onion: Option<&OnionSkin>) -> u64 {
@@ -264,7 +294,7 @@ pub fn frame_key(state: StateId, frame: u32, view: &View, onion: Option<&OnionSk
 /// A job whose `scene` is derived from the same inputs as its key.
 pub fn make_job(state: StateId, doc: &Document, frame: u32, view: View, onion: Option<&OnionSkin>) -> FrameJob {
     let onion = onion.filter(|o| o.shows()).copied();
-    FrameJob { key: frame_key(state, frame, &view, onion.as_ref()), raster: 0, set: set_key(state, &view), scene: scene_key(state, frame, onion.as_ref()), doc: doc.clone(), frame, view, onion, camera: false, front: None, reference: None }
+    FrameJob { key: frame_key(state, frame, &view, onion.as_ref()), raster: 0, set: set_key(state, &view), scene: scene_key(state, frame, onion.as_ref()), doc: doc.clone(), frame, view, onion, camera: false, front: None, reference: None, preview_motion_blur: true, preview_fx: true }
 }
 
 /// A job for rasterizer `raster` (from [`RenderService::raster_id`]; 0 is the CPU oracle, and
@@ -297,18 +327,206 @@ pub fn render_job_with(job: &FrameJob, dl: &DisplayList) -> FrameImage {
     render_job_by(job, dl, None)
 }
 
+/// An invalid embedded composition must never hide unrelated Stage artwork.
+/// This recovery is preview-only: export keeps the strict error contract and
+/// never silently substitutes an unfiltered image.
+fn unfiltered_stage_after_composition_error(job: &FrameJob, dl: &DisplayList, started: &Instant, reason: &str) -> FrameImage {
+    let fallback = Some(format!("ComposeCraft FX error: {reason}; showing the unfiltered Stage"));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(dl, &job.view)));
+    let (rgba_premul, stats, error) = match result {
+        Ok(Ok((pm, stats))) => (pm.to_premul_rgba8(), stats, None),
+        Ok(Err(error)) => (Vec::new(), RenderStats::default(), Some(format!("ComposeCraft FX error: {reason}; unfiltered Stage also failed: {error}"))),
+        Err(_) => (Vec::new(), RenderStats::default(), Some(format!("ComposeCraft FX error: {reason}; unfiltered Stage renderer panicked"))),
+    };
+    let (width, height) = if error.is_none() { (job.view.width, job.view.height) } else { (0, 0) };
+    FrameImage { key: job.key, set: job.set, frame: job.frame, width, height, rgba_premul, native: None,
+        ms: started.elapsed().as_secs_f32() * 1000.0, stats, error, gpu: false, fallback }
+}
+
+// ComposeCraft is a full-image graph: its Reader, Crop, Pan, Merge and OFX operations
+// use pixel coordinates in the source image, NOT the current Stage tile. Rendering
+// those operations into the screen's 64/128px tile at the current zoom changes
+// the effective source resolution and makes discontinuities at tile boundaries.
+// Keep a bounded cache of the composited *full Stage at native (1:1) resolution*
+// and only resample that completed picture into Stage tiles for presentation.
+// Movie export continues to render at its explicitly requested output resolution.
+const FIXED_FX_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+struct FixedFxStage {
+    scene_key: u64,
+    frame: u32,
+    camera: bool,
+    temporal: bool,
+    doc: Document,
+    pixels: Arc<Pixmap>,
+}
+
+fn fixed_fx_stage_cache() -> &'static Mutex<VecDeque<FixedFxStage>> {
+    static CACHE: OnceLock<Mutex<VecDeque<FixedFxStage>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn full_stage_for_fx(job: &FrameJob, display: &DisplayList, temporal: bool) -> Result<Arc<Pixmap>, String> {
+    let matches = |entry: &FixedFxStage| entry.scene_key == job.scene && entry.frame == job.frame && entry.camera == job.camera && entry.temporal == temporal && entry.doc == job.doc;
+    {
+        let mut cache = fixed_fx_stage_cache().lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = cache.iter().position(&matches)
+            && let Some(entry) = cache.remove(index) {
+            let pixels = Arc::clone(&entry.pixels);
+            cache.push_back(entry);
+            return Ok(pixels);
+        }
+    }
+    let full_view = View {
+        transform: Affine::IDENTITY,
+        width: job.doc.stage.width.max(1),
+        height: job.doc.stage.height.max(1),
+        background: None,
+    };
+    // Never hold the cache lock across nested Rayon work or foreign OFX calls.
+    // FX tiles are scheduled serially within a batch; separate callers may miss
+    // concurrently. Prefer a duplicate computation over blocking a Rayon worker.
+    #[cfg(not(target_arch = "wasm32"))]
+    let _trace = anicraft_render::lifecycle_trace::span("fx.stage.cache_miss");
+    let full = if temporal {
+        anicraft_render::motion_blur::render_view_motion_blur_with_filters(&job.doc, job.frame, &full_view, job.camera, job.preview_fx)
+    } else {
+        anicraft_render::render_stage_with_layer_fx(&job.doc, job.frame, display, &full_view).map(|(pixels, _)| pixels)
+    }.map_err(|error| format!("fixed-resolution Stage FX render: {error}"))?;
+    let pixels = Arc::new(full);
+    let mut cache = fixed_fx_stage_cache().lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(index) = cache.iter().position(&matches)
+        && let Some(entry) = cache.remove(index) {
+            let existing = Arc::clone(&entry.pixels);
+            cache.push_back(entry);
+            return Ok(existing);
+        }
+    cache.push_back(FixedFxStage {
+        scene_key: job.scene, frame: job.frame, camera: job.camera,
+        temporal, doc: job.doc.clone(), pixels: Arc::clone(&pixels),
+    });
+    let mut bytes: usize = cache.iter().map(|entry| entry.pixels.data.len().saturating_mul(std::mem::size_of::<[f32; 4]>())).sum();
+    while bytes > FIXED_FX_CACHE_BYTES && cache.len() > 1 {
+        if let Some(old) = cache.pop_front() {
+            bytes = bytes.saturating_sub(old.pixels.data.len().saturating_mul(std::mem::size_of::<[f32; 4]>()));
+        }
+    }
+    Ok(pixels)
+}
+
+fn sample_fixed_fx(stage: &Pixmap, point: Vec2) -> [f32; 4] {
+    if stage.width == 0 || stage.height == 0 || !point.x.is_finite() || !point.y.is_finite()
+        || point.x < 0.0 || point.y < 0.0 || point.x >= stage.width as f32 || point.y >= stage.height as f32 {
+        return [0.0; 4];
+    }
+    // Native pixel cells define the support of the completed Stage raster.
+    // Do not let the presentation filter resurrect pixels in transparent cells
+    // (e.g. the first pixel immediately outside a hard ComposeCraft Crop).
+    // Keep bilinear premultiplied filtering inside that support.
+    let cell_x = point.x.floor() as usize;
+    let cell_y = point.y.floor() as usize;
+    if stage.data[cell_y * stage.width as usize + cell_x][3] <= 0.0 {
+        return [0.0; 4];
+    }
+    // Pixel centres in Stage space are (x + 0.5, y + 0.5). Interpolate
+    // premultiplied RGBA; interpolating straight-alpha colours causes halos.
+    let sx = (point.x - 0.5).clamp(0.0, stage.width.saturating_sub(1) as f32);
+    let sy = (point.y - 0.5).clamp(0.0, stage.height.saturating_sub(1) as f32);
+    let x0 = sx.floor() as usize;
+    let y0 = sy.floor() as usize;
+    let x1 = (x0 + 1).min(stage.width as usize - 1);
+    let y1 = (y0 + 1).min(stage.height as usize - 1);
+    let (tx, ty) = (sx - x0 as f32, sy - y0 as f32);
+    let w = stage.width as usize;
+    let (a, b, c, d) = (stage.data[y0 * w + x0], stage.data[y0 * w + x1], stage.data[y1 * w + x0], stage.data[y1 * w + x1]);
+    let mut sample = [0.0; 4];
+    for channel in 0..4 {
+        sample[channel] = (a[channel] * (1.0 - tx) + b[channel] * tx) * (1.0 - ty)
+            + (c[channel] * (1.0 - tx) + d[channel] * tx) * ty;
+    }
+    sample
+}
+
+fn present_fixed_fx_stage(stage: &Pixmap, view: &View) -> Result<Pixmap, String> {
+    let inverse = view.transform.inverse().ok_or_else(|| "Stage view transform is not invertible".to_owned())?;
+    let mut presented = Pixmap::new(view.width, view.height).map_err(|error| error.to_string())?;
+    if let Some(background) = view.background { presented.fill(background); }
+    if view.width == 0 { return Ok(presented); }
+    presented.data.par_chunks_mut(view.width as usize).enumerate().for_each(|(y, row)| {
+        for (x, target) in row.iter_mut().enumerate() {
+            let stage_point = inverse.apply(Vec2::new(x as f32 + 0.5, y as f32 + 0.5));
+            let source = sample_fixed_fx(stage, stage_point);
+            if source[3] <= 0.0 { continue; }
+            let remain = 1.0 - source[3].clamp(0.0, 1.0);
+            for channel in 0..4 { target[channel] = (source[channel] + target[channel] * remain).clamp(0.0, 1.0); }
+        }
+    });
+    Ok(presented)
+}
+
 /// Renders a job with `raster` when given (falling back to the oracle for what it hands back).
 fn render_job_by(job: &FrameJob, dl: &DisplayList, raster: Option<&Rasterizer>) -> FrameImage {
     let t0 = Instant::now();
-    let mut fallback = None;
-    if let Some(r) = raster {
+    // A blurred Stage tile requires temporal evaluation, not just the sharp display list.
+    // Bypass the GPU rasterizer for this tile until it supports temporal compositing.
+    let (scene, _) = job.doc.locate(job.frame);
+    let composition_fx = job.uses_composecraft_fx();
+    let blurred = job.preview_motion_blur && job.front.is_none() && job.onion.is_none() && job.doc.timeline(scene).layers.iter().any(|layer| {
+        layer.visible && matches!(layer.kind, anicraft_doc::LayerKind::Normal | anicraft_doc::LayerKind::Armature | anicraft_doc::LayerKind::Folder)
+            && layer.motion_blur.enabled && layer.motion_blur.valid() && layer.motion_blur.shutter > 0.0
+    });
+    if composition_fx && job.front.is_none() && job.onion.is_none() {
+        // The source pixels of every ComposeCraft graph stay at native Stage
+        // resolution even if the user zooms, pans, or crosses a tile boundary.
+        let fixed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let full = full_stage_for_fx(job, dl, blurred)?;
+            present_fixed_fx_stage(&full, &job.view)
+        }));
+        return match fixed {
+            Ok(Ok(tile)) => FrameImage {
+                key: job.key, set: job.set, frame: job.frame, width: job.view.width, height: job.view.height,
+                rgba_premul: tile.to_premul_rgba8(), native: None, ms: t0.elapsed().as_secs_f32() * 1000.0,
+                stats: RenderStats::default(), error: None, gpu: false,
+                fallback: Some("ComposeCraft FX: fixed-resolution Stage raster (independent of zoom)".into()),
+            },
+            Ok(Err(error)) => unfiltered_stage_after_composition_error(job, dl, &t0, &error),
+            Err(_) => unfiltered_stage_after_composition_error(job, dl, &t0, "the fixed-resolution FX renderer panicked"),
+        };
+    }
+    if blurred {
+        let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            anicraft_render::motion_blur::render_view_motion_blur_with_filters(&job.doc, job.frame, &job.view, job.camera, job.preview_fx)
+        }));
+        // In Stage only, retain the geometry if an embedded composition fails
+        // during temporal sampling; export still propagates the real error.
+        if let Ok(Err(anicraft_render::RenderError::Composition(reason))) = &out {
+            return unfiltered_stage_after_composition_error(job, dl, &t0, reason);
+        }
+        if out.is_err() && composition_fx {
+            return unfiltered_stage_after_composition_error(job, dl, &t0, "the temporal compositor panicked while an embedded FX was enabled");
+        }
+        let (rgba_premul, error) = match out {
+            Ok(Ok(pm)) => (pm.to_premul_rgba8(), None),
+            Ok(Err(e)) => (Vec::new(), Some(e.to_string())),
+            Err(_) => (Vec::new(), Some("the temporal renderer failed on this frame".to_string())),
+        };
+        let (width, height) = if error.is_none() { (job.view.width, job.view.height) } else { (0, 0) };
+        return FrameImage {
+            key: job.key, set: job.set, frame: job.frame, width, height, rgba_premul, native: None,
+            ms: t0.elapsed().as_secs_f32() * 1000.0, stats: RenderStats::default(), error,
+            gpu: false, fallback: Some("Motion Blur preview uses CPU temporal sampling".to_string()),
+        };
+    }
+    let folder_fx = job.preview_fx && job.doc.timeline(scene).layers.iter().any(|layer| layer.kind == anicraft_doc::LayerKind::Folder && layer.visible && layer.fx_stack.iter().any(|fx| fx.enabled));
+    let mut fallback = if composition_fx { Some("ComposeCraft FX execute in the embedded CPU composition runtime".to_string()) } else if folder_fx { Some("Folder FX use the grouped CPU compositor".to_string()) } else { None };
+    if let Some(r) = raster.filter(|_| !folder_fx && !composition_fx) {
         // Last-resort guard: a renderer bug must not take the editor down with it.
         let (w, h) = (job.view.width, job.view.height);
         let done = |rgba_premul: Vec<u8>, native: Option<NativeImage>, stats: RenderStats| {
             let ms = t0.elapsed().as_secs_f32() * 1000.0;
             FrameImage { key: job.key, set: job.set, frame: job.frame, width: w, height: h, rgba_premul, native, ms, stats, error: None, gpu: true, fallback: None }
         };
-        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r(dl, &job.view))) {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| r(job, dl, &job.view))) {
             Ok(Ok((Raster::Premul8(rgba), stats))) if rgba.len() == w as usize * h as usize * 4 => return done(rgba, None, stats),
             Ok(Ok((Raster::Native { image, width, height }, stats))) if (width, height) == (w, h) => return done(Vec::new(), Some(image), stats),
             Ok(Ok(_)) => fallback = Some("the GPU returned a wrong-sized image".to_string()),
@@ -316,7 +534,22 @@ fn render_job_by(job: &FrameJob, dl: &DisplayList, raster: Option<&Rasterizer>) 
             Err(_) => fallback = Some("the GPU renderer failed".to_string()),
         }
     }
-    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| render(dl, &job.view)));
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // A GPU failure or the CPU renderer choice must not silently drop assigned
+        // built-in FX from the Stage. Onion and in-place editing keep their own
+        // display-list semantics; their custom WGSL path still needs GPU support.
+        if job.preview_fx && job.front.is_none() && job.onion.is_none() {
+            anicraft_render::render_stage_with_layer_fx(&job.doc, job.frame, dl, &job.view)
+        } else {
+            render(dl, &job.view)
+        }
+    }));
+    if let Ok(Err(anicraft_render::RenderError::Composition(reason))) = &out {
+        return unfiltered_stage_after_composition_error(job, dl, &t0, reason);
+    }
+    if out.is_err() && composition_fx {
+        return unfiltered_stage_after_composition_error(job, dl, &t0, "the CPU compositor panicked while an embedded FX was enabled");
+    }
     let (rgba, stats, error) = match out {
         Ok(Ok((pm, stats))) => (pm.to_premul_rgba8(), stats, None),
         Ok(Err(e)) => (Vec::new(), RenderStats::default(), Some(e.to_string())),
@@ -341,28 +574,41 @@ type Scenes = HashMap<u64, Arc<DisplayList>>;
 
 /// [`render_batch`] with the service's rasterizer for the jobs made for it.
 fn render_batch_by(jobs: &[FrameJob], slot: &RasterSlot) -> Vec<FrameImage> {
-    render_batch_from(jobs, slot, &Scenes::new()).0
+    render_batch_from(jobs, slot, &Scenes::new(), || false).0
 }
 
-/// [`render_batch_by`], taking the scenes it needs from `known` when they are there (the pass
-/// before: a view and the look-ahead around it are several passes of one scene). The pictures,
-/// and this batch's scenes for the next.
-fn render_batch_from(jobs: &[FrameJob], slot: &RasterSlot, known: &Scenes) -> (Vec<FrameImage>, Scenes) {
+#[cfg(test)]
+fn render_batch_by_until(jobs: &[FrameJob], slot: &RasterSlot, cancelled: impl Fn() -> bool + Sync) -> Vec<FrameImage> {
+    render_batch_from(jobs, slot, &Scenes::new(), cancelled).0
+}
+
+/// Reuse evaluated scenes across passes, while allowing the worker to stop before
+/// starting another evaluation or tile when the service is shutting down.
+fn render_batch_from(jobs: &[FrameJob], slot: &RasterSlot, known: &Scenes, cancelled: impl Fn() -> bool + Sync) -> (Vec<FrameImage>, Scenes) {
     let mut scenes = Scenes::new();
     for j in jobs {
+        if cancelled() { return (Vec::new(), Scenes::new()); }
         scenes.entry(j.scene).or_insert_with(|| known.get(&j.scene).cloned().unwrap_or_else(|| Arc::new(j.display_list())));
     }
-    let imgs = jobs
-        .par_iter()
-        .map(|j| {
-            // A job made for another rasterizer (queued before a switch) is drawn by the oracle.
-            let raster = slot.raster.as_ref().filter(|_| j.raster != 0 && j.raster == slot.id);
-            match scenes.get(&j.scene) {
-                Some(dl) => render_job_by(j, dl, raster),
-                None => render_job_by(j, &j.display_list(), raster),
-            }
-        })
-        .collect();
+    let draw = |j: &FrameJob| {
+        if cancelled() { return None; }
+        // A job made for another rasterizer (queued before a switch) is drawn by the oracle.
+        let raster = slot.raster.as_ref().filter(|_| j.raster != 0 && j.raster == slot.id);
+        let image = match scenes.get(&j.scene) {
+            Some(dl) => render_job_by(j, dl, raster),
+            None => render_job_by(j, &j.display_list(), raster),
+        };
+        if cancelled() { None } else { Some(image) }
+    };
+    // Whole-frame FX already parallelize internally. Launch them from the calling
+    // thread, not one competing Rayon task per tile. Non-FX batches remain parallel.
+    let imgs = if jobs.iter().any(FrameJob::uses_composecraft_fx) {
+        #[cfg(not(target_arch = "wasm32"))]
+        let _trace = anicraft_render::lifecycle_trace::span("fx.stage.batch");
+        jobs.iter().filter_map(draw).collect()
+    } else {
+        jobs.par_iter().filter_map(draw).collect()
+    };
     (imgs, scenes)
 }
 
@@ -516,7 +762,38 @@ struct Queue {
     shutdown: bool,
 }
 
+impl Queue {
+    /// Do not mix urgent work with speculative look-ahead. One FX tile can
+    /// trigger a complete native Stage render: allow only a small group of
+    /// presentations of that same raster, then check the latest urgent queue.
+    fn take_batch(&mut self) -> Vec<FrameJob> {
+        let urgent = !self.urgent.is_empty();
+        let most = if urgent { BATCH } else { lookahead_batch() };
+        let pending = if urgent { &mut self.urgent } else { &mut self.prefetch };
+        let Some(first) = pending.pop_front() else { return Vec::new(); };
+        let embedded = first.uses_composecraft_fx();
+        let mut batch = vec![first];
+        if embedded {
+            // The fixed native Stage is reused across these tiles. Do not
+            // pre-dequeue a second frame or a different document revision.
+            if let Some(first) = batch.first().filter(|job| job.front.is_none() && job.onion.is_none()) {
+                let scene = first.scene;
+                while batch.len() < 4.min(most) && pending.front().is_some_and(|job| job.scene == scene && job.front.is_none() && job.onion.is_none() && job.uses_composecraft_fx()) {
+                    if let Some(job) = pending.pop_front() { batch.push(job); }
+                }
+            }
+        } else {
+            while batch.len() < most && pending.front().is_some_and(|job| !job.uses_composecraft_fx()) {
+                if let Some(job) = pending.pop_front() { batch.push(job); }
+            }
+        }
+        self.busy.extend(batch.iter().map(|job| job.key));
+        batch
+    }
+}
+
 struct Shared {
+    stopping: AtomicBool,
     queue: Mutex<Queue>,
     raster: Mutex<RasterSlot>,
     wake: Condvar,
@@ -564,7 +841,7 @@ impl RenderService {
     }
 
     fn shared(cache_bytes: usize, notify: Option<Box<dyn Fn() + Send + Sync>>) -> Arc<Shared> {
-        Arc::new(Shared { queue: Mutex::new(Queue::default()), raster: Mutex::new(RasterSlot::default()), wake: Condvar::new(), cache: Mutex::new(FrameCache::new(cache_bytes)), notify, scene: Mutex::new(None) })
+        Arc::new(Shared { stopping: AtomicBool::new(false), queue: Mutex::new(Queue::default()), raster: Mutex::new(RasterSlot::default()), wake: Condvar::new(), cache: Mutex::new(FrameCache::new(cache_bytes)), notify, scene: Mutex::new(None) })
     }
 
     /// Whether pictures are drawn on a render thread (not in the browser).
@@ -646,6 +923,9 @@ impl RenderService {
             }
         }
         if missing.is_empty() {
+            // The new visible view is already cached. Old urgent requests are
+            // no longer wanted, even if no replacement render is necessary.
+            self.queue().urgent.clear();
             return out;
         }
         if self.worker.is_none() {
@@ -668,6 +948,8 @@ impl RenderService {
         let mut q = self.queue();
         let busy = q.busy.clone();
         q.urgent = missing.into_iter().filter(|j| !busy.contains(&j.key)).collect();
+        // The caller may enqueue fresh look-ahead for the new frame after this.
+        q.prefetch.clear();
         if !q.urgent.is_empty() {
             self.shared.wake.notify_one();
         }
@@ -757,7 +1039,8 @@ impl RenderService {
             jobs.into_iter().filter(|j| !cache.contains(j.key)).collect()
         };
         let mut q = self.queue();
-        q.prefetch = jobs;
+        let pending = jobs.into_iter().filter(|job| !q.busy.contains(&job.key) && !q.urgent.iter().any(|urgent| urgent.key == job.key)).collect();
+        q.prefetch = pending;
         if !q.prefetch.is_empty() {
             self.shared.wake.notify_one();
         }
@@ -809,6 +1092,7 @@ impl RenderService {
 
 impl Drop for RenderService {
     fn drop(&mut self) {
+        self.shared.stopping.store(true, Ordering::Release);
         {
             let mut q = self.queue();
             q.shutdown = true;
@@ -817,6 +1101,8 @@ impl Drop for RenderService {
         }
         self.shared.wake.notify_all();
         if let Some(w) = self.worker.take() {
+            #[cfg(not(target_arch = "wasm32"))]
+            let _trace = anicraft_render::lifecycle_trace::span("shutdown.render_worker.join");
             let _ = w.join();
         }
     }
@@ -825,8 +1111,10 @@ impl Drop for RenderService {
 fn worker_loop(s: &Shared) {
     // The scenes of the pass before, for the passes of one view.
     let mut scenes = Scenes::new();
+    let mut scene_generation = None;
     loop {
-        // Take a whole batch: urgent first, topped up with prefetch work.
+        // Bounded batches from one priority class; the cache generation is
+        // captured under the queue lock, just as in forget_pictures.
         let (jobs, cleared): (Vec<FrameJob>, u64) = {
             let mut q = s.queue.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
@@ -834,34 +1122,26 @@ fn worker_loop(s: &Shared) {
                     return;
                 }
                 if !q.urgent.is_empty() || !q.prefetch.is_empty() {
-                    // What the screen needs, alone: a visible tile never waits for look-ahead
-                    // drawn in the same pass. Look-ahead goes in short passes, so the next
-                    // urgent batch starts soon (ADR 0132).
-                    let urgent = !q.urgent.is_empty();
-                    let most = if urgent { BATCH } else { lookahead_batch() };
-                    let mut batch = Vec::new();
-                    while batch.len() < most {
-                        let Some(j) = (if urgent { q.urgent.pop_front() } else { q.prefetch.pop_front() }) else { break };
-                        batch.push(j);
-                    }
-                    for j in &batch {
-                        q.busy.insert(j.key);
-                    }
-                    // Read while the queue is held, as `forget_pictures` clears the cache: a
-                    // batch taken before a clear is always seen as older than it.
+                    let batch = q.take_batch();
                     let cleared = s.cache.lock().unwrap_or_else(PoisonError::into_inner).cleared;
                     break (batch, cleared);
                 }
                 q = s.wake.wait(q).unwrap_or_else(PoisonError::into_inner);
             }
         };
+        if scene_generation != Some(cleared) {
+            scenes.clear();
+            scene_generation = Some(cleared);
+        }
         let todo: Vec<FrameJob> = {
             let cache = s.cache.lock().unwrap_or_else(PoisonError::into_inner);
             // Not what is cached already, nor what the cache would not keep (its set went).
             jobs.iter().filter(|j| !cache.contains(j.key) && cache.keeps(j.set)).cloned().collect()
         };
         let slot = s.raster.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let (imgs, evaluated) = render_batch_from(&todo, &slot, &scenes);
+        #[cfg(not(target_arch = "wasm32"))]
+        let _trace = anicraft_render::lifecycle_trace::span("render_worker.batch");
+        let (imgs, evaluated) = render_batch_from(&todo, &slot, &scenes, || s.stopping.load(Ordering::Acquire));
         scenes = evaluated;
         {
             let mut cache = s.cache.lock().unwrap_or_else(PoisonError::into_inner);
@@ -877,6 +1157,7 @@ fn worker_loop(s: &Shared) {
             for j in &jobs {
                 q.busy.remove(&j.key);
             }
+            if q.shutdown { return; }
             // Nothing more to draw: an idle worker holds no document's scene.
             if q.urgent.is_empty() && q.prefetch.is_empty() {
                 scenes.clear();
@@ -897,6 +1178,187 @@ mod tests {
     fn job(doc: &Document, state: u64, frame: u32) -> FrameJob {
         let view = View { transform: Affine::scale(0.25, 0.25), width: 320, height: 180, background: Some(doc.stage.background) };
         make_job(state, doc, frame, view, None)
+    }
+
+    #[test]
+    fn fx_queue_yields_to_latest_urgent_work_before_prefetch() {
+        let mut doc = Document::default();
+        let layer = doc.timeline(0).layers[0].id;
+        doc.timeline_mut(0).layer_mut(layer).expect("layer").fx_stack.push(anicraft_doc::LayerFx {
+            instance_id: 3, package: anicraft_doc::COMPOSECRAFT_FX_PACKAGE.into(), enabled: true, parameters: Default::default(),
+        });
+        let first = job(&doc, 1, 0);
+        let mut alternate_view = first.view;
+        alternate_view.transform = Affine::translate(1.0, 0.0);
+        let same_stage = make_job(1, &doc, 0, alternate_view, None);
+        let old = job(&doc, 2, 0);
+        let latest = job(&doc, 3, 0);
+        let future = job(&doc, 4, 1);
+        let mut queue = Queue { urgent: VecDeque::from([first.clone(), same_stage.clone(), old]), prefetch: VecDeque::from([future.clone()]), ..Queue::default() };
+        let batch = queue.take_batch();
+        assert_eq!(batch.iter().map(|job| job.key).collect::<Vec<_>>(), vec![first.key, same_stage.key]);
+        assert!(queue.busy.remove(&first.key));
+        assert!(queue.busy.remove(&same_stage.key));
+        queue.urgent = VecDeque::from([latest.clone()]);
+        assert_eq!(queue.take_batch()[0].key, latest.key);
+        assert_eq!(queue.take_batch()[0].key, future.key);
+    }
+
+    #[test]
+    fn ordinary_queue_still_batches_and_does_not_take_prefetch_with_urgent() {
+        let doc = Document::default();
+        let first = job(&doc, 1, 0);
+        let second = job(&doc, 2, 0);
+        let future = job(&doc, 3, 1);
+        let mut queue = Queue { urgent: VecDeque::from([first.clone(), second.clone()]), prefetch: VecDeque::from([future.clone()]), ..Queue::default() };
+        assert_eq!(queue.take_batch().iter().map(|job| job.key).collect::<Vec<_>>(), vec![first.key, second.key]);
+        assert_eq!(queue.take_batch()[0].key, future.key);
+    }
+
+    #[test]
+    fn render_pass_reuses_evaluated_scene_and_keeps_picture_set() {
+        let doc = Document::default();
+        let first = job(&doc, 31, 0);
+        let mut view = first.view;
+        view.transform.m[4] += 1.0;
+        let second = make_job(31, &doc, 0, view, None);
+        let (images, scenes) = render_batch_from(std::slice::from_ref(&first), &RasterSlot::default(), &Scenes::new(), || false);
+        assert_eq!(images[0].set, first.set);
+        let (images, next) = render_batch_from(std::slice::from_ref(&second), &RasterSlot::default(), &scenes, || false);
+        assert_eq!(images[0].set, second.set);
+        assert_eq!(first.scene, second.scene);
+        assert!(Arc::ptr_eq(&scenes[&first.scene], &next[&second.scene]));
+    }
+
+    #[test]
+    fn ordinary_prefetch_pass_is_bounded() {
+        let doc = Document::default();
+        let most = lookahead_batch();
+        let mut queue = Queue::default();
+        queue.prefetch = (0..=most).map(|i| job(&doc, i as u64 + 1, 0)).collect();
+        assert_eq!(queue.take_batch().len(), most);
+        assert_eq!(queue.prefetch.len(), 1);
+    }
+
+    #[test]
+    fn cancelled_render_batch_does_not_start_queued_jobs() {
+        let doc = sample::demo();
+        let jobs = vec![job(&doc, 21, 0), job(&doc, 21, 1)];
+        assert!(render_batch_by_until(&jobs, &RasterSlot::default(), || true).is_empty());
+    }
+
+    /// Regression: a failing embedded graph must not make shapes in keyframes
+    /// (including other layers) disappear from the interactive Stage.
+    #[test]
+    fn invalid_composecraft_fx_keeps_existing_stage_geometry_visible() {
+        let plain = sample::demo();
+        let mut with_fx = plain.clone();
+        let target = with_fx.timeline(0).layers.iter().find(|layer| layer.name == "Sun").map(|layer| layer.id).expect("demo sun layer");
+        let layer = with_fx.timeline_mut(0).layer_mut(target).expect("demo sun layer");
+        layer.fx_stack.push(anicraft_doc::LayerFx {
+            instance_id: 1,
+            package: anicraft_doc::COMPOSECRAFT_FX_PACKAGE.into(),
+            enabled: true,
+            parameters: std::collections::BTreeMap::new(),
+        });
+        let expected = render_job(&job(&plain, 11, 9));
+        let image = render_job(&job(&with_fx, 12, 9));
+        assert!(expected.error.is_none());
+        assert!(image.error.is_none(), "Stage may display the unfiltered preview: {:?}", image.error);
+        assert_eq!(image.rgba_premul, expected.rgba_premul, "unrelated keyed shapes must survive an invalid effect");
+        assert!(image.fallback.as_deref().is_some_and(|message| message.starts_with("ComposeCraft FX error:")));
+        #[cfg(not(target_arch = "wasm32"))]
+        assert!(matches!(anicraft_render::render_frame(&with_fx, 9, 0.25), Err(anicraft_render::RenderError::Composition(_))), "export must not silently omit a failed effect");
+    }
+
+    /// The composition's Crop coordinates are native Stage pixels. A 4px-wide
+    /// crop must not restart at x=0 in the right tile, even when the user zooms.
+    /// This caught the visible vertical seam in an AniCraft / ComposeCraft scene.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn embedded_crop_is_independent_of_stage_zoom_and_tile_origin() {
+        use anicraft_doc::{ColorEffect, Element, ElementId, ElementKind, Keyframe, LayerFx, Paint, Rgba, Shape};
+        use anicraft_geom::Path;
+        use std::collections::BTreeMap;
+
+        let mut doc = Document::default();
+        doc.stage.width = 8;
+        doc.stage.height = 4;
+        let layer_id = doc.timeline(0).layers[0].id;
+        let mut keyframe = Keyframe::new(1, 1);
+        keyframe.elements.push(Arc::new(Element {
+            id: ElementId(41), name: String::new(), transform: Affine::IDENTITY,
+            color: ColorEffect::default(),
+            kind: ElementKind::Shape(Shape::filled(Path::rect(0.0, 0.0, 8.0, 4.0), Paint::Solid(Rgba::new(1.0, 0.2, 0.0, 1.0)))),
+        }));
+        doc.timeline_mut(0).layer_mut(layer_id).expect("default layer").keyframes = vec![Arc::new(keyframe)];
+        let mut script = composecraft_runtime::template(8, 4).expect("identity graph");
+        let (mut graph, boundaries) = composecraft_runtime::validate_script(&script).expect("graph is valid");
+        let crop = graph.graph.add(composition_core::NodeOp::Crop { x: 0, y: 0, width: 4, height: 4 }, "Crop").expect("crop node");
+        graph.graph.connect(boundaries.reader, crop, 0).expect("crop source");
+        graph.graph.connect(crop, boundaries.writer, 0).expect("crop result");
+        script["graph"] = serde_json::to_value(&graph.graph).expect("serialize graph");
+        doc.timeline_mut(0).layer_mut(layer_id).expect("default layer").fx_stack.push(LayerFx {
+            instance_id: 63, package: anicraft_doc::COMPOSECRAFT_FX_PACKAGE.into(), enabled: true,
+            parameters: BTreeMap::from([("script".into(), script)]),
+        });
+        let bg = None;
+        let left = View { transform: Affine::IDENTITY, width: 4, height: 4, background: bg };
+        let right = View { transform: Affine::translate(-4.0, 0.0), width: 4, height: 4, background: bg };
+        let full = View { transform: Affine::IDENTITY, width: 8, height: 4, background: bg };
+        let left_image = render_job(&make_job(101, &doc, 1, left, None));
+        let right_image = render_job(&make_job(101, &doc, 1, right, None));
+        let full_image = render_job(&make_job(101, &doc, 1, full, None));
+        assert!(left_image.error.is_none() && right_image.error.is_none() && full_image.error.is_none());
+        assert!(left_image.rgba_premul.chunks_exact(4).all(|pixel| pixel[3] >= 254), "left crop must remain visible");
+        assert!(right_image.rgba_premul.chunks_exact(4).all(|pixel| pixel[3] == 0), "right tile cannot run its own crop");
+        for row in 0..4usize {
+            assert_eq!(&left_image.rgba_premul[row * 16..(row + 1) * 16], &full_image.rgba_premul[row * 32..row * 32 + 16]);
+            assert_eq!(&right_image.rgba_premul[row * 16..(row + 1) * 16], &full_image.rgba_premul[row * 32 + 16..(row + 1) * 32]);
+        }
+        // A cold multi-tile batch must not lock out its own nested Rayon work.
+        let jobs = vec![make_job(102, &doc, 1, left, None), make_job(102, &doc, 1, right, None)];
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().expect("test pool");
+        let images = pool.install(|| render_batch(&jobs));
+        assert_eq!(images[0].rgba_premul, left_image.rgba_premul);
+        assert_eq!(images[1].rgba_premul, right_image.rgba_premul);
+        let zoomed_right = View { transform: Affine::translate(-8.0, 0.0).mul(&Affine::scale(2.0, 2.0)), width: 8, height: 8, background: bg };
+        let zoomed_image = render_job(&make_job(101, &doc, 1, zoomed_right, None));
+        assert!(zoomed_image.error.is_none());
+        assert!(zoomed_image.rgba_premul.chunks_exact(4).all(|pixel| pixel[3] == 0), "zooming cannot change Crop output bounds");
+    }
+
+    #[test]
+    fn fixed_stage_sampling_respects_native_transparent_cells() {
+        let mut stage = Pixmap::new(3, 1).expect("small test raster");
+        stage.data = vec![[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0; 4]];
+        assert_eq!(sample_fixed_fx(&stage, Vec2::new(1.0, 0.5)), [0.5, 0.5, 0.0, 1.0], "interior filtering remains bilinear");
+        assert_eq!(sample_fixed_fx(&stage, Vec2::new(2.0, 0.5)), [0.0; 4], "native crop edge");
+        assert_eq!(sample_fixed_fx(&stage, Vec2::new(2.25, 0.5)), [0.0; 4], "no alpha outside native support");
+        assert!(sample_fixed_fx(&stage, Vec2::new(1.75, 0.5))[3] > 0.0);
+    }
+
+    #[test]
+    fn fixed_stage_presentation_matches_tiles_at_fractional_zoom() {
+        let mut full = Pixmap::new(8, 6).expect("small test image");
+        for y in 0..6u32 {
+            for x in 0..8u32 {
+                full.data[(y * 8 + x) as usize] = [x as f32 / 8.0, y as f32 / 6.0, 0.25, 1.0];
+            }
+        }
+        let zoom = 1.5;
+        let scale = Affine::scale(zoom, zoom);
+        let all = View { transform: scale, width: 12, height: 9, background: None };
+        let right = View { transform: Affine::translate(-6.0, 0.0).mul(&scale), width: 6, height: 9, background: None };
+        let complete = present_fixed_fx_stage(&full, &all).expect("complete presentation");
+        let tile = present_fixed_fx_stage(&full, &right).expect("tile presentation");
+        for y in 0..9usize {
+            for x in 0..6usize {
+                let expected = complete.pixel((x + 6) as u32, y as u32).expect("pixel");
+                let actual = tile.pixel(x as u32, y as u32).expect("tile pixel");
+                assert!(actual.iter().zip(expected).all(|(a, b)| (a - b).abs() < 0.00001));
+            }
+        }
     }
 
     #[test]
@@ -1026,7 +1488,7 @@ mod tests {
         assert_eq!(cpu.key, make_job(1, &doc, 9, view, None).key, "no rasterizer: the oracle's keys");
         // A stand-in GPU that paints everything one colour, and refuses onion-skinned frames.
         let plain = display_list_with_onion(&doc, 9, None).items.len();
-        let flat: Rasterizer = Arc::new(move |dl: &DisplayList, v: &View| {
+        let flat: Rasterizer = Arc::new(move |_, dl: &DisplayList, v: &View| {
             if dl.items.len() > plain {
                 return Err("too much".into());
             }
@@ -1051,6 +1513,24 @@ mod tests {
         let stale = FrameJob { key: 77, ..ahead };
         assert!(!render_batch_by(&[stale], &svc.slot())[0].gpu);
         assert_eq!(svc.job(1, &doc, 9, view, None).key, cpu.key, "back to the oracle's keys");
+    }
+
+    #[test]
+    fn motion_blur_preview_bypasses_sharp_gpu_and_matches_cpu_shutter() {
+        let mut doc = sample::demo();
+        let id = doc.timeline(0).layers.iter().find(|l| matches!(l.kind, anicraft_doc::LayerKind::Normal | anicraft_doc::LayerKind::Armature)).map(|l| l.id);
+        let Some(layer) = id.and_then(|id| doc.timeline_mut(0).layer_mut(id)) else { return };
+        layer.motion_blur.enabled = true;
+        layer.motion_blur.shutter = 2.0;
+        layer.motion_blur.samples = 8;
+        let view = View { transform: Affine::scale(0.25, 0.25), width: 320, height: 180, background: Some(doc.stage.background) };
+        let job = make_job(45, &doc, 6, view, None);
+        let fake_gpu: Rasterizer = Arc::new(|_, _, v| Ok((Raster::Premul8(vec![255; v.width as usize * v.height as usize * 4]), RenderStats::default())));
+        let img = render_job_by(&job, &job.display_list(), Some(&fake_gpu));
+        assert!(!img.gpu, "the Stage must not use a sharp GPU image for a blurred layer");
+        assert!(img.error.is_none(), "the CPU temporal preview must render successfully: {:?}", img.error);
+        let expected = anicraft_render::motion_blur::render_view_motion_blur(&doc, 6, &view, false).unwrap();
+        assert_eq!(img.rgba_premul, expected.to_premul_rgba8());
     }
 
     #[test]
@@ -1092,7 +1572,7 @@ mod tests {
         // A stand-in that keeps its picture as a number, and gets the size wrong once.
         let wrong = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let w2 = wrong.clone();
-        let native: Rasterizer = Arc::new(move |_: &DisplayList, v: &View| {
+        let native: Rasterizer = Arc::new(move |_, _: &DisplayList, v: &View| {
             let bad = w2.load(std::sync::atomic::Ordering::Relaxed);
             Ok((Raster::Native { image: Arc::new(7u32), width: v.width + u32::from(bad), height: v.height }, RenderStats::default()))
         });

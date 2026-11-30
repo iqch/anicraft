@@ -38,7 +38,7 @@ const GUIDE: u32 = 0x4fa3ff;
 const GUIDE_SOFT: u32 = 0x9cc8ff;
 
 fn blank(width: u32, height: u32, fps: f32) -> Document {
-    let mut d = Document { stage: Stage { width, height, fps, background: Rgba::WHITE }, ..Document::default() };
+    let mut d = Document { stage: Stage { width, height, fps, background: Rgba::default_stage_color() }, ..Document::default() };
     d.timeline_mut(0).layers.clear();
     d
 }
@@ -233,7 +233,7 @@ fn lip_sync() -> Document {
         name: "mouth".into(),
         transform: Affine::translate(cx, cy + 130.0),
         color: ColorEffect::default(),
-        kind: ElementKind::Symbol { symbol: sym_id, loop_mode: LoopMode::SingleFrame, first_frame: 0, blend: crate::BlendMode::Normal, filters: Vec::new(), events: Vec::new(), pivot: None },
+        kind: ElementKind::Symbol { symbol: sym_id, loop_mode: LoopMode::SingleFrame, first_frame: 0, blend: crate::BlendMode::Normal, filters: Vec::new(), events: Vec::new(), pivot: None, playback: Default::default() },
     });
     let layers = vec![
         layer(&mut d, "Face guide", LayerKind::Guide, GUIDE, FRAMES, guides),
