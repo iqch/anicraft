@@ -35,10 +35,5 @@ __pycache__/
 
 # Local AniCraft fork artifacts
 *.cmd
-.delta
-.versions
-.turns
-/scripts/build/
-pgscripts
 *.zip
 *.log

@@ -48,7 +48,7 @@ pub(crate) fn parts() -> Session {
         k.elements.push(Arc::new(Element { id: ElementId(3), name: String::new(), transform: Affine::IDENTITY, color: ColorEffect::default(), kind: ElementKind::Shape(Shape::filled(Path::rect(-20.0, -20.0, 40.0, 40.0), Paint::Solid(Rgba::hex(0xff0000)))) }));
         k
     });
-    d.library.push(Arc::new(Symbol { id: head, name: "Head".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: vec![Arc::new(inner)] } }));
+    d.library.push(Arc::new(Symbol { usd: None,  id: head, name: "Head".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: vec![Arc::new(inner)] } }));
     let shape = |id: u64, path: Path, color: u32, x: f32, y: f32| {
         let shape = Shape { merge: true, ..Shape::filled(path, Paint::Solid(Rgba::hex(color))) };
         Arc::new(Element { id: ElementId(id), name: String::new(), transform: Affine::translate(x, y), color: ColorEffect::default(), kind: ElementKind::Shape(shape) })

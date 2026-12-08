@@ -287,7 +287,7 @@ pub fn editor_windows(app: &mut App, ctx: &egui::Context) {
 #[cfg(not(target_arch = "wasm32"))]
 fn export_json(app: &mut App) {
     let Some(data) = app.run("description.export", json!({})) else { return };
-    let Some(path) = crate::platform::native_file_dialog(|| rfd::FileDialog::new().set_title(tr!("Export scene and layer descriptions")).add_filter("JSON", &["json"]).set_file_name("scene-descriptions.json").save_file()) else { return };
+    let Some(path) = crate::platform::native_file_dialog(|| crate::platform::file_picker().set_title(tr!("Export scene and layer descriptions")).add_filter("JSON", &["json"]).set_file_name("scene-descriptions.json").save_file()) else { return };
     match serde_json::to_string_pretty(&data).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&path, s).map_err(|e| e.to_string())) {
         Ok(()) => app.status_ok(tr!("Descriptions saved: {path}", path = path.display())),
         Err(e) => app.status_err(tr!("Could not export descriptions: {e}", e = e)),
@@ -296,7 +296,7 @@ fn export_json(app: &mut App) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn import_json(app: &mut App) {
-    let Some(path) = crate::platform::native_file_dialog(|| rfd::FileDialog::new().set_title(tr!("Merge scene and layer descriptions")).add_filter("JSON", &["json"]).pick_file()) else { return };
+    let Some(path) = crate::platform::native_file_dialog(|| crate::platform::file_picker().set_title(tr!("Merge scene and layer descriptions")).add_filter("JSON", &["json"]).pick_file()) else { return };
     let result = std::fs::metadata(&path).map_err(|e| e.to_string()).and_then(|meta| {
         if meta.len() > 64 * 1024 * 1024 { Err(tr!("JSON description file exceeds 64 MiB").into()) }
         else { std::fs::read_to_string(&path).map_err(|e| e.to_string()) }

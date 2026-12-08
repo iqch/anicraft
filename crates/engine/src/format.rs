@@ -9,8 +9,17 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 /// The newest envelope version this build reads (v1 inline paths; v2 shared path table; v3
-/// named scene timelines; v4 mixed armatures, ADR 0098).
-pub const FORMAT_VERSION: u32 = 4;
+/// named scene timelines; v4 mixed armatures, ADR 0098; v5 authored native NURBS; v6 animated native bindings).
+pub const FORMAT_VERSION: u32 = 9;
+/// Instance-specific Puppet phases must not be silently discarded by an older build.
+pub const PUPPET_PHASE_VERSION: u32 = 9;
+pub const NATIVE_KEYFRAME_VERSION: u32 = 8;
+/// Persistent routing to embedded composition FX and scene-space geometry snapshots.
+pub const NATIVE_ROUTING_VERSION: u32 = 7;
+/// Native tracks/instance overrides/bone anchors require v6 to avoid silent data loss.
+pub const NATIVE_DYNAMIC_VERSION: u32 = 6;
+/// Documents that embed native Craft NURBS objects must not open in older versions.
+pub const NATIVE_NURBS_VERSION: u32 = 5;
 /// The version a document is written as unless it needs a later one: the shared envelope's.
 /// Builds from before ADR 0098 read up to this.
 pub const BASE_VERSION: u32 = craft_anicraft_format::FORMAT_VERSION;
@@ -21,7 +30,23 @@ pub const MIXED_ARMATURES_VERSION: u32 = 4;
 /// that uses nothing new still opens in earlier builds, and one that does is refused by them
 /// with a message naming the version instead of opening with parts missing.
 pub fn version_for(doc: &Document) -> u32 {
-    if doc.has_mixed_armatures() { MIXED_ARMATURES_VERSION } else { BASE_VERSION }
+    if has_puppet_phases(doc) { return PUPPET_PHASE_VERSION; }
+    if doc.native_objects.iter().any(|o| o.keyed) || doc.timelines().any(|tl| tl.layers.iter().any(|layer| layer.keyframes.iter().any(|key| !key.native_ids.is_empty()))) { return NATIVE_KEYFRAME_VERSION; }
+    if !doc.native_routing.is_empty() { return NATIVE_ROUTING_VERSION; }
+    if doc.native_objects.iter().any(|o| !o.tracks.is_empty() || !o.anchors.is_empty() || !o.instance_overrides.is_empty() || o.representation != anicraft_doc::NativeRepresentation::ColoredNurbs || !o.components.is_empty() || !o.inactive_colored.is_empty()) { NATIVE_DYNAMIC_VERSION }
+    else if !doc.native_objects.is_empty() { NATIVE_NURBS_VERSION }
+    else if doc.has_mixed_armatures() { MIXED_ARMATURES_VERSION } else { BASE_VERSION }
+}
+
+fn has_puppet_phases(doc: &Document) -> bool {
+    fn in_timeline(timeline: &anicraft_doc::Timeline) -> bool {
+        timeline.layers.iter().any(|layer| layer.keyframes.iter().any(|key| key.elements.iter().any(|element| match &element.kind {
+            anicraft_doc::ElementKind::Symbol { playback, .. } => playback.puppet_phase.is_some(),
+            anicraft_doc::ElementKind::Group { members } => in_timeline(members),
+            _ => false,
+        })))
+    }
+    doc.timelines().any(in_timeline)
 }
 
 /// AniCraft document deserialization uses its own path-table scope while the shared format crate
@@ -278,6 +303,8 @@ impl<S: serde::ser::SerializeStructVariant> serde::ser::SerializeStructVariant f
 }
 
 pub fn to_json(doc: &Document) -> Result<String, EngineError> {
+    doc.validate_native_objects().map_err(EngineError::Format)?;
+    doc.validate_native_routing().map_err(EngineError::Format)?;
     let repaired = repaired_for_save(doc);
     let doc = repaired.as_ref().unwrap_or(doc);
     let paths = path_table::build_table(doc);
@@ -296,6 +323,23 @@ pub fn from_json(text: &str) -> Result<Document, EngineError> {
         return Err(EngineError::Format(format!("file version {} is newer than this AniCraft (supports {FORMAT_VERSION}): open it with the AniCraft that saved it, or a newer one", env.version)));
     }
     let mut doc = env.document.ok_or_else(|| EngineError::Format("the file has no document".into()))?;
+    if env.version < PUPPET_PHASE_VERSION && has_puppet_phases(&doc) {
+        return Err(EngineError::Format("Puppet phase instances require .anicraft format version 9".into()));
+    }
+    if env.version < NATIVE_KEYFRAME_VERSION && (doc.native_objects.iter().any(|o| o.keyed) || doc.timelines().any(|tl| tl.layers.iter().any(|layer| layer.keyframes.iter().any(|key| !key.native_ids.is_empty())))) {
+        return Err(EngineError::Format("native keyframe memberships require .anicraft version 8".into()));
+    }
+    if !doc.native_objects.is_empty() && env.version < NATIVE_NURBS_VERSION {
+        return Err(EngineError::Format("native NURBS objects require .anicraft format version 5".into()));
+    }
+    if env.version < NATIVE_DYNAMIC_VERSION && doc.native_objects.iter().any(|o| !o.tracks.is_empty() || !o.anchors.is_empty() || !o.instance_overrides.is_empty() || o.representation != anicraft_doc::NativeRepresentation::ColoredNurbs || !o.components.is_empty() || !o.inactive_colored.is_empty()) {
+        return Err(EngineError::Format("native keyframes and bone anchors require .anicraft format version 6".into()));
+    }
+    doc.validate_native_objects().map_err(EngineError::Format)?;
+    doc.validate_native_routing().map_err(EngineError::Format)?;
+    if env.version < NATIVE_ROUTING_VERSION && !doc.native_routing.is_empty() {
+        return Err(EngineError::Format("native geometry routing requires .anicraft format version 7".into()));
+    }
     doc.sanitize();
     Ok(doc)
 }

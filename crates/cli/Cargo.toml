@@ -23,6 +23,7 @@ anicraft-guide.workspace = true
 # The legacy Flash container, for `fla-dump` (ADR 0120).
 anicraft-fla.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 thiserror.workspace = true
 clap.workspace = true
 

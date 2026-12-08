@@ -329,10 +329,14 @@ a linked scene as a MovieClip on the current local timeline. The Sequence Editor
 
 ### VectorCraft Bridge
 
-On desktop, the optional local JSON bridge accepts SVG artwork from VectorCraft. Launch AniCraft with
-`--bridge-control 7980` (or another available port) to enable it for trusted local clients. This is
-separate from the authenticated MCP service enabled by `--control`. Existing VectorCraft launchers
-must pass the new AniCraft flag. Both protocols can run on different ports.
+VectorCraft transfers and updates geometry through AniCraft's single authenticated **MCP** control
+channel. Enable it with `ANICRAFT_CONTROL_PORT=7980` or `--control 7980`, then connect a client through
+`anicraft-cli mcp --bridge 7980`. Discover `anicraft_bridge_capabilities` and use
+`anicraft_bridge_import` (`update`, `copy`, `raw`) for small SVG drawings, or
+`anicraft_bridge_upload_begin`/`chunk`/`finish` followed by import for large drawings. Use
+`anicraft_bridge_apply_batch` for one-undo-step atomic synchronization and
+`anicraft_bridge_operation` to inspect an earlier request. The former JSON bridge and
+`--bridge-control` are no longer supported; the UI shows the MCP port status.
 
 ## Finding things
 

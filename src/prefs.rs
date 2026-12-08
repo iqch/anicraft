@@ -35,6 +35,27 @@ impl RenderMode {
     ];
 }
 
+/// How the interactive Timeline advances and what the Stage shows when rendering is late.
+/// This is a user preference, never stored in the animation document and never used by exports.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PlaybackDisplayMode {
+    /// Follow the playback clock, dropping pictures if a full render cannot keep up.
+    #[default]
+    Realtime,
+    /// Show each frame completely before advancing, even when playback becomes slower than fps.
+    EveryFrame,
+    /// Follow the clock, showing current-frame paths until its full raster is ready.
+    OutlineFallback,
+}
+
+impl PlaybackDisplayMode {
+    pub const ALL: [(Self, &'static str, &'static str); 3] = [
+        (Self::Realtime, tr_noop!("Realtime"), tr_noop!("Realtime: keep the scene clock; drop late pictures to stay at the requested fps.")),
+        (Self::EveryFrame, tr_noop!("Every frame"), tr_noop!("Every frame: wait until the entire picture is on screen before advancing. Playback slows when rendering is late; sound is paused.")),
+        (Self::OutlineFallback, tr_noop!("Outlines first"), tr_noop!("Outlines first: keep realtime playback; show paths for the current frame when the full picture is late.")),
+    ];
+}
+
 /// Which renderer draws the stage (ADR 0019, ADR 0032). The GPU takes part in builds with the
 /// `gpu-stage` feature (on by default) on a computer with a usable graphics card; elsewhere
 /// the setting is kept but the CPU draws.
@@ -118,6 +139,8 @@ pub struct Prefs {
     /// Interface scale (1.0 = 100%).
     pub ui_scale: f32,
     pub render_mode: RenderMode,
+    /// Interactive playback only; distinct from the immediate/background edit renderer.
+    pub playback_display: PlaybackDisplayMode,
     /// Stored as `stage` since the GPU became the default (ADR 0032): every build before wrote
     /// the old `stage_renderer` key as `Cpu` without anyone choosing it (no released build had
     /// the choice), so that key is not read.
@@ -244,6 +267,7 @@ impl Default for Prefs {
             theme_follows_system: None,
             ui_scale: 1.0,
             render_mode: RenderMode::Auto,
+            playback_display: PlaybackDisplayMode::Realtime,
             stage_renderer: StageRenderer::Gpu,
             window_backend: WindowBackend::Auto,
             native_dialogs: true,
@@ -555,7 +579,13 @@ mod tests {
         assert_eq!(p.ui_font, FontChoice::Bundled);
         let p = Prefs::from_json(r#"{"render_mode": "Background", "data_font": {"System": "Consolas"}}"#);
         assert_eq!(p.render_mode, RenderMode::Background);
+        assert_eq!(p.playback_display, PlaybackDisplayMode::Realtime);
         assert_eq!(p.data_font, FontChoice::System("Consolas".into()));
+        let mut playback = Prefs::default();
+        playback.playback_display = PlaybackDisplayMode::EveryFrame;
+        assert_eq!(Prefs::from_json(&serde_json::to_string(&playback).unwrap()).playback_display, PlaybackDisplayMode::EveryFrame);
+        playback.playback_display = PlaybackDisplayMode::OutlineFallback;
+        assert_eq!(Prefs::from_json(&serde_json::to_string(&playback).unwrap()).playback_display, PlaybackDisplayMode::OutlineFallback);
         assert!(p.native_dialogs, "missing fields keep their defaults");
         assert_eq!(p.language, "auto", "older files follow the system's language");
         assert_eq!(Prefs::from_json(r#"{"language": " DE "}"#).language, "de");

@@ -14,6 +14,7 @@ pub struct ScriptChange {
     pub instance: u64,
     pub document: Option<PathBuf>,
     pub script: Value,
+    pub context_fields: Option<Value>,
 }
 
 struct Editor {
@@ -22,12 +23,14 @@ struct Editor {
     raster_file: PathBuf,
     bounds_file: PathBuf,
     request_file: PathBuf,
+    control_port: u16,
     scene: usize,
     layer: u64,
     instance: u64,
     document: Option<PathBuf>,
     last_text: String,
     last_semantic: String,
+    last_context_fields: Value,
     pending: Option<Value>,
     refresh_requested: bool,
 }
@@ -38,15 +41,21 @@ pub struct SourceRaster {
     canvas: [u32; 2],
     layer_bounds: [u32; 4],
     content_bounds: [u32; 4],
+    context: Value,
+    native_curves: Vec<craft_nurbs::CurveFile>,
 }
 
 impl SourceRaster {
+    fn curve_bytes(&self) -> Result<Vec<u8>, String> { serde_json::to_vec(&self.native_curves).map_err(|error| error.to_string()) }
+
     fn metadata(&self) -> String {
         serde_json::json!({
             "canvas": self.canvas,
             "bounds": self.layer_bounds,
             "layer_bounds": self.layer_bounds,
             "content_bounds": self.content_bounds,
+            "context": self.context,
+            "native_curve_count": self.native_curves.len(),
         }).to_string()
     }
 }
@@ -83,7 +92,24 @@ pub struct Editors {
 }
 
 fn semantic(data: &Value) -> String {
-    serde_json::to_string(&json!({"graph":data.get("graph"),"render":data.get("render"),"settings":data.get("settings")})).unwrap_or_default()
+    let normalized = strip_context_fields(data.clone());
+    serde_json::to_string(&json!({"graph":normalized.get("graph"),"render":normalized.get("render"),"settings":normalized.get("settings")})).unwrap_or_default()
+}
+
+fn strip_context_fields(mut data: Value) -> Value {
+    if let Some(graph) = data.get_mut("graph").and_then(Value::as_object_mut) { graph.remove("context_fields"); }
+    if let Some(object) = data.as_object_mut() { object.remove("context_fields"); }
+    data
+}
+
+fn free_composecraft_port(occupied: &HashSet<u16>) -> Result<u16, String> {
+    for _ in 0..16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|error| format!("ComposeCraft control port allocation failed: {error}"))?;
+        let port = listener.local_addr().map_err(|error| format!("ComposeCraft control port inspection failed: {error}"))?.port();
+        drop(listener);
+        if port != 0 && !occupied.contains(&port) { return Ok(port); }
+    }
+    Err("ComposeCraft control port allocation failed: no distinct free port".into())
 }
 
 fn editor_executable() -> Result<PathBuf, String> {
@@ -141,18 +167,27 @@ fn pixel_bounds(width: u32, height: u32, alpha: impl Iterator<Item = f32>) -> [u
 pub fn source_raster(doc: &anicraft_engine::doc::Document, scene: usize, local_frame: u32, layer: u64, instance: u64) -> Result<SourceRaster, String> {
     let _trace = anicraft_render::lifecycle_trace::span("ipc.source_raster");
     let source = source_document(doc, scene, layer, instance)?;
+    let fields = doc.timeline(scene).layer(anicraft_engine::doc::LayerId(layer))
+        .and_then(|layer| layer.fx_stack.iter().find(|fx| fx.instance_id == instance && fx.package == anicraft_engine::doc::COMPOSECRAFT_FX_PACKAGE))
+        .and_then(|fx| fx.parameters.get(anicraft_engine::doc::COMPOSECRAFT_CONTEXT_PARAM))
+        .cloned().unwrap_or_else(|| json!({}));
+    anicraft_engine::doc::validate_composecraft_context(&fields)?;
     let absolute_frame = source.scene_start(scene).saturating_add(local_frame.min(source.scenes[scene].frame_count().saturating_sub(1)));
     let image = anicraft_render::render_frame_with_background(&source, absolute_frame, 1.0, None).map_err(|error| tr!("source frame render: {error}", error = error))?;
     let content_bounds = pixel_bounds(image.width, image.height, image.data.iter().map(|pixel| pixel[3]));
     let png = image.encode_png().map_err(|error| tr!("source PNG encoding: {error}", error = error))?;
     let float_raster = composecraft_runtime::encode_float_raster(image.width, image.height, i32::try_from(absolute_frame).unwrap_or(i32::MAX).saturating_add(1), &image.data)?;
-    Ok(SourceRaster { png, float_raster, canvas: [image.width, image.height], layer_bounds: [0, 0, image.width, image.height], content_bounds })
+    let (_, local) = source.locate(absolute_frame);
+    let context = composecraft_runtime::ContextNode::from_json(i32::try_from(local).unwrap_or(i32::MAX).saturating_add(1), f64::from(local) + 1.0, &fields)?;
+    let context = serde_json::to_value(context.parameters()).map_err(|error| error.to_string())?;
+    let native_curves = doc.fx_curve_files(anicraft_engine::doc::LayerId(layer), instance, local_frame as f32 + 1.0)?;
+    Ok(SourceRaster { native_curves, png, float_raster, canvas: [image.width, image.height], layer_bounds: [0, 0, image.width, image.height], content_bounds, context })
 }
 
 impl Editors {
     pub fn has_active(&self) -> bool { !self.active.is_empty() || self.pending_refresh.is_some() }
 
-    pub fn launch(&mut self, scene: usize, layer: u64, instance: u64, document: Option<PathBuf>, title: String, script: Value, raster: &SourceRaster) -> Result<(), String> {
+    pub fn launch(&mut self, scene: usize, layer: u64, instance: u64, document: Option<PathBuf>, title: String, mut script: Value, raster: &SourceRaster) -> Result<(), String> {
         let key = (document.clone(), scene, layer, instance);
         if let Some(existing) = self.active.get_mut(&key) {
             if existing.child.try_wait().map_err(|error| error.to_string())?.is_none() {
@@ -162,8 +197,16 @@ impl Editors {
             }
         }
         self.active.remove(&key);
+        let mut fields = raster.context.as_object().cloned().unwrap_or_default();
+        fields.remove("frame"); fields.remove("time");
+        let fields = Value::Object(fields);
+        anicraft_engine::doc::validate_composecraft_context(&fields)?;
         composecraft_runtime::validate_script(&script)?;
+        if let Some(graph) = script.get_mut("graph").and_then(Value::as_object_mut) { graph.insert("context_fields".into(),fields.clone()); }
+        if let Some(object) = script.as_object_mut() { object.insert("context_fields".into(),fields.clone()); }
         let executable = editor_executable()?;
+        let occupied_ports = self.active.values().map(|editor| editor.control_port).collect();
+        let control_port = free_composecraft_port(&occupied_ports)?;
         let root = std::env::temp_dir().join("anicraft-composecraft-sessions");
         std::fs::create_dir_all(&root).map_err(|error| error.to_string())?;
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|error| error.to_string())?.as_nanos();
@@ -172,19 +215,25 @@ impl Editors {
         std::fs::write(&path, &contents).map_err(|error| tr!("cannot create ComposeCraft script session: {error}", error = error))?;
         let raster_file = path.with_extension("png");
         let bounds_file = raster_file.with_extension("bounds.json");
+        let curves_file = raster_file.with_extension("curves.json");
         let request_file = path.with_extension("request");
-        if let Err(error) = std::fs::write(raster_file.with_extension("rgba32f"), &raster.float_raster).and_then(|_| std::fs::write(&raster_file, &raster.png)).and_then(|_| std::fs::write(&bounds_file, raster.metadata())) {
+        let curve_bytes = match raster.curve_bytes() {
+            Ok(bytes) => bytes,
+            Err(error) => { let _ = std::fs::remove_file(&path); return Err(error); }
+        };
+        if let Err(error) = std::fs::write(&curves_file, &curve_bytes).and_then(|_| std::fs::write(raster_file.with_extension("rgba32f"), &raster.float_raster)).and_then(|_| std::fs::write(&raster_file, &raster.png)).and_then(|_| std::fs::write(&bounds_file, raster.metadata())) {
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_file(raster_file.with_extension("rgba32f"));
             let _ = std::fs::remove_file(&raster_file);
             let _ = std::fs::remove_file(&bounds_file);
+            let _ = std::fs::remove_file(&curves_file);
             return Err(tr!("cannot send initial FX raster and bounds: {error}", error = error));
         }
-        let process = Command::new(&executable).arg("--anicraft-effect-file").arg(&path).arg("--anicraft-effect-raster").arg(&raster_file).arg("--anicraft-effect-title").arg(&title).spawn();
+        let process = Command::new(&executable).arg("--anicraft-effect-file").arg(&path).arg("--anicraft-effect-raster").arg(&raster_file).arg("--anicraft-effect-title").arg(&title).env("COMPOSECRAFT_CONTROL_PORT", control_port.to_string()).spawn();
         match process {
             Ok(child) => {
                 let last_semantic = semantic(&script);
-                self.active.insert(key, Editor { child, file: path, raster_file, bounds_file, request_file, scene, layer, instance, document, last_text: contents, last_semantic, pending: None, refresh_requested: false });
+                self.active.insert(key, Editor { child, file: path, raster_file, bounds_file, request_file, control_port, scene, layer, instance, document, last_text: contents, last_semantic, last_context_fields: fields, pending: None, refresh_requested: false });
                 self.message_is_error = false;
                 self.message = tr!("Editing {title}", title = title);
                 Ok(())
@@ -194,6 +243,7 @@ impl Editors {
                 let _ = std::fs::remove_file(raster_file.with_extension("rgba32f"));
                 let _ = std::fs::remove_file(raster_file);
                 let _ = std::fs::remove_file(bounds_file);
+                let _ = std::fs::remove_file(curves_file);
                 Err(tr!("cannot start ComposeCraft: {error}", error = error))
             }
         }
@@ -278,10 +328,17 @@ impl Editors {
                                 Ok(_) => {
                                     editor.last_text = contents;
                                     let signature = semantic(&data);
+                                    let incoming = data.get("context_fields").cloned();
+                                    let context_fields = incoming.filter(|v| v != &editor.last_context_fields);
+                                    if let Some(fields) = &context_fields {
+                                        if let Err(error) = anicraft_engine::doc::validate_composecraft_context(fields) { self.message_is_error = true; self.message = error; continue; }
+                                        editor.last_context_fields = fields.clone();
+                                    }
+                                    let data = strip_context_fields(data);
                                     editor.pending = Some(data.clone());
-                                    if signature != editor.last_semantic {
+                                    if signature != editor.last_semantic || context_fields.is_some() {
                                         editor.last_semantic = signature;
-                                        changes.push(ScriptChange { scene: editor.scene, layer: editor.layer, instance: editor.instance, document: editor.document.clone(), script: data });
+                                        changes.push(ScriptChange { scene: editor.scene, layer: editor.layer, instance: editor.instance, document: editor.document.clone(), script: data, context_fields });
                                         editor.pending = None;
                                     }
                                 }
@@ -295,7 +352,7 @@ impl Editors {
             }
             if exited {
                 if let Some(data) = editor.pending.take() {
-                    changes.push(ScriptChange { scene: editor.scene, layer: editor.layer, instance: editor.instance, document: editor.document.clone(), script: data });
+                    changes.push(ScriptChange { scene: editor.scene, layer: editor.layer, instance: editor.instance, document: editor.document.clone(), script: data, context_fields: None });
                 }
                 finished.push(key.clone());
             }
@@ -304,8 +361,9 @@ impl Editors {
             if let Some(editor) = self.active.remove(&key) {
                 let _ = std::fs::remove_file(editor.file);
                 let _ = std::fs::remove_file(editor.raster_file.with_extension("rgba32f"));
-                let _ = std::fs::remove_file(editor.raster_file);
+                let _ = std::fs::remove_file(&editor.raster_file);
                 let _ = std::fs::remove_file(editor.bounds_file);
+                let _ = std::fs::remove_file(editor.raster_file.with_extension("curves.json"));
                 let _ = std::fs::remove_file(editor.request_file);
             }
         }
@@ -318,12 +376,18 @@ fn publish_refresh(editor: &Editor, raster: &SourceRaster) -> Result<(), String>
     let temp_bounds = editor.bounds_file.with_extension(format!("{}.tmp", std::process::id()));
     let float_path = editor.raster_file.with_extension("rgba32f");
     let temp_float = editor.raster_file.with_extension(format!("{}.rgba32f.tmp", std::process::id()));
-    let written = std::fs::write(&temp_float, &raster.float_raster)
+    let curves = editor.raster_file.with_extension("curves.json");
+    let temp_curves = editor.raster_file.with_extension(format!("{}.curves.tmp", std::process::id()));
+    let curve_bytes = raster.curve_bytes()?;
+    let written = std::fs::write(&temp_curves, &curve_bytes)
+        .and_then(|_| std::fs::write(&temp_float, &raster.float_raster))
         .and_then(|_| std::fs::write(&temp, &raster.png))
         .and_then(|_| std::fs::write(&temp_bounds, raster.metadata()))
+        .and_then(|_| std::fs::rename(&temp_curves, &curves))
         .and_then(|_| std::fs::rename(&temp_float, &float_path))
         .and_then(|_| std::fs::rename(&temp, &editor.raster_file))
         .and_then(|_| std::fs::rename(&temp_bounds, &editor.bounds_file));
+    let _ = std::fs::remove_file(temp_curves);
     let _ = std::fs::remove_file(temp_float);
     let _ = std::fs::remove_file(temp);
     let _ = std::fs::remove_file(temp_bounds);
@@ -362,7 +426,8 @@ impl Editors {
             }
             let _ = std::fs::remove_file(editor.file);
             let _ = std::fs::remove_file(editor.raster_file.with_extension("rgba32f"));
-            let _ = std::fs::remove_file(editor.raster_file);
+            let _ = std::fs::remove_file(&editor.raster_file);
+            let _ = std::fs::remove_file(editor.raster_file.with_extension("curves.json"));
             let _ = std::fs::remove_file(editor.bounds_file);
             let _ = std::fs::remove_file(editor.request_file);
         }
@@ -386,6 +451,16 @@ mod tests {
         assert!(!stamp.is_current(&file, 11, 6, &document));
         assert!(!stamp.is_current(&file, 11, 5, &None));
         assert!(!stamp.is_current(std::path::Path::new("new-session.json"), 11, 5, &document));
+    }
+
+    #[test]
+    fn composecraft_editors_receive_distinct_available_control_ports() {
+        let first = free_composecraft_port(&HashSet::new()).expect("a local port must be available");
+        let occupied = HashSet::from([first]);
+        let second = free_composecraft_port(&occupied).expect("a second local port must be available");
+        assert_ne!(first, second);
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
     }
 
     #[test]
@@ -424,7 +499,8 @@ mod tests {
         document.stage.height = 4;
         let layer_id = document.timeline(0).layers[0].id;
         document.timeline_mut(0).layer_mut(layer_id).expect("layer").fx_stack.push(LayerFx {
-            instance_id: 3, package: COMPOSECRAFT_FX_PACKAGE.into(), enabled: true, parameters: Default::default(),
+            instance_id: 3, package: COMPOSECRAFT_FX_PACKAGE.into(), enabled: true,
+            parameters: std::collections::BTreeMap::from([(anicraft_engine::doc::COMPOSECRAFT_CONTEXT_PARAM.into(), json!({"strength": 0.75}))]),
         });
         let raster = source_raster(&document, 0, 0, layer_id.0, 3).expect("FX source raster");
         let metadata: serde_json::Value = serde_json::from_str(&raster.metadata()).expect("bounds JSON");
@@ -432,6 +508,7 @@ mod tests {
         assert_eq!(metadata["layer_bounds"], json!([0, 0, 8, 4]));
         assert_eq!(metadata["bounds"], metadata["layer_bounds"]);
         assert_eq!(metadata["content_bounds"], json!([0, 0, 0, 0]));
+        assert_eq!(metadata["context"], json!({"frame": 1, "time": 1.0, "strength": 0.75}));
     }
 
     #[test]

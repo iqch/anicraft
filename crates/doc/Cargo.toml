@@ -11,6 +11,8 @@ repository.workspace = true
 craft-palette.workspace = true
 craft-mime.workspace = true
 anicraft-geom.workspace = true
+craft-nurbs.workspace = true
+rayon.workspace = true
 serde = { workspace = true, features = ["rc"] }
 
 # Dependencies from our AniCraft implementation

@@ -324,7 +324,9 @@ This page is generated from the command registry, so it always matches the versi
 These commands have no menu item: the panels, the stage and the timeline use them, and so can scripts and assistants.
 
 - **Import SVG from VectorCraft** `bridge.import_svg` · changes the document
-  Parameters: `{svg: UTF-8 SVG (max 48 MiB), x?, y?, mode?: update | copy | raw, isGroup?: bool, sourceDocument?, sourceObject?, sourceName?} one selected VC root; update linked AC symbols without moving instances, copy a new linked Graphic Symbol, or import raw shapes (groups always symbols)`
+  Parameters: `{svg: UTF-8 SVG (max 48 MiB), x?, y?, mode?: update | copy | raw, isGroup?: bool, sourceDocument?, sourceObject?, sourceName?} one selected VC root; update linked AC symbols without moving instances, copy an independent Graphic Symbol, or import raw shapes (top-level groups remain independent symbols)`
+- **Import VectorCraft SVG batch** `bridge.import_batch` · changes the document
+  Parameters: `{document, expectedRevision, items: [{svg, mode, ...}]} one atomic Undo step; rolls back all roots on failure. Normally invoked by MCP anicraft_bridge_apply_batch.`
 - **Document Info** `doc.info`
   Parameters: `{}`
 - **Delete Template** `file.delete_template`

@@ -1,5 +1,7 @@
 # AniCraft GPU FX runtime — 2026-11-20
 
+> **Historical implementation note (November 2026).** This page describes an earlier development slice, not the full R76 implementation or its current verification status. The limitations and test statements below apply to that slice. For current embedded composition, parameter bindings, Python/MCP access and validation evidence, see [Context and animation](composecraft-context.md), [Python object API](python-object-api.md), [agent object API](agent-object-api.md) and [verification](verification.md).
+
 This is the **GPU Stage** execution slice. It connects `Layer.fx_stack` to offscreen layer
 rendering, runs enabled WGSL passes in assignment order, and composites the final texture
 back into the Stage tile. Every effect has the same pipeline and the same bypass rule;

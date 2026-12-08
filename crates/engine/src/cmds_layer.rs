@@ -58,12 +58,13 @@ pub fn specs() -> Vec<CommandSpec> {
             true,
             set_properties,
         ),
-        c("layer.fx.script.set", "Update ComposeCraft FX Script", "", None, "{scene:uint,layer:uint,fx:uint,script:object} atomically updates one embedded composition graph in any scene, preserving other FX and undo history", true, set_fx_script),
+        c("layer.fx.script.set", "Update ComposeCraft FX Script", "", None, "{scene:uint,layer:uint,fx:uint,script:object,context?:object} atomically updates one embedded composition graph in any scene, preserving other FX and undo history", true, set_fx_script),
         c("layer.properties", "Get Layer Properties", "", None, "{layer?} the layer's name, type, mask type (mask layers), colour, outline, height (percent), opacity (percent), visible, pre_visibility, post_visibility, locked, onion, motion_blur, fx_stack and optional video", false, |s, p| properties(s, layer_id(s, p)?)),
     ]
 }
 
 fn set_fx_script(s: &mut Session, p: &Value) -> Result<Value> {
+    if crate::access::active() { return Err(EngineError::Param("Agents can edit ComposeCraft Context through object_api.set_properties; graph replacement is not exposed".into())); }
     let scene = opt_u64(p, "scene")?.ok_or_else(|| EngineError::Param("scene is required".into()))?;
     let scene = usize::try_from(scene).map_err(|_| EngineError::Param("scene index overflows".into()))?;
     if scene >= s.doc.scenes.len() { return Err(EngineError::Param("scene does not exist".into())); }
@@ -75,6 +76,10 @@ fn set_fx_script(s: &mut Session, p: &Value) -> Result<Value> {
     let index = target.fx_stack.iter().position(|fx| fx.instance_id == fx_id && fx.package == anicraft_doc::COMPOSECRAFT_FX_PACKAGE).ok_or_else(|| EngineError::State("the ComposeCraft FX instance no longer exists".into()))?;
     let mut stack = target.fx_stack.clone();
     stack[index].parameters.insert("script".into(), script);
+    if let Some(context) = p.get("context") {
+        anicraft_doc::validate_composecraft_context(context).map_err(EngineError::Param)?;
+        stack[index].parameters.insert(anicraft_doc::COMPOSECRAFT_CONTEXT_PARAM.into(), context.clone());
+    }
     validate_layer_fx(&stack).map_err(EngineError::Param)?;
     target.fx_stack = stack;
     Ok(json!({"scene":scene,"layer":layer.0,"fx":fx_id,"applied":true}))
@@ -246,7 +251,7 @@ fn set_properties(s: &mut Session, p: &Value) -> Result<Value> {
         l.post_visibility = v;
     }
     if let Some(b) = exposure { l.motion_blur = b; }
-    if let Some(stack) = fx_stack { l.fx_stack = stack; }
+    if let Some(stack) = fx_stack { crate::object_api::validate_automation_stack(&l.fx_stack,&stack).map_err(|e|EngineError::Param(e.to_string()))?; l.fx_stack = stack; }
     if let Some(v) = locked {
         l.locked = v;
     }

@@ -105,6 +105,11 @@ pub(crate) struct IdMap {
 }
 
 impl IdMap {
+    /// Rebind Raster-on-Path references when authored native art moves between documents.
+    pub(crate) fn bitmap(&self, id: u64) -> u64 {
+        self.bitmaps.get(&BitmapId(id)).map_or(id, |mapped| mapped.0)
+    }
+
     fn is_empty(&self) -> bool {
         self.symbols.is_empty() && self.bitmaps.is_empty() && self.sounds.is_empty()
     }

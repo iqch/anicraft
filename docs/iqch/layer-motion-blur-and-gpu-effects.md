@@ -1,5 +1,7 @@
 # AniCraft: layer motion blur and GPU effect stack
 
+> **Historical implementation note (November 2026).** This page describes an earlier development slice, not the full R76 implementation or its current verification status. The limitations and test statements below apply to that slice. For current embedded composition, parameter bindings, Python/MCP access and validation evidence, see [Context and animation](composecraft-context.md), [Python object API](python-object-api.md), [agent object API](agent-object-api.md) and [verification](verification.md).
+
 **Status:** first CPU export implementation, not a finished GPU feature. Built for the iqch fork's AniCraft 0.3.0 document model. Source changes require a local Cargo build and runtime verification.
 
 ## Layer motion blur

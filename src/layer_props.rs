@@ -6,6 +6,7 @@
 use crate::a11y::Named;
 use crate::app::App;
 use crate::theme::{FORM_LABEL_DIALOG, T, Type, form_row, text, to_color32};
+use anicraft_engine::doc::armature::SkinningMethod;
 use anicraft_engine::doc::{LayerId, LayerKind, MAX_LAYER_HEIGHT, MotionBlur, SamplingMode, SubpixelFilter, ExposurePoint, MAX_EXPOSURE_POINTS, OutsideFrameMode, Rgba};
 use serde_json::{Value, json};
 
@@ -300,6 +301,39 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                             }).response.set_name(tr!("Layer type"));
                     }
                 });
+                if let Some((saved_method, saved_iterations, saved_width)) = app.s.timeline().layer(d.layer).and_then(|l| l.bone_data()).filter(|a| a.is_layer_rig()).map(|a| (a.skinning_method, a.harmonic_iterations, a.harmonic_open_width)) {
+                    // This UI belongs to the Armature child layer, not to a bone or joint.
+                    let mut method = saved_method;
+                    let mut iterations = u32::from(saved_iterations);
+                    let mut width = saved_width;
+                    form_row(ui, FORM_LABEL_DIALOG, tr!("Skinning method"), |ui| {
+                        egui::ComboBox::from_id_salt("layer_rig_skinning_method")
+                            .selected_text(match method { SkinningMethod::Geodesic => tr!("Geodesic"), SkinningMethod::Harmonic => tr!("Harmonic") })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut method, SkinningMethod::Geodesic, tr!("Geodesic"));
+                                ui.selectable_value(&mut method, SkinningMethod::Harmonic, tr!("Harmonic"));
+                            }).response.named(tr!("Skinning method"));
+                    });
+                    if method != saved_method {
+                        if app.run("bone.skinning", json!({"layer":d.layer.0,"method":if method == SkinningMethod::Harmonic {"harmonic"} else {"geodesic"}})).is_some() {
+                            crate::bone_tool::invalidate_binding_preview();
+                        }
+                    }
+                    if method == SkinningMethod::Harmonic {
+                        form_row(ui, FORM_LABEL_DIALOG, tr!("Solver iterations"), |ui| {
+                            ui.add(egui::DragValue::new(&mut iterations).range(8..=256).speed(1.0)).named(tr!("Harmonic iterations"));
+                        });
+                        form_row(ui, FORM_LABEL_DIALOG, tr!("Open curve width"), |ui| {
+                            ui.add(egui::DragValue::new(&mut width).suffix(" px").range(1.0..=512.0).speed(0.5)).named(tr!("Open curve skinning width"));
+                        });
+                        if iterations != u32::from(saved_iterations) || (width - saved_width).abs() > f32::EPSILON {
+                            if app.run("bone.skinning", json!({"layer":d.layer.0,"iterations":iterations,"open_width":width})).is_some() {
+                                crate::bone_tool::invalidate_binding_preview();
+                            }
+                        }
+                        ui.label(text(Type::Caption, tr!("Harmonic weights are solved on a temporary 2D region. Open curves use the specified width; Pushup acts after skinning. Invalid or degenerate regions use Geodesic weights.")));
+                    }
+                }
                 if d.ty == "mask" {
                     form_row(ui, FORM_LABEL_DIALOG, tr!("Mask type"), |ui| {
                         egui::ComboBox::from_id_salt("layer_props_mask_type")
@@ -372,7 +406,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                         })
                         .response.set_name(tr!("Layer height"));
                 });
-                if !matches!(kind, LayerKind::Camera | LayerKind::Guide | LayerKind::Mask) {
+                if !matches!(kind, LayerKind::Camera | LayerKind::Guide | LayerKind::Mask | LayerKind::Armature) {
                     ui.separator();
                     form_row(ui, FORM_LABEL_DIALOG, tr!("Motion blur"), |ui| {
                         crate::theme::checkbox(ui, &mut d.motion_blur.enabled, if kind == LayerKind::Folder { tr!("Override child layers") } else { tr!("Enable for this layer") });

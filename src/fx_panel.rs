@@ -5,7 +5,7 @@
 use crate::app::App;
 use crate::gpu_fx::{self, FxPackage, ParamKind, Parameter};
 use crate::theme::{text, Type};
-use anicraft_engine::doc::{LayerFx, MAX_LAYER_FX};
+use anicraft_engine::doc::{LayerFx, MAX_LAYER_FX, COMPOSECRAFT_CONTEXT_PARAM, validate_composecraft_context};
 use egui::{self, DragValue};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
@@ -64,7 +64,8 @@ impl FxDiagnostics {
     }
 
     fn report(&self) -> String {
-        format!("AniCraft source revision: {}\nEmbedded ComposeCraft runtime: {}\n{}\n{}", crate::app::SOURCE_REVISION, crate::app::COMPOSECRAFT_RUNTIME_REVISION, compositor_pool_status(), self.entries.iter().cloned().collect::<Vec<_>>().join("\n")) // i18n-exempt: English diagnostic report for bug reports
+        let revision = crate::app::displayed_revision().map_or_else(String::new, |revision| format!("AniCraft revision label: {revision}\n")); // i18n-exempt: English diagnostic report for bug reports
+        format!("{revision}Embedded craft-compositor runtime: {}\n{}\n{}", crate::app::CRAFT_COMPOSITOR_REVISION, compositor_pool_status(), self.entries.iter().cloned().collect::<Vec<_>>().join("\n")) // i18n-exempt: English diagnostic report for bug reports
     }
 }
 
@@ -168,7 +169,7 @@ fn parameter(ui: &mut egui::Ui, entry: &mut LayerFx, descriptor: &Parameter, bit
             ui.label(&descriptor.name);
             #[cfg(not(target_arch = "wasm32"))]
             if ui.small_button("…").on_hover_text(tr!("Choose environment image file")).clicked() {
-                if let Some(chosen) = crate::platform::native_file_dialog(|| rfd::FileDialog::new().add_filter(tr!("Images"), &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "exr"]).pick_file()) {
+                if let Some(chosen) = crate::platform::native_file_dialog(|| crate::platform::file_picker().add_filter(tr!("Images"), &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "exr"]).pick_file()) {
                     path = chosen.to_string_lossy().into_owned(); changed = true;
                 }
             }
@@ -229,7 +230,7 @@ fn parameter(ui: &mut egui::Ui, entry: &mut LayerFx, descriptor: &Parameter, bit
                 changed |= ui.add(egui::TextEdit::singleline(&mut path).hint_text("File path or bitmap:<id>").desired_width(205.0)).changed();
                 #[cfg(not(target_arch = "wasm32"))]
                 if ui.small_button("…").on_hover_text(tr!("Select PNG, JPEG, BMP, TIFF or EXR")).clicked() {
-                    if let Some(chosen) = crate::platform::native_file_dialog(|| rfd::FileDialog::new().add_filter(tr!("Images"), &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "exr"]).pick_file()) {
+                    if let Some(chosen) = crate::platform::native_file_dialog(|| crate::platform::file_picker().add_filter(tr!("Images"), &["png", "jpg", "jpeg", "bmp", "tif", "tiff", "exr"]).pick_file()) {
                         path = chosen.to_string_lossy().into_owned();
                         changed = true;
                     }
@@ -257,15 +258,22 @@ pub fn show_diagnostics(app: &mut App, ctx: &egui::Context) {
     let log = &mut app.fx_panel.diagnostics;
     if !log.open { return; }
     let mut open = log.open;
-    crate::windows::new(ctx, format!("{} [{}]", tr!("ComposeCraft FX Diagnostics"), crate::app::SOURCE_REVISION))
+    let title = tr!("ComposeCraft FX Diagnostics");
+    let title = match crate::app::displayed_revision() {
+        Some(revision) => format!("{title} [{revision}]"),
+        None => title.to_string(),
+    };
+    crate::windows::new(ctx, title)
         .id(egui::Id::unique("anicraft_composecraft_fx_diagnostics"))
         .open(&mut open)
         .resizable(true)
         .default_size([790.0, 410.0])
         .show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(tr!("Revision: {revision}", revision = crate::app::SOURCE_REVISION));
-                ui.separator();
+                if let Some(revision) = crate::app::displayed_revision() {
+                    ui.label(tr!("Revision: {revision}", revision = revision));
+                    ui.separator();
+                }
                 ui.label(tr!("{count} entries / {errors} errors", count = log.entries.len(), errors = log.errors));
                 let mut capture = !log.capture_paused;
                 if ui.checkbox(&mut capture, tr!("Capture Stage")).changed() { log.capture_paused = !capture; }
@@ -303,8 +311,14 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
             let valid = app.s.doc.scenes.get(change.scene).and_then(|_| app.s.doc.timeline(change.scene).layer(anicraft_engine::doc::LayerId(change.layer))).is_some_and(|layer| layer.fx_stack.iter().any(|fx| fx.instance_id == change.instance && fx.package == anicraft_engine::doc::COMPOSECRAFT_FX_PACKAGE));
             if valid {
                 let node_count = change.script.pointer("/graph/nodes").and_then(Value::as_array).map_or(0, Vec::len);
-                app.fx_panel.diagnostics.event(format!("Editor sync: scene={} layer={} FX={} nodes={} script published", change.scene + 1, change.layer, change.instance, node_count)); // i18n-exempt: English diagnostic report for bug reports
-                app.run("layer.fx.script.set", json!({ "scene": change.scene, "layer": change.layer, "fx": change.instance, "script": change.script }));
+                let mut params = json!({ "scene": change.scene, "layer": change.layer, "fx": change.instance, "script": change.script });
+                if let Some(fields) = change.context_fields { params["context"] = fields; }
+                if app.run("layer.fx.script.set", params).is_some_and(|result| result.get("applied").and_then(Value::as_bool) == Some(true)) {
+                    app.fx_panel.diagnostics.event(format!("Editor sync applied: scene={} layer={} FX={} nodes={}", change.scene + 1, change.layer, change.instance, node_count)); // i18n-exempt: English diagnostic report for bug reports
+                } else {
+                    let reason = app.status.as_ref().map(|status| status.text.as_str()).unwrap_or("unknown error");
+                    app.fx_panel.diagnostics.error(format!("Editor sync rejected: scene={} layer={} FX={}: {reason}", change.scene + 1, change.layer, change.instance)); // i18n-exempt: English diagnostic report for bug reports
+                }
             } else {
                 app.fx_panel.diagnostics.error(format!("Editor sync ignored: scene={} layer={} FX={} is no longer present", change.scene + 1, change.layer, change.instance)); // i18n-exempt: English diagnostic report for bug reports
             }
@@ -317,8 +331,43 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
     }
 }
 
+/// Invalid or unfinished text is UI-only. The document owns only applied JSON.
+fn edit_context(ui: &mut egui::Ui, entry: &mut LayerFx, draft_id: egui::Id) -> bool {
+    let stored = entry.parameters.get(COMPOSECRAFT_CONTEXT_PARAM).cloned().unwrap_or_else(|| json!({}));
+    let original = serde_json::to_string_pretty(&stored).unwrap_or_else(|_| "{}".into());
+    let (mut baseline, mut draft) = ui.ctx().data_mut(|data| data.get_temp::<(String, String)>(draft_id))
+        .filter(|(baseline, _)| baseline == &original).unwrap_or_else(|| (original.clone(), original.clone()));
+    ui.label(tr!("Context (JSON object)"));
+    ui.small(tr!("frame and time are supplied by AniCraft."));
+    ui.add(egui::TextEdit::multiline(&mut draft).id(draft_id.with("editor")).code_editor().desired_rows(4).desired_width(f32::INFINITY));
+    let parsed = serde_json::from_str::<Value>(&draft).map_err(|error| error.to_string())
+        .and_then(|value| { validate_composecraft_context(&value)?; Ok(value) });
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        if ui.add_enabled(parsed.as_ref().is_ok_and(|value| value != &stored), egui::Button::new(tr!("Apply"))).clicked() {
+            if let Ok(value) = &parsed {
+                entry.parameters.insert(COMPOSECRAFT_CONTEXT_PARAM.into(), value.clone());
+                baseline = serde_json::to_string_pretty(value).unwrap_or_default();
+                draft.clone_from(&baseline);
+                changed = true;
+            }
+        }
+        if ui.add_enabled(draft != baseline, egui::Button::new(tr!("Revert"))).clicked() {
+            draft.clone_from(&baseline);
+        }
+    });
+    if let Err(error) = parsed { ui.colored_label(egui::Color32::LIGHT_RED, error); }
+    ui.ctx().data_mut(|data| data.insert_temp(draft_id, (baseline, draft)));
+    changed
+}
+
 pub fn show(app: &mut App, ctx: &egui::Context) {
     if !app.fx_panel.open { return; }
+    // Armature sublayers contain joint data only; they never own an FX stack.
+    if app.s.timeline().layer(app.s.layer).is_some_and(|l| l.kind == anicraft_engine::doc::LayerKind::Armature) {
+        app.fx_panel.open = false;
+        return;
+    }
     let bitmaps: Vec<(u64, String)> = app.s.doc.bitmaps.iter().map(|bitmap| (bitmap.id.0, bitmap.name.clone())).collect();
     let preview_enabled = app.preview_fx;
     let gpu_state = app.stage_cache.gpu.state();
@@ -327,6 +376,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     let is_reference = app.reference_scene.is_some();
     let layer_id = app.s.layer;
     let scene_id = app.s.scene;
+    let document_id = app.tabs.active_id();
     let doc_path = app.s.path.clone();
     let stage_size = (app.s.doc.stage.width, app.s.doc.stage.height);
     let current = if is_reference { None } else { app.s.timeline().layer(layer_id) };
@@ -512,7 +562,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                             else { panel.collapsed.insert(fold_key); }
                         }
                         if !panel.collapsed.contains(&fold_key) {
-                            if let Some(manifest) = manifest {
+                            if let Some(manifest) = manifest.filter(|_| entry.package != anicraft_engine::doc::COMPOSECRAFT_FX_PACKAGE) {
                                 ui.indent("fx_parameters", |ui| {
                                     if entry.package == "anicraft.builtin.curve_correct" {
                                         changed |= crate::fx_spline::edit_rgba(ui, entry.instance_id, &mut entry.parameters);
@@ -560,6 +610,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                                 });
                             } else if entry.package == anicraft_engine::doc::COMPOSECRAFT_FX_PACKAGE {
                                 ui.label(tr!("The graph is stored with this FX; editing uses a separate ComposeCraft window."));
+                                let draft_id = egui::Id::unique(("composecraft_context", document_id, scene_id, layer_id.0, entry.instance_id));
+                                changed |= edit_context(ui, entry, draft_id);
                             } else {
                                 ui.label(tr!("Package is missing; its parameters are preserved."));
                             }

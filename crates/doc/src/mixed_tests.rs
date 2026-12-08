@@ -62,6 +62,7 @@ fn rig() -> (Armature, Vec<Arc<Element>>) {
         ],
         skins: vec![Skin::new(BODY, body.clone()), Skin::new(HAT, hat.clone())],
         springs_off: false,
+        ..Default::default()
     };
     rebind(&mut arm);
     (arm, vec![shape(BODY, body, v(100.0, 100.0)), instance(HEAD, v(330.0, 100.0)), shape(HAT, hat, v(360.0, 100.0))])
@@ -336,7 +337,7 @@ fn a_big_mixed_armature_is_fast() {
     }
     at += 1050.0;
     chain(&mut parent, &mut at, &mut bones, &mut els, &mut fresh, v(1000.0, 0.0));
-    let mut arm = Armature { bones, skins: vec![Skin::new(s1, a), Skin::new(s2, b)], springs_off: false };
+    let mut arm = Armature { bones, skins: vec![Skin::new(s1, a), Skin::new(s2, b)], springs_off: false, ..Default::default() };
     let t = std::time::Instant::now();
     rebind(&mut arm);
     let bind = t.elapsed();

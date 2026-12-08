@@ -325,6 +325,9 @@ pub fn unique_bytes(old: &Document, new: &Document) -> usize {
     let mut b = size_of::<Snapshot>() + (old.scenes.len() + layers(old) + old.library.len()) * size_of::<usize>();
     // Reference metadata and the non-linear sequence are small, but their strings and
     // retime arrays are owned (not Arc-shared); count their changes for the undo budget.
+    if !Arc::ptr_eq(&old.native_objects, &new.native_objects) {
+        b += old.native_objects.iter().map(|obj| size_of::<anicraft_doc::NativeNurbsObject>() + obj.curve_file.to_string().len()).sum::<usize>();
+    }
     if old.references != new.references {
         let refs = &old.references;
         b += refs.symbol_libraries.iter().chain(&refs.scenes).map(|r| size_of::<anicraft_doc::FileReference>() + r.namespace.len() + r.path.len()).sum::<usize>();
@@ -352,6 +355,6 @@ pub fn unique_bytes(old: &Document, new: &Document) -> usize {
 
 /// Estimated total bytes of a document (as if nothing were shared). Used for reporting.
 pub fn document_bytes(doc: &Document) -> usize {
-    let empty = Document { stage: doc.stage, scenes: Vec::new(), library: Vec::new(), resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), references: Default::default(), sequence: Default::default(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Default::default(), document_class: String::new(), user_metadata: serde_json::Value::Null, publish: Default::default(), aids: doc.aids.clone(), swatches: doc.swatches.clone(), eases: doc.eases.clone(), data: Default::default(), next_id: doc.next_id };
+    let empty = Document { stage: doc.stage, scenes: Vec::new(), library: Vec::new(), native_objects: Default::default(), native_routing: Default::default(), resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), references: Default::default(), sequence: Default::default(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Default::default(), document_class: String::new(), user_metadata: serde_json::Value::Null, publish: Default::default(), aids: doc.aids.clone(), swatches: doc.swatches.clone(), eases: doc.eases.clone(), data: Default::default(), next_id: doc.next_id };
     unique_bytes(doc, &empty)
 }

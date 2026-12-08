@@ -31,6 +31,58 @@ use anicraft_geom::{Affine, Path, PathCmd, Vec2, segment_distance};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use rayon::prelude::*;
+
+#[path = "skin_surface.rs"]
+mod surface;
+#[path = "skin_cache.rs"]
+mod cache;
+#[path = "skin_mush.rs"]
+mod mush;
+pub(crate) use mush::delta_mush_contour;
+pub use surface::geodesic_surface_bindings;
+
+pub fn surface_harmonic_with_capture(points: &[Vec2], contours: &[anicraft_geom::Polyline], rule: anicraft_geom::FillRule, segments: &[(BoneId, Vec2, Vec2)], captures: &[Capture], iterations: u16) -> Option<Vec<Binding>> {
+    surface::harmonic_surface_bindings_with_capture(points, contours, rule, segments, captures, iterations)
+}
+
+/// Create a temporary planar envelope for an open centreline; used only to
+/// compute weights. No additional authored NURBS or shape geometry is made.
+pub fn open_curve_binding_domain(points: &[Vec2], width: f32) -> Option<anicraft_geom::Polyline> {
+    surface::open_ribbon(points, width)
+}
+
+/// Region-based harmonic binding over filled shape interiors and the thick
+/// ribbon around stroke-only open curves. This first iteration solves the
+/// 2D Laplace equation on a bounded grid, with bone capture zones as fixed
+/// boundary values. Pushups remain a separate post-skinning correction.
+pub fn harmonic_path_bindings_with_capture(path: &Path, world: &Affine, rule: anicraft_geom::FillRule, filled: bool, stroke_width: Option<f32>, segments: &[(BoneId, Vec2, Vec2)], captures: &[Capture], iterations: u16, open_width: f32) -> Vec<Binding> {
+    let anchor_points: Vec<Vec2> = anchors(path).into_iter().map(|p| world.apply(p)).collect();
+    let contours = path.flatten(world, 0.75);
+    let contours: Vec<_> = if filled {
+        contours.into_iter().filter(|p| p.points.len() >= 3).map(|mut p| { p.closed = true; p }).collect()
+    } else {
+        let width = stroke_width.filter(|value| value.is_finite() && *value > 0.0).unwrap_or(open_width);
+        contours.into_iter().filter_map(|p| {
+            if p.closed && p.points.len() >= 3 { Some(p) }
+            else { open_curve_binding_domain(&p.points, width) }
+        }).collect()
+    };
+    let effective_rule = if filled { rule } else { anicraft_geom::FillRule::NonZero };
+    surface_harmonic_with_capture(&anchor_points, &contours, effective_rule, segments, captures, iterations)
+        .unwrap_or_else(|| geodesic_path_bindings_with_capture(path, world, segments, captures))
+}
+
+
+pub fn surface_geodesic_with_attraction(points: &[Vec2], contours: &[anicraft_geom::Polyline], rule: anicraft_geom::FillRule, segments: &[(BoneId, Vec2, Vec2)], radii: &[(BoneId, f32, f32)]) -> Option<Vec<Binding>> {
+    surface::geodesic_surface_bindings_with_attraction(points, contours, rule, segments, radii)
+}
+
+pub fn surface_geodesic_with_capture(points: &[Vec2], contours: &[anicraft_geom::Polyline], rule: anicraft_geom::FillRule, segments: &[(BoneId, Vec2, Vec2)], captures: &[Capture]) -> Option<Vec<Binding>> {
+    surface::geodesic_surface_bindings_with_capture(points, contours, rule, segments, captures)
+}
 
 /// Most bones one anchor follows.
 pub const MAX_INFLUENCES: usize = 4;
@@ -166,6 +218,179 @@ pub fn auto_binding(segments: &[(BoneId, Vec2, Vec2)], p: Vec2) -> Binding {
     out
 }
 
+/// A dual-radius capture zone at each end of a bone. An inner radius has
+/// full influence; between inner and outer the score fades smoothly to zero.
+/// All distances are authored in the layer's rest-space units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Capture {
+    pub bone: BoneId,
+    pub head_inner: f32,
+    pub head_outer: f32,
+    pub tail_inner: f32,
+    pub tail_outer: f32,
+}
+
+impl Capture {
+    pub fn from_legacy(bone: BoneId, head: f32, tail: f32) -> Self {
+        Self { bone, head_inner: head * 0.6, head_outer: head, tail_inner: tail * 0.6, tail_outer: tail }
+    }
+
+    fn is_valid(self) -> bool {
+        [self.head_inner, self.head_outer, self.tail_inner, self.tail_outer].iter().all(|r| r.is_finite() && *r > 0.0)
+            && self.head_inner <= self.head_outer && self.tail_inner <= self.tail_outer
+    }
+
+    pub(crate) fn outer(self) -> f32 { self.head_outer.max(self.tail_outer) }
+}
+
+/// Only the bone-local capture region is eligible. The raw score fades smoothly
+/// between the two radii; normalized weights remain relative to other bones.
+/// A lone bone therefore keeps weight 1 until the outer boundary, then becomes
+/// unbound. No implicit rest-pose influence is added.
+pub(crate) fn attraction_score_soft(point: Vec2, distance: f32, head: Vec2, tail: Vec2, area: Capture) -> f32 {
+    if !distance.is_finite() || !area.is_valid() { return 0.0; }
+    // A geodesic cannot be shorter than a direct segment distance. This
+    // necessary-condition gate eliminates every definitely unaffected CV.
+    if segment_distance(point, head, tail) >= area.outer() { return 0.0; }
+    let direction = tail - head;
+    let length_sq = direction.dot(direction);
+    let along = if length_sq > 1e-10 { ((point - head).dot(direction) / length_sq).clamp(0.0, 1.0) } else { 0.0 };
+    // The same interpolated profile is drawn in the T-pose overlay. The
+    // geodesic distance still follows the filled region, not an exterior gap.
+    let inner = anicraft_geom::lerp(area.head_inner, area.tail_inner, along);
+    let outer = anicraft_geom::lerp(area.head_outer, area.tail_outer, along);
+    let cost = distance.max(NEAR);
+    if cost >= outer { return 0.0; }
+    if cost <= inner { return 1.0; }
+    let u = ((outer - cost) / (outer - inner).max(NEAR)).clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Geodesic skin mapping on a connected control contour. The path graph is the
+/// editable polygonal control network, not a straight-line Euclidean radius:
+/// an influence travels along adjacent vertices, not across disconnected
+/// islands. Every control site seeds its direct distance to the bone,
+/// then shortest-path propagation follows the contour edges in both directions.
+/// Closed contours use the shorter of their two possible routes. This also
+/// handles open native NURBS control polygons without inventing a closed edge.
+/// A full interior geodesic for a filled polygon requires a triangulated
+/// interior mesh; this method intentionally operates on its authoring graph.
+pub fn geodesic_polyline_bindings(points: &[Vec2], segments: &[(BoneId, Vec2, Vec2)], closed: bool) -> Vec<Binding> {
+    geodesic_polyline_bindings_with_attraction(points, segments, closed, &[])
+}
+
+thread_local! {
+    static POLY_CACHE: RefCell<VecDeque<cache::CachedScores>> = const { RefCell::new(VecDeque::new()) };
+}
+
+pub fn geodesic_polyline_bindings_with_attraction(points: &[Vec2], segments: &[(BoneId, Vec2, Vec2)], closed: bool, radii: &[(BoneId, f32, f32)]) -> Vec<Binding> {
+    let captures: Vec<Capture> = radii.iter().map(|&(id, head, tail)| Capture::from_legacy(id, head, tail)).collect();
+    geodesic_polyline_bindings_with_capture(points, segments, closed, &captures)
+}
+
+/// An incremental control-contour binder: unchanged bones reuse their scores,
+/// and only the union of vertices whose raw scores changed gets renormalized.
+/// The already-connected CV graph has a direct nearest-segment seed at EVERY
+/// vertex; triangle inequality means propagation cannot lower any seed, so we
+/// do not run redundant full-contour shortest-path passes for these sites.
+pub fn geodesic_polyline_bindings_with_capture(points: &[Vec2], segments: &[(BoneId, Vec2, Vec2)], closed: bool, captures: &[Capture]) -> Vec<Binding> {
+    if points.is_empty() { return Vec::new(); }
+    let mut key = Vec::with_capacity(points.len() * 2 + 2);
+    key.extend([points.len() as u32, u32::from(closed)]);
+    for p in points { key.extend([p.x.to_bits(), p.y.to_bits()]); }
+    let mut saved = POLY_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.iter().position(|item| item.key == key).and_then(|at| cache.remove(at))
+    }).unwrap_or_else(|| cache::CachedScores::new(key, points.len()));
+    let specs: Vec<(BoneId, Vec<u32>)> = segments.iter().map(|&(id, head, tail)| {
+        let area = captures.iter().find(|area| area.bone == id);
+        let mut stamp = vec![head.x.to_bits(), head.y.to_bits(), tail.x.to_bits(), tail.y.to_bits()];
+        if let Some(a) = area { stamp.extend([a.head_inner.to_bits(), a.head_outer.to_bits(), a.tail_inner.to_bits(), a.tail_outer.to_bits()]); }
+        (id, stamp)
+    }).collect();
+    if !saved.is_current(&specs) {
+        let dirty = saved.dirty(&specs);
+        let compute = |&j: &usize| {
+            let (id, head, tail) = segments[j];
+            let area = captures.iter().find(|a| a.bone == id).copied();
+            let mut scores = vec![0.0; points.len()];
+            for (i, &p) in points.iter().enumerate() {
+                if let Some(a) = area {
+                    if segment_distance(p, head, tail) >= a.outer() { continue; }
+                }
+                let d = segment_distance(p, head, tail).max(NEAR);
+                let score = if let Some(a) = area { attraction_score_soft(p, d, head, tail, a) } else { 1.0 / d.powi(4) };
+                if score.is_finite() { scores[i] = score; }
+            }
+            (id, scores)
+        };
+        let changed: Vec<_> = if dirty.len() >= 3 && points.len() >= 64 { dirty.par_iter().map(compute).collect() } else { dirty.iter().map(compute).collect() };
+        saved.apply(&specs, changed);
+    }
+    let result = saved.bindings();
+    POLY_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        cache.push_front(saved);
+        while cache.len() > 12 { cache.pop_back(); }
+    });
+    result
+}
+
+/// Map weights independently along each connected path contour; disconnected
+/// subpaths never jump their skin weights through empty space.
+pub fn geodesic_path_bindings(path: &Path, world: &Affine, segments: &[(BoneId, Vec2, Vec2)]) -> Vec<Binding> {
+    geodesic_path_bindings_with_attraction(path, world, segments, &[])
+}
+
+pub fn geodesic_path_bindings_with_attraction(path: &Path, world: &Affine, segments: &[(BoneId, Vec2, Vec2)], radii: &[(BoneId, f32, f32)]) -> Vec<Binding> {
+    let captures: Vec<Capture> = radii.iter().map(|&(id, head, tail)| Capture::from_legacy(id, head, tail)).collect();
+    geodesic_path_bindings_with_capture(path, world, segments, &captures)
+}
+
+pub fn geodesic_path_bindings_with_capture(path: &Path, world: &Affine, segments: &[(BoneId, Vec2, Vec2)], captures: &[Capture]) -> Vec<Binding> {
+    let mut positions = Vec::new();
+    let mut spans: Vec<(usize, bool)> = Vec::new();
+    let mut closed = false;
+    for cmd in &path.cmds {
+        match *cmd {
+            PathCmd::MoveTo(p) => {
+                if !positions.is_empty() { spans.push((positions.len(), closed)); }
+                positions.push(world.apply(p));
+                closed = false;
+            },
+            PathCmd::LineTo(p) | PathCmd::QuadTo(_,p) | PathCmd::CubicTo(_,_,p) => positions.push(world.apply(p)),
+            PathCmd::Close => closed = true,
+        }
+    }
+    if !positions.is_empty() { spans.push((positions.len(), closed)); }
+    let mut out = Vec::with_capacity(positions.len());
+    let mut start = 0;
+    for (end, is_closed) in spans {
+        out.extend(geodesic_polyline_bindings_with_capture(&positions[start..end], segments, is_closed, captures));
+        start = end;
+    }
+    out
+}
+
+/// Geodesic skinning over the *filled* artwork region. This uses a bounded
+/// occupancy graph of the flattened Bezier outline (including its holes).
+/// Open/stroke-only paths still follow their one-dimensional control network.
+pub fn geodesic_filled_path_bindings(path: &Path, world: &Affine, rule: anicraft_geom::FillRule, segments: &[(BoneId, Vec2, Vec2)]) -> Vec<Binding> {
+    geodesic_filled_path_bindings_with_attraction(path, world, rule, segments, &[])
+}
+
+pub fn geodesic_filled_path_bindings_with_attraction(path: &Path, world: &Affine, rule: anicraft_geom::FillRule, segments: &[(BoneId, Vec2, Vec2)], radii: &[(BoneId, f32, f32)]) -> Vec<Binding> {
+    let captures: Vec<Capture> = radii.iter().map(|&(id, head, tail)| Capture::from_legacy(id, head, tail)).collect();
+    geodesic_filled_path_bindings_with_capture(path, world, rule, segments, &captures)
+}
+
+pub fn geodesic_filled_path_bindings_with_capture(path: &Path, world: &Affine, rule: anicraft_geom::FillRule, segments: &[(BoneId, Vec2, Vec2)], captures: &[Capture]) -> Vec<Binding> {
+    let anchors: Vec<_> = anchors(path).into_iter().map(|p| world.apply(p)).collect();
+    let flattened = path.flatten(world, 0.75);
+    surface::geodesic_surface_bindings_with_capture(&anchors, &flattened, rule, segments, captures)
+        .unwrap_or_else(|| geodesic_path_bindings_with_capture(path, world, segments, captures))
+}
+
 /// Binds every anchor not bound by hand afresh (after the bones changed), and repairs the hand
 /// bound ones: bones that went away leave them, and one left with none goes back to automatic
 /// (an anchor unbound by hand on purpose stays unbound). Keeps one binding per anchor. Every
@@ -249,6 +474,12 @@ fn mix(a: Option<Affine>, b: Option<Affine>) -> Option<Affine> {
 /// exactly as drawn.
 pub fn deform(arm: &Armature, skin: &Skin, pose: &Pose) -> Arc<Path> {
     let m = matrices(arm, skin, pose);
+    deform_with_matrices(skin, &m)
+}
+
+/// Apply a precomputed rest-to-pose transform for each bone. Shared by traditional
+/// per-shape skins and automatic layer-wide skinning (no extra Shape proxies).
+pub fn deform_with_matrices(skin: &Skin, m: &HashMap<BoneId, Affine>) -> Arc<Path> {
     if m.values().all(|x| *x == Affine::IDENTITY) {
         return skin.rest.clone();
     }

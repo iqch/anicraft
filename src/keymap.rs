@@ -48,6 +48,8 @@ pub fn tool_id(t: Tool) -> &'static str {
     match t {
         Tool::Select => "tool.selection",
         Tool::Subselect => "tool.subselection",
+        Tool::NativeNurbs => "tool.native_nurbs",
+        Tool::NativeNurbsEdit => "tool.native_nurbs_edit",
         Tool::Transform => "tool.free_transform",
         Tool::GradientTransform => "tool.gradient_transform",
         Tool::Width => "tool.width",

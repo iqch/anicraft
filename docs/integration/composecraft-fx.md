@@ -49,6 +49,26 @@ second click on the same FX does not start a duplicate. The editor title contain
 scene, layer and instance. Saving an AniCraft document persists the graph with
 that FX. The session file is temporary; it is not the authoritative document.
 
+## Per-editor Control port (AC-R104)
+
+For every ComposeCraft editor launched by AniCraft, the host selects a separate
+available loopback TCP port. It sets **`COMPOSECRAFT_CONTROL_PORT`** to that
+port in the child process environment only, without changing AniCraft's own
+environment or any other ComposeCraft instance. `ANICRAFT_CONTROL_PORT` remains
+reserved for AniCraft's own Control API.
+
+ComposeCraft reads `COMPOSECRAFT_CONTROL_PORT` at GUI startup and enables the
+loopback Control listener exactly as for `--control PORT`, without requiring
+an extra CLI argument or wrapper. A numeric `--control-port PORT` or
+`--control PORT` explicitly overrides the environment port; `--no-control`
+disables the listener. Without a port in the environment or command line,
+`--control` by itself opens a normal GUI without remoting.
+
+The port is an ephemeral per-process connection parameter, not saved in the
+AniCraft document or the ComposeCraft effect script. If the selected port
+becomes unavailable between allocation and binding, ComposeCraft reports a
+bind error and keeps its GUI open; it does not fall back to a shared port.
+
 ## Sync and document updates
 
 The ComposeCraft GUI starts with `--anicraft-effect-file SESSION.json`,

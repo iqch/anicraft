@@ -1,7 +1,0 @@
-# AC-MERGE-R03 — Inspect
-
-Extract to the AniCraft checkout root. This delta adds a standalone Inspect script and replaces the merge README. It supersedes the R02 Inspect launcher. Do not run the old Baseline or Prepare launchers yet.
-
-Run `pws-20261128_012613.ps1` in PowerShell 7 from any directory. The first filesystem action is Set-Location to `C:\Users\papoi\Documents\GitHub\anicraft`. No helper scripts are needed. The same script is supplied separately and shown in the response. No fetch, build, update, staging, commit, merge or push is performed. Git optional locks and fsmonitor are disabled for the inspection commands. Writes are limited to `scripts/merge/logs/` (and toolchain commands may have their own environment effects). The output ZIP path is printed as RESULT_ZIP. If the project root is missing/invalid or the output path cannot be created, a report may not be available. Inspect the log for private paths or other sensitive details before sharing.
-
-After reviewing Inspect output, supply an explicit checkpoint script tailored to the state of the checkout. Baseline and Prepare remain later steps; never resolve conflicts or publish automatically. Every executable script must be supplied in full in the chat and as a standalone downloadable cmd-<timestamp>.cmd or pws-<timestamp>.ps1 file. It must explicitly enter the intended absolute working directory before operating on the project and must preserve its result for return. Persistent files are supplied as project-relative delta entries under scripts/merge/. No VectorCraft rollback.

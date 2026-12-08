@@ -85,7 +85,7 @@ fn nested_symbols_compose_transforms_and_cycles_terminate() {
         },
     );
     tl.layers.push(Arc::new(layer));
-    d.library.push(Arc::new(Symbol { id: sid, name: "loop".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: tl }));
+    d.library.push(Arc::new(Symbol { usd: None,  id: sid, name: "loop".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: tl }));
     push(
         layer0(&mut d),
         0,
@@ -140,7 +140,7 @@ fn masks_inside_symbols_nest_in_the_instance_clip() {
     // The main timeline's masked layer holds an instance of a symbol that has its own mask.
     let mut d = mask_doc();
     let sid = SymbolId(99);
-    d.library.push(Arc::new(Symbol { id: sid, name: "masked inside".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: mask_doc().timeline(0).clone() }));
+    d.library.push(Arc::new(Symbol { usd: None,  id: sid, name: "masked inside".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: mask_doc().timeline(0).clone() }));
     let inst = Element {
         id: ElementId(60),
         name: String::new(),
@@ -316,7 +316,7 @@ fn movie_clips_play_their_own_timeline_graphics_keep_step_buttons_hold_up() {
         })
         .collect();
     let mut d = Document::default();
-    d.library.push(Arc::new(Symbol { id: sid, name: "Clip".into(), kind: SymbolKind::MovieClip, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: vec![Arc::new(st)] } }));
+    d.library.push(Arc::new(Symbol { usd: None,  id: sid, name: "Clip".into(), kind: SymbolKind::MovieClip, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: vec![Arc::new(st)] } }));
     // The same instance on two keyframes back to back (frames 0–4 and 5–11), moved on the second.
     let inst = |x: f32| Element {
         id: ElementId(60),
@@ -560,7 +560,7 @@ fn instance_filters_tween_when_they_pair_up() {
     use crate::Filter;
     let mut d = Document::default();
     let sid = SymbolId(90);
-    d.library.push(Arc::new(Symbol { id: sid, name: "Clip".into(), kind: SymbolKind::MovieClip, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: vec![Arc::new(Layer::new(LayerId(91), "x"))] } }));
+    d.library.push(Arc::new(Symbol { usd: None,  id: sid, name: "Clip".into(), kind: SymbolKind::MovieClip, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: vec![Arc::new(Layer::new(LayerId(91), "x"))] } }));
     let inst = |filters: Vec<Filter>| Element { id: ElementId(92), name: String::new(), transform: Affine::IDENTITY, color: ColorEffect::default(), kind: ElementKind::Symbol { symbol: sid, loop_mode: Default::default(), first_frame: 0, blend: Default::default(), filters: filters.into_iter().map(Into::into).collect(), events: Vec::new(), pivot: None, playback: Default::default() } };
     let blur = |b: f32| Filter::Blur { blur_x: b, blur_y: b, quality: 1 };
     let mut tw = Tween::new(Easing::Linear, TweenKind::Classic);
@@ -1128,7 +1128,7 @@ fn layers_long_outlines_and_long_libraries_count_as_work() {
     assert!(dl.left_out && dl.items.len() * 2 < plain, "{} of {plain}", dl.items.len());
     // The same symbols behind several thousand others: every lookup walks past them.
     let mut far = doubling_doc(31);
-    let mut library: Vec<Arc<Symbol>> = (0..8 * crate::eval::LIBRARY_ENTRIES_PER_UNIT as u64).map(|i| Arc::new(Symbol { id: SymbolId(1_000_000 + i), name: String::new(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline::default() })).collect();
+    let mut library: Vec<Arc<Symbol>> = (0..8 * crate::eval::LIBRARY_ENTRIES_PER_UNIT as u64).map(|i| Arc::new(Symbol { usd: None,  id: SymbolId(1_000_000 + i), name: String::new(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline::default() })).collect();
     library.append(&mut far.library);
     far.library = library;
     let dl = evaluate(&far, 0);
@@ -1201,7 +1201,7 @@ fn movie_clip_continue_before_loops_backwards_from_first_instance_frame() {
         key.elements.push(Arc::new(shape_el(822 + u64::from(f), f as f32 * 10.0)));
         Arc::new(key)
     }).collect();
-    d.library.push(Arc::new(Symbol {
+    d.library.push(Arc::new(Symbol { usd: None, 
         id: symbol_id, name: "Clip".into(), kind: SymbolKind::MovieClip, linkage: None,
         scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: vec![Arc::new(inner)] },
     }));
@@ -1248,7 +1248,7 @@ fn outside_visibility_hold_freezes_graphic_time_continue_runs() {
         Arc::new(k)
     }).collect();
     tl.layers.push(Arc::new(inner));
-    d.library.push(Arc::new(Symbol { id: sid, name: "Animated Graphic".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: tl }));
+    d.library.push(Arc::new(Symbol { usd: None,  id: sid, name: "Animated Graphic".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: tl }));
     let mut outer = Keyframe::new(5, 1);
     outer.elements.push(Arc::new(Element {
         id: ElementId(205), name: "Instance".into(), transform: Affine::IDENTITY,

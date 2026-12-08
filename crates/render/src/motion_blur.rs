@@ -2,7 +2,7 @@
 //! Uses independent transparent layer buffers and premultiplied weighted accumulation.
 //! A normal sharp frame does not enter this path, keeping existing output unchanged.
 
-use crate::{Pixmap, RenderError, View, MAX_PIXELS, apply_layer_fx_to_pixmap_in_view, composite_over, parent_folder, render, render_with_layer_fx, select_layer_with_masks};
+use crate::{FxClock, Pixmap, RenderError, View, MAX_PIXELS, apply_layer_fx_to_pixmap_in_view, composite_over, parent_folder, render, render_with_layer_fx, select_layer_with_masks};
 use anicraft_doc::{DisplayList, Document, LayerId, LayerKind, Rgba, SamplingMode, SubpixelFilter, evaluate_scene, evaluate_scene_camera, evaluate_scene_fractional, evaluate_scene_camera_fractional};
 use anicraft_geom::Affine;
 use rayon::prelude::*;
@@ -80,7 +80,7 @@ fn layer_fx_inside_folder(timeline: &anicraft_doc::Timeline, folder: LayerId) ->
         .map(|(_, l)| (l.id, l.fx_stack.clone())).collect()
 }
 
-fn masked_folder_at(doc: &Document, scene: usize, frame: i32, folder: LayerId, display: DisplayList, view: &View, apply_filters: bool) -> Result<Pixmap, RenderError> {
+fn masked_folder_at(doc: &Document, scene: usize, clock: FxClock, folder: LayerId, display: DisplayList, view: &View, apply_filters: bool) -> Result<Pixmap, RenderError> {
     let timeline = doc.timeline(scene);
     let subset = select_folder_with_masks(display, folder, timeline);
     let mut transparent = *view;
@@ -89,7 +89,7 @@ fn masked_folder_at(doc: &Document, scene: usize, frame: i32, folder: LayerId, d
         return render(&subset, &transparent).map(|(pm, _)| pm);
     }
     let children = layer_fx_inside_folder(timeline, folder);
-    render_with_layer_fx(doc, scene, frame, &subset, &transparent, &children).map(|(pm, _)| pm)
+    render_with_layer_fx(doc, scene, clock, &subset, &transparent, &children).map(|(pm, _)| pm)
 }
 
 fn has_enabled_folder_parent(timeline: &anicraft_doc::Timeline, mut parent: Option<LayerId>) -> bool {
@@ -121,7 +121,7 @@ fn render_folder_exposure(doc: &Document, scene: usize, local: u32, frame: u32, 
     if !blurred {
         let display = if camera { evaluate_scene_camera(doc, scene, local) } else { evaluate_scene(doc, scene, local) };
         note_sample(left_out, &display);
-        return masked_folder_at(doc, scene, frame as i32, folder, display, base, apply_filters);
+        return masked_folder_at(doc, scene, FxClock::new(frame as i32, f64::from(local)), folder, display, base, apply_filters);
     }
     let limit = doc.scenes.get(scene).map_or(1, |s| s.frame_count()).max(1) as f32;
     if settings.sampling == SamplingMode::Stochastic {
@@ -150,7 +150,7 @@ fn render_folder_exposure(doc: &Document, scene: usize, local: u32, frame: u32, 
             let mut shifted = *base;
             shifted.transform = Affine::translate(-dx, -dy).mul(&base.transform);
             shifted.background = None;
-            let sample = masked_folder_at(doc, scene, frame as i32, folder, display.clone(), &shifted, apply_filters)?;
+            let sample = masked_folder_at(doc, scene, FxClock::new(frame as i32, f64::from(time)), folder, display.clone(), &shifted, apply_filters)?;
             for (dest, pixel) in out.data.iter_mut().zip(sample.data) {
                 for c in 0..4 { dest[c] += pixel[c] * weight * spatial_weight; }
             }
@@ -222,7 +222,7 @@ fn render_stochastic_pixel(
             if !subset.items.is_empty() {
                 let transform = Affine::translate(-(x as f32) - dx, -(y as f32) - dy).mul(&base.transform);
                 let view = View { transform, width: 1, height: 1, background: None };
-                let pixels = if folder { masked_folder_at(doc, scene, frame as i32, layer, subset, &view, apply_filters)? }
+                let pixels = if folder { masked_folder_at(doc, scene, FxClock::new(frame as i32, f64::from(time)), layer, subset, &view, apply_filters)? }
                     else { render(&subset, &view)?.0 };
                 if let Some(pixel) = pixels.data.first() {
                     for channel in 0..4 { sums[channel] += pixel[channel] * weight; }
@@ -279,7 +279,7 @@ pub(crate) fn render_view_motion_blur_noting(doc: &Document, frame: u32, base: &
                 surface
             };
             if apply_filters && !layer.fx_stack.is_empty() {
-                apply_layer_fx_to_pixmap_in_view(&mut composite, Some(doc), &layer.fx_stack, base.transform.mean_scale(), frame as i32, Some(base))?;
+                apply_layer_fx_to_pixmap_in_view(&mut composite, Some(doc), &layer.fx_stack, base.transform.mean_scale(), FxClock::new(frame as i32, f64::from(local)), Some(base))?;
             }
             blend_inside_folder(&mut folders, &mut result, timeline, layer.parent, &composite)?;
             continue;
@@ -301,7 +301,7 @@ pub(crate) fn render_view_motion_blur_noting(doc: &Document, frame: u32, base: &
             // Spatial FX must run on the accumulated full layer, NOT a 1x1
             // stochastic ray: a blur applied to a single pixel has no neighbors.
             if apply_filters && !layer.fx_stack.is_empty() {
-                apply_layer_fx_to_pixmap_in_view(&mut layer_pm, Some(doc), &layer.fx_stack, base.transform.mean_scale(), frame as i32, Some(base))?;
+                apply_layer_fx_to_pixmap_in_view(&mut layer_pm, Some(doc), &layer.fx_stack, base.transform.mean_scale(), FxClock::new(frame as i32, f64::from(local)), Some(base))?;
             }
             blend_inside_folder(&mut folders, &mut result, timeline, layer.parent, &layer_pm)?;
             continue;
@@ -362,7 +362,7 @@ pub(crate) fn render_view_motion_blur_noting(doc: &Document, frame: u32, base: &
         // Evaluate the ordered FX stack once after accumulation so filters have
         // access to neighboring pixels across 64x64 temporal render chunks.
         if apply_filters && !layer.fx_stack.is_empty() {
-            apply_layer_fx_to_pixmap_in_view(&mut layer_pm, Some(doc), &layer.fx_stack, base.transform.mean_scale(), frame as i32, Some(base))?;
+            apply_layer_fx_to_pixmap_in_view(&mut layer_pm, Some(doc), &layer.fx_stack, base.transform.mean_scale(), FxClock::new(frame as i32, f64::from(local)), Some(base))?;
         }
         blend_inside_folder(&mut folders, &mut result, timeline, layer.parent, &layer_pm)?;
     }

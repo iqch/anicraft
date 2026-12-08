@@ -173,7 +173,7 @@ fn every_export_sees_the_pose() {
     let mut k = Keyframe::new(0, 1);
     k.elements.push(Arc::new(Element { id: ElementId(3), name: String::new(), transform: Affine::IDENTITY, color: ColorEffect::default(), kind: ElementKind::Shape(Shape::filled(Path::rect(0.0, -5.0, 100.0, 10.0), Paint::Solid(Rgba::BLACK))) }));
     seg.keyframes = vec![Arc::new(k)];
-    d.library.push(Arc::new(Symbol { id: SEG, name: "Seg".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: vec![Arc::new(seg)] } }));
+    d.library.push(Arc::new(Symbol { usd: None,  id: SEG, name: "Seg".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: vec![Arc::new(seg)] } }));
     d.timeline_mut(0).layers = vec![Arc::new(armature_layer(Easing::Linear))];
     d.sanitize();
     let dl = evaluate(&d, 10);
@@ -324,11 +324,390 @@ fn sanitize_repairs_hostile_slides() {
     assert!(arm.sanitize());
     let b = arm.bone(B2).unwrap();
     assert_eq!((b.slide_x, b.slide_y, b.spring), (None, Some(Limits { min: -MAX_SLIDE, max: MAX_SLIDE }), None));
-    let mut p = Pose(vec![JointAngle { bone: B2, angle: 0.0, x: f32::NAN, y: -1e20 }]);
+    let mut p = Pose(vec![JointAngle { bone: B2, angle: 0.0, x: f32::NAN, y: -1e20, push_along: 0.0, push_normal: 0.0, push_scale: 0.0 }]);
     assert!(p.sanitize());
     assert_eq!(p.slide(B2), Vec2::new(0.0, -MAX_SLIDE));
     // Older poses (no slides) still read; slides of 0 are not written.
     let old: Pose = serde_json::from_str(r#"[{"bone":20,"angle":0.5}]"#).unwrap();
     assert_eq!(old.slide(B1), Vec2::ZERO);
     assert_eq!(serde_json::to_string(&old).unwrap(), r#"[{"bone":20,"angle":0.5}]"#);
+}
+
+#[test]
+fn pushup_falloff_is_independent_and_backward_compatible() {
+    // Existing files have only the original volume radius; their influence must
+    // keep that exact radius until the user explicitly drags the falloff grip.
+    let original: Pushup = serde_json::from_str(r#"{"enabled":true,"radius":12.0}"#).unwrap();
+    assert_eq!(original.falloff_radius, None);
+    assert_eq!(original.falloff(), 12.0);
+    let mut edited = original;
+    edited.falloff_radius = Some(50.0);
+    let back: Pushup = serde_json::from_str(&serde_json::to_string(&edited).unwrap()).unwrap();
+    assert_eq!(back, edited);
+    assert_eq!(back.radius, 12.0);
+    assert_eq!(back.falloff(), 50.0);
+    let outside_old = Vec2::new(30.0, 0.0);
+    let ring = BoneAt {
+        id: B1, head: Vec2::ZERO, tail: Vec2::new(50.0, 0.0),
+        angle: 0.0, slide: Vec2::ZERO,
+        pushup_center: Vec2::new(8.0, 0.0), pushup_base: 12.0,
+        pushup_radius: 12.0, pushup_falloff_radius: original.falloff(), pushup_enabled: true,
+    };
+    assert_eq!(pushup_displacement(&[ring], outside_old), Vec2::ZERO);
+    let broad = BoneAt { pushup_falloff_radius: edited.falloff(), ..ring };
+    assert!(pushup_displacement(&[broad], outside_old).x > 0.0);
+    assert_eq!(pushup_displacement(&[broad], Vec2::new(51.0, 0.0)), Vec2::ZERO);
+    // Disabling Pushup is neutral even when the influence ring remains authored.
+    assert_eq!(pushup_displacement(&[BoneAt { pushup_enabled: false, ..broad }], outside_old), Vec2::ZERO);
+    assert_eq!(Pushup { falloff_radius: Some(f32::INFINITY), ..original }.sanitized().falloff(), 12.0);
+}
+
+#[test]
+fn joint_pins_survive_roundtrip_and_legacy_bone_pins_are_migrated() {
+    let (mut arm, _) = chain();
+    arm.set_joint_pin(ARM, true);
+    assert!(arm.joint_pinned(ARM));
+    assert!(!arm.joint_pinned(HAND));
+    let stored = serde_json::to_string(&arm).expect("serialize armature with joint pin");
+    let restored: Armature = serde_json::from_str(&stored).expect("read joint pin");
+    assert!(restored.joint_pinned(ARM));
+    assert!(!restored.bones.iter().any(|b| b.pinned));
+    let mut older = arm.clone();
+    older.set_joint_pin(ARM, false);
+    older.bones[0].pinned = true;
+    let restored: Armature = serde_json::from_str(&serde_json::to_string(&older).unwrap()).unwrap();
+    assert!(restored.joint_pinned(ARM));
+}
+
+#[test]
+fn t_pose_disables_keyed_angles_without_erasing_them() {
+    let (mut arm, _) = chain();
+    let mut layer = Layer::new(LayerId(1001), "skeleton");
+    layer.kind = LayerKind::Armature;
+    let mut kf = Keyframe::new(0, 10);
+    kf.pose.set(B1, FRAC_PI_2);
+    layer.keyframes = vec![Arc::new(kf)];
+    layer.armature = Some(Arc::new(arm.clone()));
+    assert!(pose_at(&layer,0).is_some_and(|p| p.angle(B1).abs() > 0.5));
+    arm.t_pose = true;
+    layer.armature = Some(Arc::new(arm));
+    assert_eq!(pose_at(&layer,0).map(|p|p.angle(B1)),Some(0.0));
+    assert!(layer.keyframes[0].pose.angle(B1).abs() > 0.5);
+}
+
+#[test]
+fn layer_rig_joint_styles_are_independent_from_legacy_bone_fields() {
+    let mut bone = Bone::new(B1, ROOT, ARM, Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0), Affine::IDENTITY);
+    bone.layer_joint = true;
+    let mut arm = Armature { bones: vec![bone], ..Default::default() };
+    arm.joint_style_mut(ROOT).color = Some(Rgba::hex(0x22aa88));
+    arm.joint_style_mut(ROOT).pushup.radius = 39.0;
+    arm.joint_style_mut(ARM).color = Some(Rgba::hex(0xee7711));
+    arm.bone_mut(B1).unwrap().attraction_head = 34.0;
+    arm.bone_mut(B1).unwrap().attraction_tail = 112.0;
+    let json = serde_json::to_string(&arm).unwrap();
+    let loaded: Armature = serde_json::from_str(&json).unwrap();
+    assert_eq!(loaded.joint_color(ROOT), Some(Rgba::hex(0x22aa88)));
+    assert_eq!(loaded.joint_color(ARM), Some(Rgba::hex(0xee7711)));
+    assert_eq!(loaded.joint_pushup(ROOT).radius, 39.0);
+    assert_eq!(loaded.bone(B1).unwrap().attraction_head, 34.0);
+    assert_eq!(loaded.bone(B1).unwrap().attraction_tail, 112.0);
+    assert_eq!(pushup_circles(&loaded, &[], &Pose::default()).len(), 2, "root and terminal joints require separate Pushup circles");
+    assert!(loaded.bone(B1).unwrap().color.is_none(), "modern bones no longer own colours");
+}
+
+#[test]
+fn older_modern_bone_pushup_and_colour_migrate_to_joint() {
+    let mut bone = Bone::new(B1, ROOT, ARM, Vec2::ZERO, Vec2::new(30.0, 0.0), Affine::IDENTITY);
+    bone.layer_joint = true;
+    bone.color = Some(Rgba::hex(0xaabbcc));
+    bone.pushup.radius = 63.0;
+    let previous = Armature { bones: vec![bone], ..Default::default() };
+    let loaded: Armature = serde_json::from_str(&serde_json::to_string(&previous).unwrap()).unwrap();
+    assert_eq!(loaded.joint_color(ROOT), Some(Rgba::hex(0xaabbcc)));
+    assert_eq!(loaded.joint_pushup(ROOT).radius, 63.0);
+    assert!(loaded.bone(B1).unwrap().color.is_none());
+}
+
+#[test]
+fn layer_rig_joint_pushup_limits_are_used_for_pose_and_interpolation() {
+    let mut first = bone(B1, ROOT, ARM);
+    first.layer_joint = true;
+    let mut rig = Armature { bones: vec![first], ..Default::default() };
+    rig.joint_style_mut(ROOT).pushup.scale = Some(Limits { min: 0.75, max: 1.25 });
+    let mut pose = Pose::default();
+    pose.set_pushup(B1, 0.0, 0.0, 2.0);
+    assert_eq!(pose.allowed(&rig).pushup(B1).2, 1.25);
+    let other = Pose::default();
+    assert_eq!(pose.lerp(&other, 0.5, &rig).pushup(B1).2, 1.25);
+    assert_eq!(pose.lerp(&other, 1.0, &rig).pushup(B1).2, 1.0);
+}
+
+#[test]
+fn layer_rig_joints_remain_shared_even_with_inconsistent_old_pose_slides() {
+    // Two outgoing root bones, followed by a branch at the first bone's tail.
+    // An older key may slide just one outgoing bone; another may slide a
+    // connected bone away from its incoming joint. Neither can split a node.
+    let origin = ElementId(201);
+    let elbow = ElementId(202);
+    let left = ElementId(203);
+    let right = ElementId(204);
+    let ids = [BoneId(301), BoneId(302), BoneId(303)];
+    let mut rig = Armature::default();
+    for (id, parent, child, head, tail) in [
+        (ids[0], origin, elbow, Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0)),
+        (ids[1], origin, right, Vec2::new(4.0, -5.0), Vec2::new(0.0, 100.0)),
+        (ids[2], elbow, left, Vec2::new(108.0, 15.0), Vec2::new(160.0, 60.0)),
+    ] {
+        let mut b = Bone::new(id, parent, child, head, tail, Affine::IDENTITY);
+        b.layer_joint = true;
+        rig.bones.push(b);
+    }
+    let mut pose = Pose::default();
+    pose.set(ids[0], 0.4);
+    pose.set(ids[1], -0.7);
+    pose.set(ids[2], 0.2);
+    pose.set_slide(ids[0], Vec2::new(25.0, -15.0));
+    pose.set_slide(ids[1], Vec2::new(-100.0, 300.0));
+    pose.set_slide(ids[2], Vec2::new(500.0, -100.0));
+    let shown = bones_at(&rig, &[], &pose);
+    assert!(close(shown[0].head, shown[1].head, 1e-4), "root branches must have one joint");
+    assert!(close(shown[0].tail, shown[2].head, 1e-4), "connected bones cannot detach");
+    assert_eq!(shown[2].slide, Vec2::ZERO);
+    let allowed = pose.allowed(&rig);
+    assert_eq!(allowed.slide(ids[0]), allowed.slide(ids[1]));
+    assert_eq!(allowed.slide(ids[2]), Vec2::ZERO);
+    let tween = Pose::default().lerp(&pose, 0.5, &rig);
+    assert_eq!(tween.slide(ids[0]), tween.slide(ids[1]));
+    assert_eq!(tween.slide(ids[2]), Vec2::ZERO);
+    rig.sanitize();
+    assert_eq!(rig.bone(ids[2]).unwrap().head, rig.bone(ids[0]).unwrap().tail);
+    assert_eq!(rig.bone(ids[1]).unwrap().head, rig.bone(ids[0]).unwrap().head);
+    let shown = bones_at(&rig, &[], &pose);
+    assert!(close(shown[0].tail, shown[2].head, 1e-4));
+}
+
+
+#[test]
+fn layer_rig_angle_spring_preserves_shared_rest_angle_without_mutating_keys() {
+    // Two branches from one physical node share the angular correction.
+    // The reference angle is independent of which bone was selected first.
+    let root = ElementId(710);
+    let tips = [ElementId(711), ElementId(712)];
+    let bones = [BoneId(720), BoneId(721)];
+    let mut a = Bone::new(bones[0], root, tips[0], Vec2::ZERO, Vec2::new(100.0, 0.0), Affine::IDENTITY);
+    let mut b = Bone::new(bones[1], root, tips[1], Vec2::ZERO, Vec2::new(0.0, 100.0), Affine::IDENTITY);
+    a.layer_joint = true;
+    b.layer_joint = true;
+    let mut arm = Armature { bones: vec![a, b], ..Default::default() };
+    let (joint, first, second, rest_angle) = arm.angle_link_geometry(bones[0], bones[1]).unwrap();
+    assert_eq!(joint, root);
+    arm.angle_links.push(AngleLink { id: 730, name: "Elbow".into(), enabled: true, joint, first, second, rest_angle, stiffness: 1.0 });
+    let mut keyed = Pose::default();
+    keyed.set(first, 0.7);
+    keyed.set(second, -1.3);
+    let preserved = keyed.clone();
+    let evaluated = arm.constrained_pose(&keyed);
+    assert!((evaluated.angle(second) - evaluated.angle(first)).abs() < 1e-4);
+    let mean = (keyed.angle(first) + keyed.angle(second)) * 0.5;
+    assert!((evaluated.angle(first) - mean).abs() < 1e-4, "the first bone must share the correction");
+    assert!((evaluated.angle(second) - mean).abs() < 1e-4, "the second bone must share the correction");
+    let shown = bones_at(&arm, &[], &keyed);
+    assert!(close(shown[0].head, shown[1].head, 1e-4));
+    let ray_a = shown[0].tail - shown[0].head;
+    let ray_b = shown[1].tail - shown[1].head;
+    let angled = ray_a.cross(ray_b).atan2(ray_a.dot(ray_b));
+    assert!((angled - rest_angle).abs() < 1e-4);
+    assert_eq!(keyed, preserved, "evaluating a spring may not rewrite Timeline keys");
+    let serialized = serde_json::to_string(&arm).unwrap();
+    let loaded: Armature = serde_json::from_str(&serialized).unwrap();
+    assert_eq!(loaded.angle_links, arm.angle_links);
+    arm.angle_links[0].enabled = false;
+    let unlinked = arm.constrained_pose(&keyed);
+    assert!((unlinked.angle(second) - keyed.angle(second)).abs() < 1e-4);
+    arm.angle_links[0].enabled = true;
+    arm.angle_links[0].stiffness = 0.25;
+    let soft = arm.constrained_pose(&keyed);
+    assert!((soft.angle(second) - keyed.angle(second)).abs() < (evaluated.angle(second) - keyed.angle(second)).abs());
+}
+
+#[test]
+fn layer_rig_angle_spring_survives_rest_pose_but_drops_removed_bones() {
+    let nodes = [ElementId(810), ElementId(811), ElementId(812)];
+    let ids = [BoneId(820), BoneId(821)];
+    let mut a = Bone::new(ids[0], nodes[0], nodes[1], Vec2::ZERO, Vec2::new(50.0, 0.0), Affine::IDENTITY);
+    let mut b = Bone::new(ids[1], nodes[1], nodes[2], Vec2::new(50.0, 0.0), Vec2::new(100.0, 0.0), Affine::IDENTITY);
+    a.layer_joint = true;
+    b.layer_joint = true;
+    let mut rig = Armature { bones: vec![a, b], ..Default::default() };
+    let (joint, first, second, rest_angle) = rig.angle_link_geometry(ids[0], ids[1]).unwrap();
+    rig.angle_links.push(AngleLink { id: 830, name: String::new(), enabled: true, joint, first, second, rest_angle, stiffness: 1.0 });
+    let mut keyed = Pose::default();
+    keyed.set(first, 0.4);
+    keyed.set(second, -0.6);
+    let result = rig.constrained_pose(&keyed);
+    assert!(result.angle(second).abs() < 1e-4, "a child spring follows the parent's rotation without an extra local bend");
+    rig.t_pose = true;
+    assert_eq!(rig.constrained_pose(&keyed).angle(second), keyed.angle(second));
+    rig.t_pose = false;
+    rig.bones.pop();
+    rig.sanitize();
+    assert!(rig.angle_links.is_empty(), "no orphan angle-spring objects may survive bone removal");
+}
+
+#[test]
+fn layer_rig_pinned_is_hard_and_sticky_is_soft_even_with_keyed_motion() {
+    let root = ElementId(9101);
+    let mid = ElementId(9102);
+    let tip = ElementId(9103);
+    let a = BoneId(9104);
+    let b = BoneId(9105);
+    let mut first = Bone::new(a, root, mid, Vec2::ZERO, Vec2::new(100.0, 0.0), Affine::IDENTITY);
+    let mut second = Bone::new(b, mid, tip, Vec2::new(100.0, 0.0), Vec2::new(200.0, 0.0), Affine::IDENTITY);
+    first.layer_joint = true;
+    second.layer_joint = true;
+    let mut rig = Armature { bones: vec![first, second], ..Default::default() };
+    let mut keyed = Pose::default();
+    keyed.set(a, 0.85);
+    keyed.set(b, -0.45);
+    keyed.set_slide(a, Vec2::new(20.0, 30.0));
+    let original = bones_at(&rig, &[], &keyed);
+    let target = Vec2::new(200.0, 0.0);
+    let original_error = original[1].tail.distance(target);
+    assert!(original_error > 15.0);
+
+    rig.set_joint_sticky(tip, Some(0.9));
+    assert!(!rig.joint_pinned(tip));
+    let soft = bones_at(&rig, &[], &keyed);
+    let soft_error = soft[1].tail.distance(target);
+    assert!(soft_error > 0.1 && soft_error < original_error, "sticky must pull toward T-pose, not freeze: {soft_error}");
+    let restored: Armature = serde_json::from_str(&serde_json::to_string(&rig).unwrap()).unwrap();
+    assert_eq!(restored.joint_stickiness(tip), Some(0.9));
+
+    rig.set_joint_pin(tip, true);
+    assert!(rig.joint_pinned(tip));
+    assert_eq!(rig.joint_stickiness(tip), None, "pin and sticky are mutually exclusive");
+    let hard = bones_at(&rig, &[], &keyed);
+    assert!(hard[1].tail.distance(target) < 1e-4, "pinned tip must not move");
+    assert!(hard[0].tail.distance(hard[1].head) < 1e-4, "pin must keep shared nodes welded");
+    let (joint, first, second, rest_angle) = rig.angle_link_geometry(a, b).unwrap();
+    rig.angle_links.push(AngleLink { id: 9110, name: "spring".into(), enabled: true, joint, first, second, rest_angle, stiffness: 1.0 });
+    let with_spring = bones_at(&rig, &[], &keyed);
+    assert!(with_spring[1].tail.distance(target) < 1e-4, "angle spring cannot override hard pin");
+    rig.angle_links.clear();
+    assert_eq!(keyed.angle(a), 0.85, "constraints must not rewrite keyed motion");
+    rig.set_joint_pin(tip, false);
+    assert!(bones_at(&rig, &[], &keyed)[1].tail.distance(target) > 15.0);
+}
+
+#[test]
+fn layer_rig_pinned_root_allows_rotation_but_no_translation() {
+    let root = ElementId(9201);
+    let tip = ElementId(9202);
+    let bone_id = BoneId(9203);
+    let mut bone = Bone::new(bone_id, root, tip, Vec2::new(5.0, 10.0), Vec2::new(80.0, 10.0), Affine::IDENTITY);
+    bone.layer_joint = true;
+    let mut rig = Armature { bones: vec![bone], ..Default::default() };
+    rig.set_joint_pin(root, true);
+    let mut pose = Pose::default();
+    pose.set_slide(bone_id, Vec2::new(100.0, -50.0));
+    pose.set(bone_id, 0.65);
+    let placed = bones_at(&rig, &[], &pose);
+    assert!(placed[0].head.distance(Vec2::new(5.0, 10.0)) < 1e-4);
+    assert!((placed[0].angle - 0.65).abs() < 1e-5);
+}
+
+#[test]
+fn layer_rig_skinning_settings_round_trip_without_changing_old_defaults() {
+    let old: Armature = serde_json::from_str(r#"{"bones":[]}"#).unwrap();
+    assert_eq!(old.skinning_method, SkinningMethod::Geodesic);
+    assert_eq!(old.harmonic_iterations, HARMONIC_DEFAULT_ITERATIONS);
+    assert_eq!(old.harmonic_open_width, HARMONIC_DEFAULT_OPEN_WIDTH);
+    let mut harmonic = old.clone();
+    harmonic.skinning_method = SkinningMethod::Harmonic;
+    harmonic.harmonic_iterations = 128;
+    harmonic.harmonic_open_width = 24.0;
+    let saved = serde_json::to_string(&harmonic).unwrap();
+    let loaded: Armature = serde_json::from_str(&saved).unwrap();
+    assert_eq!(loaded, harmonic);
+    assert_eq!(old, Armature::default());
+}
+
+#[test]
+fn angle_springs_are_undirected_and_many_can_share_a_joint() {
+    let root = ElementId(9801);
+    let ids = [BoneId(9802), BoneId(9803), BoneId(9804)];
+    let tips = [ElementId(9805), ElementId(9806), ElementId(9807)];
+    let directions = [Vec2::new(100.0, 0.0), Vec2::new(0.0, 100.0), Vec2::new(-100.0, 0.0)];
+    let bones: Vec<_> = ids.iter().zip(tips).zip(directions).map(|((&id, tip), end)| {
+        let mut b = Bone::new(id, root, tip, Vec2::ZERO, end, Affine::IDENTITY);
+        b.layer_joint = true;
+        b
+    }).collect();
+    let mut rig = Armature { bones, ..Default::default() };
+    for (index, pair) in [(ids[0], ids[1]), (ids[1], ids[2])].into_iter().enumerate() {
+        let (joint, first, second, rest_angle) = rig.angle_link_geometry(pair.0, pair.1).unwrap();
+        rig.angle_links.push(AngleLink { id: 9850 + index as u64, name: String::new(), enabled: true, joint, first, second, rest_angle, stiffness: 1.0 });
+    }
+    rig.sanitize();
+    assert_eq!(rig.angle_links.len(), 2, "two links at the same joint are valid");
+    let mut keyed = Pose::default();
+    keyed.set(ids[0], 0.9);
+    keyed.set(ids[1], -0.5);
+    keyed.set(ids[2], 0.1);
+    let result = rig.constrained_pose(&keyed);
+    assert!((result.angle(ids[0]) - keyed.angle(ids[0])).abs() > 0.01, "the first endpoint responds too");
+    assert!((result.angle(ids[2]) - keyed.angle(ids[2])).abs() > 0.01, "multiple links can share a bone");
+    let json = serde_json::to_string(&rig).unwrap();
+    let loaded: Armature = serde_json::from_str(&json).unwrap();
+    assert_eq!(loaded.angle_links, rig.angle_links);
+    let mut legacy: serde_json::Value = serde_json::from_str(&json).unwrap();
+    if let Some(link) = legacy["angle_links"].as_array_mut().and_then(|links| links.get_mut(0)).and_then(|item| item.as_object_mut()) {
+        let first = link.remove("first").unwrap();
+        let second = link.remove("second").unwrap();
+        link.insert("driver".into(), first);
+        link.insert("follower".into(), second);
+    }
+    let reloaded: Armature = serde_json::from_value(legacy).unwrap();
+    assert_eq!(reloaded.angle_links, rig.angle_links, "legacy driver/follower fields deserialize as an undirected pair");
+}
+
+#[test]
+fn spring_rest_angle_is_measured_from_edited_tpose_geometry() {
+    let root = ElementId(9901);
+    let mid = ElementId(9902);
+    let tip = ElementId(9903);
+    let id0 = BoneId(9904);
+    let id1 = BoneId(9905);
+    let mut a = Bone::new(id0, root, mid, Vec2::ZERO, Vec2::new(100.0, 0.0), Affine::IDENTITY);
+    let mut b = Bone::new(id1, mid, tip, Vec2::new(100.0, 0.0), Vec2::new(140.0, 40.0), Affine::IDENTITY);
+    a.layer_joint = true;
+    b.layer_joint = true;
+    let mut rig = Armature { bones: vec![a,b], t_pose: true, ..Default::default() };
+    let (joint, first, second, rest_angle) = rig.angle_link_geometry(id0, id1).unwrap();
+    rig.angle_links.push(AngleLink { id: 9910, name: String::new(), enabled: true, joint, first, second, rest_angle, stiffness: 1.0 });
+    let old = rig.angle_links[0].rest_angle;
+    rig.bones[0].head = Vec2::new(0.0, 65.0);
+    rig.refresh_angle_link_rest();
+    assert!((rig.angle_links[0].rest_angle - old).abs() > 0.1);
+    assert_eq!(rig.angle_links[0].rest_angle, rig.angle_link_geometry(id0, id1).unwrap().3);
+}
+
+#[test]
+fn joint_effector_roundtrip_does_not_conflict_with_pin_or_sticky() {
+    let a = BoneId(9961);
+    let root = ElementId(9962);
+    let tip = ElementId(9963);
+    let mut bone = Bone::new(a, root, tip, Vec2::ZERO, Vec2::new(50.0, 0.0), Affine::IDENTITY);
+    bone.layer_joint = true;
+    let mut rig = Armature { bones: vec![bone], ..Default::default() };
+    rig.joint_effectors.push(crate::armature::JointEffector { joint: tip, clip: ElementId(9999), strength: 0.75 });
+    rig.set_joint_sticky(tip, Some(0.8));
+    rig.set_joint_pin(tip, true);
+    rig.sanitize();
+    assert_eq!(rig.joint_effector(tip).unwrap().clip, ElementId(9999));
+    assert!(rig.joint_pinned(tip));
+    let text = serde_json::to_string(&rig).unwrap();
+    let loaded: Armature = serde_json::from_str(&text).unwrap();
+    assert_eq!(loaded.joint_effector(tip), rig.joint_effector(tip));
 }

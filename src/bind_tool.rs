@@ -232,6 +232,7 @@ pub fn click(app: &mut App, xf: Xf, p: Pos2, shift: bool, command: bool) {
         return;
     }
     app.bone_sel = None;
+    app.joint_sel = None;
     app.bind.point = None;
 }
 
@@ -302,6 +303,7 @@ pub fn drag_end(app: &mut App, start: Pos2, cur: Pos2, shift: bool, command: boo
 /// The points of every shape with bones (with the Bind tool in hand), and the box being dragged; with
 /// Paint Weights on, the picked bone's weights as a heat map and the brush under the pointer.
 pub fn draw(app: &App, painter: &egui::Painter, xf: Xf) {
+    if crate::bone_tool::modern_active(app) { return; }
     if app.tool != Tool::Bind {
         return;
     }

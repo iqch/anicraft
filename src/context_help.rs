@@ -16,6 +16,7 @@ pub fn tool_topic(t: Tool) -> &'static str {
     match t {
         Tool::Select => "drawing.md#the-tools",
         Tool::Subselect => "drawing.md#editing-points-with-subselection",
+        Tool::NativeNurbs | Tool::NativeNurbsEdit => "drawing.md#editing-points-with-subselection",
         Tool::Transform => "drawing.md#transforming-artwork",
         Tool::Warp => "masks-guides-camera-bones.md#asset-warp",
         Tool::GradientTransform => "drawing.md#gradients-and-bitmap-fills",
@@ -38,6 +39,7 @@ pub fn tool_topic(t: Tool) -> &'static str {
 pub fn panel_topic(p: Panel) -> &'static str {
     match p {
         Panel::Properties => "workspace.md#properties",
+        Panel::Hydra => "workspace.md#properties",
         Panel::Align => "drawing.md#align-and-distribute",
         Panel::Colour => "drawing.md#choosing-colours",
         Panel::Library => "symbols-and-library.md#the-library-panel",

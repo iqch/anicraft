@@ -367,6 +367,7 @@ pub const PATH_PARAMS: &[(&str, &[(&str, Access)])] = &[
     ("swatch.export", &[("path", Write)]),
     ("swatch.import", &[("path", Read)]),
     ("data.import_table", &[("path", Read)]),
+    ("native.import_curve_file", &[("path", Read)]),
     ("plugin.install", &[("path", Read)]),
     ("plugin.reload", &[("folder", Read)]),
     ("macro.run", &[("path", Read), ("folder", Read)]),
@@ -382,6 +383,7 @@ pub const PATH_PARAMS: &[(&str, &[(&str, Access)])] = &[
 /// folder id, a motion path), or that only edit a list kept in memory.
 pub const NOT_FILES: &[&str] = &[
     "find.goto",
+    "object_api.set_properties",
     "layer.delete",
     "layer.move",
     "layer.duplicate",

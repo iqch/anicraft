@@ -65,6 +65,8 @@ pub struct FrameJob {
     /// View-only global bypass controls; do not affect export or Document.
     pub preview_motion_blur: bool,
     pub preview_fx: bool,
+    /// Native object raster resolution relative to authored local pixels. Export is 1:1.
+    pub native_scale: f32,
     /// A symbol open in place, in front of the picture (ADR 0045): onion skin composes its own
     /// frames (ADR 0051). Set with [`FrameJob::inside`].
     pub front: Option<Arc<Front>>,
@@ -78,6 +80,23 @@ impl FrameJob {
     pub fn uses_composecraft_fx(&self) -> bool {
         let (scene, _) = self.doc.locate(self.frame);
         self.preview_fx && anicraft_render::scene_uses_composecraft_fx(&self.doc, scene)
+    }
+
+    /// Stage-only: reevaluate Native NURBS at the presented pixel density.
+    /// Its scene key must change even though ordinary vector geometry is identical.
+    pub fn with_native_scale(mut self, scale: f32) -> FrameJob {
+        let scale = if scale.is_finite() { scale.clamp(1.0, 8.0) } else { 1.0 };
+        if scale.to_bits() != self.native_scale.to_bits() {
+            let mix = |k: u64| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (k, "native-scale", scale.to_bits()).hash(&mut h);
+                h.finish()
+            };
+            self.scene = mix(self.scene);
+            self.key = mix(self.key);
+        }
+        self.native_scale = scale;
+        self
     }
 
     pub fn preview_effects(mut self, motion_blur: bool, fx: bool) -> FrameJob {
@@ -151,6 +170,21 @@ impl FrameJob {
     /// What the job draws: its frame with what its onion settings add (ADR 0047), on the open
     /// symbol's own timeline when there is one (ADR 0051).
     pub fn display_list(&self) -> DisplayList {
+        // Native preview quality is allowed to rise with Stage zoom, but the evaluation
+        // still has a hard shared bitmap budget. An oversized preview sets `left_out`;
+        // caching that partial scene would make the *artwork* vanish while bones and
+        // other tool overlays remain visible. Retry at progressively lower raster
+        // density instead. This changes only ephemeral preview pixels, not exported
+        // images, authored curves, or any frame-to-frame animation state.
+        if self.native_scale <= 1.0 || self.doc.native_objects.is_empty() {
+            return anicraft_doc::with_native_display_scale(self.native_scale, || self.display_list_unscaled());
+        }
+        native_preview_with_fallback(self.native_scale, |scale| {
+            anicraft_doc::with_native_display_scale(scale, || self.display_list_unscaled())
+        })
+    }
+
+    fn display_list_unscaled(&self) -> DisplayList {
         let onion = self.onion.as_ref().filter(|o| o.shows());
         let mut dl = match (&self.front, onion) {
             (Some(front), Some(skin)) => display_list_inside(&self.doc, self.frame, front, skin),
@@ -163,6 +197,19 @@ impl FrameJob {
             for group in &mut dl.groups { group.filters = Arc::from(Vec::new()); }
         }
         dl
+    }
+}
+
+/// Keep the authored scene visible when increasing preview resolution would exceed
+/// the shared native-image work limit. Never retry 1:1/export evaluation: at that
+/// scale a `left_out` result is a genuine document/budget error to report.
+fn native_preview_with_fallback(mut scale: f32, mut evaluate: impl FnMut(f32) -> DisplayList) -> DisplayList {
+    loop {
+        let picture = evaluate(scale);
+        if !picture.left_out || scale <= 1.0 { return picture; }
+        // The extra work at high zoom is quadratic in raster density. Halving the
+        // density gives the next try roughly four times the pixel headroom.
+        scale = (scale * 0.5).max(1.0);
     }
 }
 
@@ -294,7 +341,7 @@ pub fn frame_key(state: StateId, frame: u32, view: &View, onion: Option<&OnionSk
 /// A job whose `scene` is derived from the same inputs as its key.
 pub fn make_job(state: StateId, doc: &Document, frame: u32, view: View, onion: Option<&OnionSkin>) -> FrameJob {
     let onion = onion.filter(|o| o.shows()).copied();
-    FrameJob { key: frame_key(state, frame, &view, onion.as_ref()), raster: 0, set: set_key(state, &view), scene: scene_key(state, frame, onion.as_ref()), doc: doc.clone(), frame, view, onion, camera: false, front: None, reference: None, preview_motion_blur: true, preview_fx: true }
+    FrameJob { key: frame_key(state, frame, &view, onion.as_ref()), raster: 0, set: set_key(state, &view), scene: scene_key(state, frame, onion.as_ref()), doc: doc.clone(), frame, view, onion, camera: false, front: None, reference: None, preview_motion_blur: true, preview_fx: true, native_scale: 1.0 }
 }
 
 /// A job for rasterizer `raster` (from [`RenderService::raster_id`]; 0 is the CPU oracle, and
@@ -1584,6 +1631,44 @@ mod tests {
         let img = svc.render_now(svc.job(1, &doc, 4, view, None));
         assert!(!img.gpu && img.native.is_none() && img.fallback.as_deref() == Some("the GPU returned a wrong-sized image"));
         assert_eq!(img.rgba_premul.len(), 320 * 180 * 4, "the oracle drew it instead");
+    }
+
+    #[test]
+    fn zoom_preview_reduces_native_raster_density_instead_of_dropping_artwork() {
+        let mut scales = Vec::new();
+        let shown = native_preview_with_fallback(5.27, |scale| {
+            scales.push(scale);
+            // Two previews each require ~1 MP at native size. Beyond ~2.8x
+            // their combined raster exceeds the scene's 16 MP cap.
+            DisplayList { left_out: scale > 2.8, ..Default::default() }
+        });
+        assert!(!shown.left_out, "the completed Stage picture may not omit artwork");
+        assert_eq!(scales.len(), 2, "stop once the scene fits the raster budget");
+        assert!(scales[0] > scales[1] && scales[1] > 1.0,
+            "reduce sampling quality while retaining more detail than the base raster");
+    }
+
+    #[test]
+    fn native_preview_at_base_density_does_not_hide_a_real_scene_limit() {
+        let mut tries = 0usize;
+        let shown = native_preview_with_fallback(8.0, |_| {
+            tries += 1;
+            DisplayList { left_out: true, ..Default::default() }
+        });
+        assert!(shown.left_out, "do not conceal errors that also affect the native-resolution scene");
+        assert_eq!(tries, 4, "fall back to native resolution exactly once, without an infinite retry");
+    }
+
+    #[test]
+    fn native_preview_zoom_is_part_of_both_tile_and_scene_cache_keys() {
+        let doc = sample::demo();
+        let view = View { transform: Affine::IDENTITY, width: 320, height: 180, background: Some(doc.stage.background) };
+        let baseline = make_job(1, &doc, 1, view, None);
+        let zoomed = baseline.clone().with_native_scale(2.0);
+        assert_ne!(zoomed.scene, baseline.scene, "different NURBS raster density needs fresh evaluated geometry");
+        assert_ne!(zoomed.key, baseline.key, "the Stage must not reuse a previous zoom's tile");
+        assert_eq!(zoomed.key, baseline.clone().with_native_scale(2.0).key);
+        assert_eq!(baseline.key, baseline.clone().with_native_scale(1.0).key, "export and default preview remain unchanged");
     }
 
     #[test]

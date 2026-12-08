@@ -1,6 +1,6 @@
 # Desktop GUI and workflow refinements
 
-> **Last updated:** 2026-11-16. **Status:** Fork-specific additions layered on top of upstream AniCraft 0.3.0.
+> **Last updated:** 2026-11-30 (R76 source). **Status:** Fork-specific additions layered on top of upstream AniCraft 0.3.0.
 
 This page groups smaller workflow changes that are important for integration but do not justify changing upstream feature design documents. Larger topics have dedicated pages.
 
@@ -33,9 +33,9 @@ See [scene-and-layer-descriptions.md](scene-and-layer-descriptions.md) for data 
 
 ## Docked Python Console
 
-The embedded Python Console is a dockable panel. It can be placed alongside Timeline or elsewhere using normal dock mechanics. The console is persistent for its interpreter session, with proper multiline REPL behavior, history, separate errors, Unicode and emoji support. It was added without turning AniCraft into a Qt application: Qt remains an optional co-host for external tools.
+The embedded Python Console is a dockable panel. It can be placed alongside Timeline or elsewhere using normal dock mechanics. The console is a multi-tab script editor and read-only ANSI transcript, with selection execution, standard text shortcuts, one shared interpreter, and profile persistence every 25 seconds and before Run. Load/Save import/export independent scripts; external file paths are not retained. Previous/Next execution history has been removed. Unicode display depends on the available fonts; full color emoji and terminal emulation are not guaranteed. It was added without turning AniCraft into a Qt application: Qt remains an optional co-host for external tools.
 
-See [python-embedding.md](python-embedding.md).
+See [python-embedding.md](python-embedding.md). The console floats exactly like Timeline; the general native floating-window/main-menu stacking issue remains open. Windows PySide ownership and modal behavior are documented separately in that page.
 
 ## Asset-based icon search
 
@@ -49,7 +49,14 @@ The Layer Properties dialog includes distinct **Before first frame** / **After l
 
 ## Build-time and release workflow
 
-The local Windows Release process builds with the `python` feature and eight jobs, stamps the executable build time in the active build-script implementation, and stages Python runtime files/scripts next to the `.exe`. The working fork was merged from a tested integration branch into the dated `stable_16112026` checkpoint and then into `main`.
+The local Windows Release process (`scripts/build/build.cmd`) builds desktop with the `python` feature and eight jobs, stamps the executable build time, and stages Python runtime files/scripts alongside the executable. The working fork was merged from a tested integration branch into the dated `stable_16112026` checkpoint and then into `main`.
+
+- `target/_cargo_cache`: permanent Cargo target; `target/_cargo_build`: staged publication; `target/release`: published executable(s) and runtime files. Compilation does not remove the currently published application. A successful publication removes staging; if a file is busy or replacement fails, the staged build remains for retry and the transaction attempts rollback.
+- `build.cmd publish` retries an already staged update without rebuilding. A normal invocation also attempts any pending publication first. `build.cmd resume` skips dependency update and clean and uses `--locked`; use it only when the lock already matches the intended sources. A normal build updates shared library dependencies and cleans local release crates, retaining the dependency cache.
+- Reports go to `scripts/build/reports`. The desktop build does not update the CLI; use the separate CLI command in [verification.md](verification.md).
+- `ANICRAFT_SHOW_REVISION=ON` shows the internal revision in the start page/title/About; `ANICRAFT_REVISION` is obsolete. The current source label is AC-R76; a documentation-only change does not change the binary label.
+
+For agent automation, see [agent-object-api.md](agent-object-api.md).
 
 Upstream is developing rapidly. Avoid interpreting a change in `.exe` size alone as breakage. Keep integration/verification work in a temporary branch, preserve a dated stable checkpoint, verify the desktop smoke test, and only then merge into `main`.
 

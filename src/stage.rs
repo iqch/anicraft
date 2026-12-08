@@ -25,6 +25,76 @@ use anicraft_engine::cmds_raw::Grab;
 use egui::{Color32, CursorIcon, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
+/// The adaptive mode replaces incomplete full-colour tile sets with the current frame's
+/// geometric preview. It deliberately never mixes a previous frame's raster with this frame's
+/// outlines: that would make motion impossible to read on busy scenes.
+fn adaptive_outlines_needed(mode: crate::prefs::PlaybackDisplayMode, playing: bool, ready: usize, total: usize) -> bool {
+    playing && mode == crate::prefs::PlaybackDisplayMode::OutlineFallback && ready < total
+}
+
+/// Lightweight, non-authoring Stage view for playback while the full render is pending.
+/// Native NURBS are sampled as curves rather than rendering their raster tiles a second time.
+/// Other scene paths come from the evaluated display list with native raster evaluation disabled.
+/// This preview is intentionally schematic: advanced raster-only details and FX appear when the
+/// complete tile set arrives; exports and document data are never affected.
+fn paint_adaptive_outlines(
+    painter: &egui::Painter, doc: &anicraft_engine::doc::Document,
+    frame: u32, origin: Pos2, zoom: f32, camera: bool,
+) {
+    let stroke = Stroke::new(1.25, Color32::from_rgb(225, 234, 241));
+    let screen = Affine::translate(origin.x, origin.y).mul(&Affine::scale(zoom, zoom));
+    let mut plain_doc = doc.clone();
+    // Evaluating native rasters here would defeat the purpose of the fallback.
+    plain_doc.native_objects = std::sync::Arc::default();
+    let list = anicraft_engine::render_service::display_list_for(&plain_doc, frame, None, camera);
+    let mut points_left = 48_000usize;
+    for item in list.items.iter().filter(|item| !item.guide && item.masks.is_none()) {
+        if points_left == 0 { break; }
+        // A pathological path should not freeze the UI even when only outlines are requested.
+        if item.path.cmds.len() > 12_000 { continue; }
+        for poly in item.path.flatten(&screen.mul(&item.transform), 1.5) {
+            if points_left == 0 { break; }
+            let allowed = poly.points.len().min(points_left);
+            if allowed < 2 { continue; }
+            let points: Vec<Pos2> = poly.points.iter().take(allowed).map(|p| pos2(p.x, p.y)).collect();
+            painter.add(if poly.closed && allowed == poly.points.len() { egui::Shape::closed_line(points, stroke) } else { egui::Shape::line(points, stroke) });
+            points_left -= allowed;
+        }
+    }
+    // Native objects normally enter the DisplayList as *bitmap rectangles*. Draw their
+    // authored mathematical curves instead, without creating a full native raster.
+    let (scene, local_frame) = doc.locate(frame);
+    let timeline = doc.timeline(scene);
+    for obj in doc.native_objects.iter() {
+        if points_left < 2 { break; }
+        let anicraft_engine::doc::NativeOwner::Layer(layer_id) = obj.owner else { continue; };
+        let Some(layer) = timeline.layer(layer_id).filter(|layer| layer.visible) else { continue; };
+        if obj.keyed && !layer.keyframe_at(layer.display_clock(local_frame).unwrap_or(local_frame)).is_some_and(|key| key.native_ids.contains(&obj.id)) { continue; }
+        if !obj.visible { continue; }
+        let Ok((sampled, file)) = obj.sampled(local_frame as f32 + 1.0, None) else { continue; };
+        if !sampled.visible || sampled.opacity <= 0.0 { continue; }
+        for record in file.curves.iter().filter(|record| record.curve.visible) {
+            if points_left < 2 { break; }
+            let n = points_left.min(96);
+            let mut points = Vec::with_capacity(n + 1);
+            for j in 0..=n {
+                let Ok(p) = record.curve.path.evaluate(j as f64 / n as f64) else { continue; };
+                let local = record.curve.xf * p;
+                let q = sampled.transform.apply(Vec2::new(local.x as f32, local.y as f32));
+                if q.x.is_finite() && q.y.is_finite() {
+                    points.push(pos2(origin.x + q.x * zoom, origin.y + q.y * zoom));
+                }
+            }
+            if points.len() > 1 {
+                painter.add(if record.curve.path.is_periodic() { egui::Shape::closed_line(points, stroke) } else { egui::Shape::line(points, stroke) });
+                points_left -= n;
+            }
+        }
+    }
+    painter.text(painter.clip_rect().right_top() + vec2(-8.0, 8.0), egui::Align2::RIGHT_TOP,
+        tr!("Outlines · rendering"), egui::FontId::proportional(12.0), Color32::from_rgb(225, 234, 241));
+}
+
 /// Frames rendered ahead of the playhead during playback.
 const LOOKAHEAD: u32 = 12;
 /// In Auto mode, edits render on the UI thread when the visible tiles last took at most this
@@ -85,6 +155,8 @@ pub struct Cache {
     pub shown_state: Option<anicraft_engine::StateId>,
     /// Movie frame of the picture on screen (playing or scrubbing makes it differ).
     shown_frame: Option<u32>,
+    /// Fully presented Timeline frame, for the Every Frame playback mode.
+    pub playback_presented: Option<(anicraft_engine::StateId, usize, u32)>,
     /// The device scale the stage was laid out at last frame: while it differs from this
     /// frame's the zoom is still changing, and no tiles are asked for.
     last_scale: Option<f32>,
@@ -98,7 +170,7 @@ pub struct Cache {
 
 impl Default for Cache {
     fn default() -> Self {
-        Cache { tiles: Vec::new(), tick: 0, ms: 0.0, ready: (0, 0), canvas: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), canvas_pixels_per_point: 1.0, laid_out: false, service: None, shown_state: None, shown_frame: None, last_scale: None, gpu: Default::default(), drawn_by: None, pattern: None }
+        Cache { tiles: Vec::new(), tick: 0, ms: 0.0, ready: (0, 0), canvas: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), canvas_pixels_per_point: 1.0, laid_out: false, service: None, shown_state: None, shown_frame: None, playback_presented: None, last_scale: None, gpu: Default::default(), drawn_by: None, pattern: None }
     }
 }
 
@@ -119,6 +191,7 @@ impl Cache {
         self.tiles.clear();
         self.shown_state = None;
         self.shown_frame = None;
+        self.playback_presented = None;
         self.last_scale = None;
         self.ready = (0, 0);
         if let Some(s) = &self.service {
@@ -393,7 +466,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
 
     // ---- tools ----------------------------------------------------------------------------
-    let (shift, alt, space, command) = ui.input(|i| (i.modifiers.shift, i.modifiers.alt, i.key_down(Key::Space), i.modifiers.command));
+    let (shift, alt, space, command, ctrl) = ui.input(|i| (i.modifiers.shift, i.modifiers.alt, i.key_down(Key::Space), i.modifiers.command, i.modifiers.ctrl));
     let pointer = resp.hover_pos().or_else(|| resp.interact_pointer_pos());
     app.cursor_stage = pointer.filter(|p| canvas.contains(*p)).map(to_stage);
     let panning = app.tool == Tool::Hand || space || resp.dragged_by(egui::PointerButton::Middle);
@@ -413,7 +486,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // Free Transform's box round the selection: one element's own box, turned as it is, and
     // the transformation point (ADR 0111).
     crate::xform::sync(app);
-    let xf_frame = if app.tool == Tool::Transform && !multi && !preview { crate::xform::frame(app) } else { None };
+    let native_transform = crate::bone_tool::geometry_editable(app, app.s.layer) && app.tool == Tool::Transform && !crate::native_tool::selected_ids(app).is_empty() && !preview && !multi;
+    let xf_frame = if app.tool == Tool::Transform && !multi && !preview && !native_transform { crate::xform::frame(app) } else { None };
     let sel_bounds = if multi { crate::onion::selection_bounds(app) } else { bounds_arr(app.s.selection_bounds()) };
     let sel_rect = sel_bounds.map(|b| Rect::from_min_max(to_screen(Vec2::new(b[0], b[1])), to_screen(Vec2::new(b[2], b[3]))));
     // Shape hint markers take the pointer first with the selection tools (ADR 0023).
@@ -423,15 +497,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let hint_hot = pointer.and_then(hint_at);
     // Test the Free Transform handles before any canvas guides or object picking.
     // Otherwise a marker or guide next to a corner can suppress rotation entirely.
-    let transform_enabled = app.tool == Tool::Transform && !preview && !panning && crate::shape_envelope::shown(app).is_none();
+    let transform_enabled = crate::bone_tool::geometry_editable(app, app.s.layer) && app.tool == Tool::Transform && !preview && !panning && crate::shape_envelope::shown(app).is_none();
+    // Native and Symbol selections now share the same Free Transform frame,
+    // handle hit-testing and rotation maths (including a moved transform point).
+    let native_frame = native_transform.then(|| crate::native_tool::transform_frame(app)).flatten();
     let free_zone_at = |p| {
         if !transform_enabled { None }
+        else if let Some(frame) = native_frame { frame.zone(to_screen, p) }
         else if multi { sel_rect.and_then(|r| xf_zone(r, p)) }
         else { xf_frame.and_then(|f| f.zone(to_screen, p)) }
     };
     let transform_zone = pointer.and_then(free_zone_at);
 
     let xf = crate::pathtools::Xf { origin, zoom };
+    let host_editable = crate::bone_tool::geometry_editable(app, app.s.layer)
+        || (app.tool == Tool::Bind && crate::bone_tool::modern_active(app));
     // Pen pressure, when a tablet reports it (the Brush tool's width follows it).
     let pressure = crate::brushtool::frame_pressure(ui.ctx());
     // Tilt, where the toolkit reports it: the brushes' Tilt options show once it has (ADR 0093).
@@ -460,9 +540,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             _ if let Some(i) = guide_hot => crate::rulers::cursor(app, i),
             _ if let Drag::SliceGuide { guide } = app.drag => guide.cursor(),
             _ if let Some(guide) = slice_hot => guide.cursor(),
-            _ if matches!(app.drag, Drag::Hint { .. } | Drag::CameraPan { .. } | Drag::BonePose { .. } | Drag::WarpPin { .. }) => CursorIcon::Grabbing,
+            _ if matches!(app.drag, Drag::Hint { .. } | Drag::CameraPan { .. } | Drag::BonePose { .. } | Drag::JointPose { .. } | Drag::BoneRotate { .. } | Drag::WarpPin { .. }) => CursorIcon::Grabbing,
             _ if matches!(app.drag, Drag::ArmatureMove { .. }) => CursorIcon::Move,
-            Tool::Select if app.drag == Drag::None && pointer.is_some_and(|p| crate::bone_tool::hit(app, xf, p).is_some()) => CursorIcon::Grab,
+            Tool::Select if app.drag == Drag::None && pointer.is_some_and(|p| crate::bone_tool::pick(app, xf, p).is_some()) => CursorIcon::Grab,
             _ if paused => CursorIcon::NotAllowed,
             Tool::Camera if app.drag == Drag::None && pointer.is_some_and(|p| crate::camera_tool::on_knob(app, &cam_geo, p)) => CursorIcon::Alias,
             Tool::Camera => CursorIcon::Grab,
@@ -478,13 +558,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             Tool::Transform => {
                 let zone = match app.drag {
                     Drag::Transform { kind, .. } | Drag::MultiTransform { kind, .. } => Some(kind),
+                    _ if native_transform => native_frame.zip(pointer).and_then(|(frame, p)| frame.zone(to_screen, p)),
                     _ if multi => sel_rect.zip(pointer).and_then(|(r, p)| xf_zone(r, p)),
                     _ => xf_frame.zip(pointer).and_then(|(f, p)| f.zone(to_screen, p)),
                 };
                 // The arrows follow a turned box (ADR 0111).
-                let turned = if multi { None } else { app.xf.drag.filter(|_| matches!(app.drag, Drag::Transform { .. })).or(xf_frame) };
+                let turned = if multi { None } else if native_transform {
+                    app.xf.drag.filter(|_| matches!(app.drag, Drag::NativeXf { .. })).or(native_frame)
+                } else { app.xf.drag.filter(|_| matches!(app.drag, Drag::Transform { .. })).or(xf_frame) };
                 match zone {
-                    Some(kind) if turned.is_some_and(|f| f.m != Affine::IDENTITY || kind == XfKind::Pivot) => turned.map_or(CursorIcon::Default, |f| f.cursor(kind, to_screen, matches!(app.drag, Drag::Transform { .. }))),
+                    Some(kind) if turned.is_some_and(|f| f.m != Affine::IDENTITY || kind == XfKind::Pivot) => turned.map_or(CursorIcon::Default, |f| f.cursor(kind, to_screen, matches!(app.drag, Drag::Transform { .. } | Drag::NativeXf { .. }))),
                     Some(XfKind::Pivot) => CursorIcon::Grab,
                     Some(XfKind::Scale { hx, hy }) if hx * hy > 0 => CursorIcon::ResizeNwSe,
                     Some(XfKind::Scale { hx, hy }) if hx * hy < 0 => CursorIcon::ResizeNeSw,
@@ -498,7 +581,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     None => CursorIcon::Default,
                 }
             }
-            Tool::Rect | Tool::Oval | Tool::Star | Tool::Line | Tool::Pen | Tool::Pencil | Tool::Brush | Tool::PaintBrush | Tool::Eraser | Tool::PaintBucket | Tool::InkBottle | Tool::Eyedropper | Tool::Bone | Tool::Bind | Tool::Warp => CursorIcon::Crosshair,
+            Tool::Rect | Tool::Oval | Tool::Star | Tool::Line | Tool::Pen | Tool::Pencil | Tool::Brush | Tool::PaintBrush | Tool::Eraser | Tool::PaintBucket | Tool::InkBottle | Tool::Eyedropper | Tool::Bone | Tool::Bind | Tool::Warp | Tool::NativeNurbs | Tool::NativeNurbsEdit => CursorIcon::Crosshair,
             Tool::Text => CursorIcon::Text,
             Tool::Zoom => {
                 if alt {
@@ -516,7 +599,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             && app.tool == Tool::Transform
             && let Some(p) = pointer
         {
-            let centre = sel_rect.map_or(canvas.center(), |r| r.center());
+            let centre = native_frame.map(|f| to_screen(f.point)).or_else(|| sel_rect.map(|r| r.center())).unwrap_or(canvas.center());
             rotate_cursor(&ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("stage_cursor"))), p, p - centre);
         }
     }
@@ -539,13 +622,29 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             if multi { sel_bounds.map(|bounds| (kind, bounds, None)) }
             else { xf_frame.map(|frame| (kind, frame.b, Some(frame))) }
         });
-        app.drag = if panning {
+        #[cfg(not(target_arch = "wasm32"))]
+        let hydra_grab = if app.tool == Tool::Select && !panning && !preview && !multi && (ctrl || shift) {
+            crate::usd_hydra::stage_drag_hit(app, to_v(sp))
+        } else { None };
+        #[cfg(target_arch = "wasm32")]
+        let hydra_grab: Option<anicraft_engine::doc::SymbolId> = None;
+        #[cfg(not(target_arch = "wasm32"))]
+        let hydra_empty = hydra_grab.is_none() && app.tool == Tool::Select && !panning && !preview && !multi && (ctrl || shift)
+            && crate::usd_hydra::stage_transparent_drag_candidate(app, to_v(sp));
+        #[cfg(target_arch = "wasm32")]
+        let hydra_empty = false;
+        app.drag = if let Some(symbol) = hydra_grab {
+            app.s.begin_gesture("USD Stage View");
+            Drag::HydraCamera { symbol, zoom: !ctrl && shift }
+        } else if hydra_empty {
+            Drag::None
+        } else if panning {
             Drag::Pan
         } else if paused {
             Drag::None
         } else if through {
             crate::camera_tool::select_press(app, to_v(sp), shift)
-        } else if let Some((kind, bounds, frame)) = free_zone {
+        } else if let Some((kind, bounds, frame)) = free_zone.filter(|_| !native_transform) {
             // Use the same oriented box for hit testing and the entire gesture.
             // Shape hints and guides must not intercept its handles.
             if let Some(frame) = frame {
@@ -576,9 +675,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         } else {
             let tool = app.tool;
             match tool {
+                Tool::Rect | Tool::Oval | Tool::Star | Tool::Line | Tool::Pen | Tool::Pencil | Tool::Brush | Tool::PaintBrush | Tool::Eraser | Tool::PaintBucket | Tool::InkBottle | Tool::Width | Tool::GradientTransform | Tool::NativeNurbs | Tool::NativeNurbsEdit | Tool::Warp | Tool::Bind if !host_editable => Drag::None,
                 // Edit Multiple Frames (ADR 0047): artwork on every keyframe between the markers;
                 // Free Transform's handles transform it all about one pivot (ADR 0051).
                 // An open envelope's handles (ADR 0080).
+                Tool::Transform if let Some((frame, kind, native)) = native_frame.and_then(|f| f.zone(to_screen, press).and_then(|kind| crate::native_tool::selected_ids(app).first().copied().map(|native| (f, kind, native)))) => {
+                    if kind != XfKind::Pivot { app.s.begin_gesture(tr_noop!("Free Transform Native NURBS")); }
+                    app.xf.drag = Some(frame);
+                    Drag::NativeXf { native, kind, start: sp, bounds: frame.b, applied: Affine::IDENTITY }
+                },
+                Tool::Transform if let Some((native,curve,_)) = crate::native_tool::hit_curve(app,press, |p| to_screen(p)).or_else(|| crate::native_tool::hit_fill(app,press,|p| to_screen(p)).map(|(n,c)| (n,c,0.0))) => {
+                    crate::native_tool::select(app, native, curve, false);
+                    app.s.begin_gesture(tr_noop!("Move Native NURBS"));
+                    Drag::NativeMove { native, last: sp }
+                },
                 Tool::Transform if !multi && let Some(d) = crate::shape_envelope::drag_start(app, xf, press) => d,
                 Tool::Transform if multi && let (Some(kind), Some(bounds)) = (sel_rect.and_then(|r| xf_zone(r, press)), sel_bounds) => {
                     app.s.begin_gesture(tr_noop!("Free Transform"));
@@ -586,8 +696,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
                 Tool::Select | Tool::Transform if multi => crate::onion::drag_start(app, sp, shift, zoom),
                 // On an armature, a drag poses it (ADR 0043).
-                Tool::Select if let Some(d) = crate::bone_tool::select_drag_start(app, xf, press) => d,
-                Tool::Select => select_press(app, sp, shift, command, alt, zoom),
+                Tool::Select if ctrl && crate::bone_tool::pick(app, xf, press).is_some() => Drag::None,
+                Tool::Select if !ctrl && let Some(d) = crate::bone_tool::select_drag_start(app, xf, press) => d,
+                Tool::Select | Tool::Transform if !host_editable => Drag::None,
+                Tool::Select if let Some((native, curve, _)) = crate::native_tool::hit_curve(app, press, |p| to_screen(p)).or_else(|| crate::native_tool::hit_fill(app, press, |p| to_screen(p)).map(|(n,c)| (n,c,0.0))) => {
+                    app.joint_sel = None;
+                    if crate::native_tool::select(app, native, curve, shift) {
+                        app.s.begin_gesture(tr_noop!("Move Native NURBS"));
+                        Drag::NativeMove { native, last: sp }
+                    } else { Drag::None }
+                }
+                Tool::Select => {
+                    if !shift { crate::native_tool::clear_selection(app); }
+                    select_press(app, sp, shift, command, alt, zoom)
+                },
                 Tool::Transform => {
                     let zone = xf_frame.and_then(|f| f.zone(to_screen, press));
                     match (zone, xf_frame) {
@@ -605,7 +727,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         // Not on the box: grab whatever is under the pointer and move it.
                         _ => match app.s.hit_test(to_v(sp), 3.0 / zoom) {
                             Some(_) => {
-                                app.run("element.pick", json!({"x": sp.x, "y": sp.y, "add": shift}));
+                                if app.s.hit_test(to_v(sp), 3.0 / zoom).is_some_and(|(layer,_)| crate::bone_tool::geometry_editable(app, layer)) {
+                                    app.run("element.pick", json!({"x": sp.x, "y": sp.y, "add": shift}));
+                                }
                                 match bounds_arr(app.s.selection_bounds()) {
                                     Some(bounds) => {
                                         app.s.begin_gesture(tr_noop!("Free Transform"));
@@ -619,9 +743,37 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         },
                     }
                 }
+                Tool::NativeNurbs => {
+                    // Only the draft's own controls can drag. Existing curves must never steal
+                    // a construction click, even when a new CV overlaps their fill or outline.
+                    if let Some(index) = crate::native_tool::hit_draft(app, press, |p| to_screen(p)) {
+                        Drag::NativeDraftControl { index }
+                    } else { Drag::None }
+                },
+                Tool::NativeNurbsEdit => {
+                    if let Some((native, curve, index)) = crate::native_tool::hit(app, press, |p| to_screen(p)) {
+                        if !app.native_edit_set.contains(&(native,curve)) { Drag::None }
+                        else {
+                            app.native_pick = Some((native, curve, index));
+                            if command {
+                                app.s.begin_gesture(tr_noop!("Change NURBS Weight"));
+                                Drag::NativeWeight { native, curve, index, last: sp }
+                            } else {
+                                app.s.begin_gesture(tr_noop!("Edit Native NURBS Control"));
+                                Drag::NativeControl { native, curve, index }
+                            }
+                        }
+                    } else if let Some((native,curve,_)) = crate::native_tool::hit_curve(app, press, |p| to_screen(p)).or_else(|| crate::native_tool::hit_fill(app, press, |p| to_screen(p)).map(|(n,c)| (n,c,0.0))) {
+                        if !app.native_edit_set.contains(&(native,curve)) { Drag::None }
+                        else {
+                            app.s.begin_gesture(tr_noop!("Move Native NURBS"));
+                            Drag::NativeEditMove { native, curve, last: sp, isolated: command }
+                        }
+                    } else { Drag::None }
+                },
                 Tool::Subselect => crate::pathtools::subselect_drag_start(app, press, shift, xf),
                 Tool::Bone => crate::bone_tool::drag_start(app, xf, press),
-                Tool::Bind => crate::bind_tool::drag_start(app, xf, press),
+                Tool::Bind => if crate::bone_tool::modern_active(app) { Drag::None } else { crate::bind_tool::drag_start(app, xf, press) },
                 Tool::Warp => crate::warp_tool::drag_start(app, xf, press),
                 Tool::Width => crate::widthtool::drag_start(app, press, xf),
                 Tool::GradientTransform => crate::gradient_tool::drag_start(app, press, xf),
@@ -643,6 +795,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 Tool::Zoom => Drag::None,
             }
         };
+        if matches!(app.drag, Drag::NativeControl { .. } | Drag::NativeWeight { .. } | Drag::NativeEditMove { .. } | Drag::BoneAttraction { .. } | Drag::BoneRestJoint { .. }) {
+            crate::bone_tool::set_binding_preview_dragging(true);
+        }
     }
 
     if resp.dragged()
@@ -655,7 +810,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     if resp.dragged()
         && let Some(c) = resp.interact_pointer_pos().map(to_stage)
-        && matches!(app.drag, Drag::Bone { .. } | Drag::BonePose { .. } | Drag::ArmatureMove { .. })
+        && matches!(app.drag, Drag::Bone { .. } | Drag::NativeBone { .. } | Drag::BoneDraftJoint { .. } | Drag::BoneRestJoint { .. } | Drag::PushupFalloff { .. } | Drag::BoneAttraction { .. } | Drag::PushupRadius { .. } | Drag::BonePose { .. } | Drag::JointPose { .. } | Drag::BoneRotate { .. } | Drag::ArmatureMove { .. })
     {
         let mut d = app.drag;
         crate::bone_tool::drag_to(app, &mut d, c);
@@ -672,8 +827,84 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 snap_draw(app, c, zoom)
             });
         }
+        if let Drag::HydraCamera { symbol, zoom } = app.drag {
+            let delta = ui.input(|i| i.pointer.delta());
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::usd_hydra::stage_drag_update(app, symbol, zoom, delta);
+            #[cfg(target_arch = "wasm32")]
+            let _ = (symbol, zoom, delta);
+        }
         match (&mut app.drag, cur) {
             (Drag::Pan, _) => app.view.pan += resp.drag_delta(),
+            (Drag::NativeControl { native, curve, index }, Some(c)) => {
+                let (native, curve, index) = (*native, *curve, *index);
+                crate::native_tool::drag_to(app, native, curve, index, c)
+            },
+            (Drag::NativeWeight { native, curve, index, last }, Some(c)) => {
+                let (native, curve, index, previous) = (*native, *curve, *index, *last);
+                if let Drag::NativeWeight { last, .. } = &mut app.drag { *last = c; }
+                crate::native_tool::drag_weight(app, native, curve, index, c.x - previous.x);
+            },
+            (Drag::NativeMove { native, last }, Some(c)) => {
+                let native = *native;
+                let dx = c.x - last.x;
+                let dy = c.y - last.y;
+                *last = c;
+                let ids = crate::native_tool::selected_ids(app);
+                if ids.contains(&native) {
+                    for id in ids { crate::native_tool::translate(app, id, dx, dy); }
+                } else { crate::native_tool::translate(app, native, dx, dy); }
+                // A Shift-selected ordinary artwork item must follow the same drag.
+                if !app.s.selection.is_empty() { app.run("element.translate", json!({"dx":dx,"dy":dy})); }
+            },
+            (Drag::NativeXf { native, kind, start, bounds, applied }, Some(c)) => {
+                let (native, kind, start, bounds, applied) = (*native, *kind, *start, *bounds, *applied);
+                let frame = app.xf.drag.unwrap_or_else(|| crate::xform::Frame::upright(bounds));
+                if kind == XfKind::Pivot {
+                    let at = if alt { Vec2::new(c.x, c.y) } else { frame.snap_point(Vec2::new(c.x, c.y), zoom) };
+                    app.xf.native_point = Some((native, at));
+                } else {
+                    // The same oriented frame math as ordinary Free Transform: rotate
+                    // about the transformation point, scale/skew along its own axes.
+                    let c = if shift { c } else { xf_snap(&mut app.s, &mut app.snap_ring, kind, &frame, start, c, zoom) };
+                    let total = frame.total(kind, start, c, shift, alt);
+                    if let Some(inv) = applied.inverse() {
+                        let delta = total.mul(&inv);
+                        if delta.m.iter().zip(Affine::IDENTITY.m).any(|(a,b)| (a-b).abs()>1e-6) {
+                            let ids = crate::native_tool::selected_ids(app);
+                            let mut success = false;
+                            for id in ids.iter().copied() {
+                                success |= app.run("native.transform", json!({"native":id,"frame":app.s.frame+1,"matrix":delta.m})).is_some();
+                            }
+                            if ids.is_empty() { success = app.run("native.transform", json!({"native":native,"frame":app.s.frame+1,"matrix":delta.m})).is_some(); }
+                            // Mixed selections participate in the same gesture.
+                            if !app.s.selection.is_empty() {
+                                let [a,b,cc,d,e,f] = delta.m;
+                                let mut args = json!({"a":a,"b":b,"c":cc,"d":d,"e":e,"f":f});
+                                if kind != XfKind::Move { args["origin"] = json!(app.s.style.transform_origin.key()); }
+                                success |= app.s.execute("modify.transform", &args).is_ok();
+                            }
+                            if success {
+                                if let Some((id, point)) = app.xf.native_point {
+                                    if ids.contains(&id) { app.xf.native_point = Some((id, delta.apply(point))); }
+                                }
+                                if let Drag::NativeXf { applied, .. } = &mut app.drag { *applied = total; }
+                            }
+                        }
+                    }
+                }
+            },
+            (Drag::NativeDraftControl { index }, Some(c)) => {
+                if let Some(p) = app.native_draft.points.get_mut(*index) { *p = c; }
+            },
+            (Drag::NativeEditMove { native, curve, last, isolated }, Some(c)) => {
+                let (native,curve,isolated) = (*native,*curve,*isolated);
+                let dx = c.x - last.x;
+                let dy = c.y - last.y;
+                *last = c;
+                if isolated { crate::native_tool::translate_edit(app, &[(native,curve)], dx,dy,true); }
+                else { let group = app.native_edit_set.clone(); crate::native_tool::translate_edit(app, &group, dx,dy,false); }
+            },
             (Drag::CameraMove { last }, Some(c)) => {
                 let mut l = *last;
                 crate::camera_tool::move_to(app, &mut l, to_v(c));
@@ -827,14 +1058,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     if resp.drag_stopped() {
+        if matches!(app.drag, Drag::NativeControl { .. } | Drag::NativeWeight { .. } | Drag::NativeEditMove { .. } | Drag::BoneAttraction { .. } | Drag::BoneRestJoint { .. }) {
+            crate::bone_tool::set_binding_preview_dragging(false);
+        }
         match app.drag {
+            Drag::HydraCamera { .. } => app.s.end_gesture(),
             Drag::Move { .. } | Drag::SnapMove { .. } | Drag::CameraMove { .. } => {
                 app.drop_raw();
                 app.s.end_gesture();
             }
             Drag::Bend { .. } | Drag::RawPoint { .. } | Drag::RawHandle { .. } => end_raw_drag(app),
-            Drag::Transform { .. } | Drag::SliceGuide { .. } | Drag::Points { .. } | Drag::Hint { .. } | Drag::MotionMove { .. } | Drag::CameraPan { .. } | Drag::CameraRotate { .. } | Drag::BonePose { .. } | Drag::ArmatureMove { .. } | Drag::WarpPin { .. } => app.s.end_gesture(),
+            Drag::Transform { .. } | Drag::SliceGuide { .. } | Drag::Points { .. } | Drag::Hint { .. } | Drag::MotionMove { .. } | Drag::CameraPan { .. } | Drag::CameraRotate { .. } | Drag::BonePose { .. } | Drag::JointPose { .. } | Drag::BoneRotate { .. } | Drag::ArmatureMove { .. } | Drag::PushupFalloff { .. } | Drag::BoneAttraction { .. } | Drag::PushupRadius { .. } | Drag::BoneRestJoint { .. } | Drag::WarpPin { .. } | Drag::NativeControl { .. } | Drag::NativeWeight { .. } | Drag::NativeMove { .. } | Drag::NativeEditMove { .. } | Drag::NativeXf { .. } => app.s.end_gesture(),
             Drag::Bone { from, parent, head, cur } => crate::bone_tool::drag_end(app, xf, from, parent, head, cur),
+            Drag::NativeBone { native, curve, parent, head, cur } => crate::bone_tool::native_drag_end(app, native, curve, parent, head, cur),
+            Drag::BoneDraftJoint { .. } => {},
             Drag::Guide { index, .. } => crate::rulers::drag_end(app, index, geo, ui.input(|i| i.pointer.latest_pos())),
             Drag::Width { .. } => crate::widthtool::drag_end(app),
             Drag::Gradient { .. } => crate::gradient_tool::drag_end(app),
@@ -853,13 +1090,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 // The parts of raw fills and strokes under it, cut at its edges, and the objects
                 // it touches (ADR 0041, #522).
                 app.run("raw.select_rect", json!({"x0": start.x, "y0": start.y, "x1": cur.x, "y1": cur.y, "add": shift}));
+                if app.tool == Tool::Select { crate::native_tool::select_rect(app, start, cur, shift); }
             }
             Drag::Shape { start, cur } => create_shape(app, start, cur),
+            Drag::NativeDraftControl { .. } => {},
             Drag::Pan | Drag::None | Drag::CameraWheel { .. } => {}
         }
         app.drag = Drag::None;
         app.snap_ring = None;
     }
+
 
     // Attach to Path (ADR 0070) waits for a click on a shape; Escape gives up.
     if app.path_pick.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -871,9 +1111,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         && let Some(p) = resp.interact_pointer_pos() {
             let sp = to_stage(p);
             match app.tool {
+                // The Armature sublayer has no editable artwork, but its joints
+                // and bone bodies must still be selectable on the stage.
+                Tool::Select if !panning && !through && crate::bone_tool::pick(app, xf, p).is_some() => crate::bone_tool::click(app, xf, p, ctrl),
+                Tool::Select | Tool::Transform if !host_editable => {},
+                Tool::Rect | Tool::Oval | Tool::Star | Tool::Line | Tool::Pen | Tool::Pencil | Tool::Brush | Tool::PaintBrush | Tool::Eraser | Tool::PaintBucket | Tool::InkBottle | Tool::Width | Tool::GradientTransform | Tool::NativeNurbs | Tool::NativeNurbsEdit | Tool::Warp | Tool::Bind if !host_editable => {},
                 // Previewing: pick what the movie shows there (ADR 0082).
                 Tool::Select if through => {
                     app.bone_sel = None;
+                    app.bone_multi.clear();
+                    app.angle_link_sel = None;
+                    app.joint_sel = None;
                     app.run("element.pick", json!({"x": sp.x, "y": sp.y, "add": shift, "view": "camera"}));
                 }
                 _ if !panning && let Some(text) = app.path_pick.take() => {
@@ -882,6 +1130,20 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         app.status_ok(tr!("The text follows the shape's outline. {undo} to undo.", undo = app.undo_key()));
                     }
                 }
+                Tool::NativeNurbs if !panning => {
+                    if crate::native_tool::hit_draft(app, p, |point| to_screen(point)).is_none() {
+                        crate::native_tool::draft_click(app, sp);
+                    }
+                }
+                Tool::NativeNurbsEdit if !panning && !resp.double_clicked() => {
+                    if let Some((native,curve,index)) = crate::native_tool::hit(app, p, |point| to_screen(point)) {
+                        if app.native_edit_set.contains(&(native,curve)) { app.native_pick = Some((native,curve,index)); }
+                    }
+                }
+                Tool::Select if !panning && crate::bone_tool::falloff_hit(app, xf, p).is_some() => {},
+                Tool::Select if !panning && let Some((native, curve, _)) = crate::native_tool::hit_curve(app, p, |point| to_screen(point)).or_else(|| crate::native_tool::hit_fill(app, p, |point| to_screen(point)).map(|(n,c)| (n,c,0.0))) => {
+                    crate::native_tool::select(app, native, curve, shift);
+                },
                 Tool::Subselect if !panning => {
                     if !crate::motion_path::click(app, p, xf, shift) {
                         crate::pathtools::subselect_click(app, p, shift, xf);
@@ -920,16 +1182,27 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         app.text_edit = Some(crate::app::TextEditing::new(sp, None, None, &app.s.text_style));
                     }
                 }
-                Tool::Bone if !panning => crate::bone_tool::click(app, xf, p),
+                Tool::Bone if !panning && ctrl && crate::bone_tool::pick(app, xf, p).is_some() => crate::bone_tool::click(app, xf, p, true),
+                Tool::Bone if !panning => crate::bone_tool::draft_click(app, xf, p),
+                Tool::Bind if !panning && crate::bone_tool::modern_active(app) => crate::bone_tool::click_modern_bind(app, xf, p),
                 Tool::Bind if !panning => crate::bind_tool::click(app, xf, p, shift, command),
                 Tool::Warp if !panning => crate::warp_tool::click(app, xf, p),
                 Tool::Select | Tool::Transform if !panning && multi => crate::onion::click(app, sp, shift, zoom),
-                // A click on a bone picks it (ADR 0043).
-                Tool::Select if !panning && let Some((layer, bone, _)) = crate::bone_tool::hit(app, xf, p) => crate::bone_tool::select(app, layer, Some(bone)),
                 // A click on a hint marker leaves the selection alone.
                 Tool::Select | Tool::Transform if !panning && hint_at(p).is_none() => {
+                    if app.tool == Tool::Select && !shift { crate::native_tool::clear_selection(app); }
                     app.bone_sel = None;
-                    app.run("element.pick", json!({"x": sp.x, "y": sp.y, "add": shift}));
+                    app.bone_multi.clear();
+                    app.angle_link_sel = None;
+                    app.joint_sel = None;
+                    if app.s.hit_test(to_v(sp), 3.0 / zoom).is_some_and(|(layer,_)| crate::bone_tool::geometry_editable(app, layer)) {
+                        app.run("element.pick", json!({"x": sp.x, "y": sp.y, "add": shift}));
+                    } else if app.tool == Tool::Select && !shift && !app.s.selection.is_empty() {
+                        // A blank Stage click deselects ordinary shapes as well as Native NURBS.
+                        // A former raw Shape stays dotted otherwise: element.pick is never sent
+                        // for empty space (only hits are processed by the branch above).
+                        app.run("edit.deselect", json!({}));
+                    }
                 }
                 Tool::Zoom => {
                     app.zoom_by(canvas, p, if alt { 0.5 } else { 2.0 }, ppp);
@@ -938,22 +1211,64 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
 
+    // Right-click finishes construction exactly like Enter; the next click starts a new draft.
+    if resp.secondary_clicked() && app.tool == Tool::NativeNurbs && !preview {
+        crate::native_tool::finish_draft(app);
+    }
+    // A secondary-button release still finishes the chain when a tiny pointer
+    // movement prevents egui from reporting it as a secondary click.
+    let bone_right_release = resp.secondary_clicked() || ui.input(|i| {
+        i.pointer.button_released(egui::PointerButton::Secondary)
+            && i.pointer.latest_pos().is_some_and(|p| canvas.contains(p))
+    });
+    // Stage-level key handling does not depend on which Properties/toolbar
+    // widget last had focus. The global shortcut handler is a backup, not the
+    // only path capable of committing an active chain.
+    let bone_finish_key = app.tool == Tool::Bone && app.bone_draft.is_some() && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape));
+    let mut completed_bone_this_event = false;
+    if (bone_right_release || bone_finish_key) && app.tool == Tool::Bone && !preview && app.bone_draft.is_some() {
+        if crate::bone_tool::finish_draft(app) {
+            app.tool = Tool::Select;
+            completed_bone_this_event = true;
+        }
+    }
+    if app.tool == Tool::Bone && !preview {
+        if let Some(point) = resp.hover_pos() { crate::bone_tool::hover(app, to_stage(point)); }
+    }
     // Right-click: select what is under the cursor (keeping an existing multi-selection), then
     // offer the actions that apply to it.
-    if resp.secondary_clicked() {
+    if resp.secondary_clicked() && !completed_bone_this_event && !matches!(app.tool, Tool::NativeNurbs | Tool::Bone) {
         app.hint_menu = resp.interact_pointer_pos().and_then(hint_at).map(|m| m.index);
     }
     if resp.secondary_clicked()
+        && !completed_bone_this_event
+        && !matches!(app.tool, Tool::NativeNurbs | Tool::Bone)
         && app.hint_menu.is_none()
         && !preview
         && let Some(p) = resp.interact_pointer_pos()
     {
         let sp = to_stage(p);
+        if let Some((native, curve, _)) = crate::native_tool::hit_curve(app, p, |point| to_screen(point))
+            .or_else(|| crate::native_tool::hit_fill(app, p, |point| to_screen(point)).map(|(n,c)| (n,c,0.0))) {
+            if !crate::native_tool::selected_ids(app).contains(&native) { crate::native_tool::select(app, native, curve, false); }
+        }
         let under = app.s.hit_test(to_v(sp), 3.0 / zoom);
         // On the motion path, the menu is for its points: the selection stays.
         let on_path = !panning && crate::motion_path::secondary_click(app, p, xf);
         if !on_path && under.is_none_or(|(l, e)| !app.s.selection.contains(l, e)) {
             app.run("element.pick", json!({"x": sp.x, "y": sp.y, "add": false}));
+        }
+    }
+    // A native object is edited in-place on double-click, without opening a symbol
+    // or passing the same click into the CV corner toggle.
+    let mut opened_native_edit = false;
+    if app.tool == Tool::Select && !preview && resp.double_clicked() && let Some(p) = resp.interact_pointer_pos() {
+        if let Some((native,curve,_)) = crate::native_tool::hit_curve(app,p,|point| to_screen(point))
+            .or_else(|| crate::native_tool::hit_fill(app,p,|point| to_screen(point)).map(|(n,c)| (n,c,0.0))) {
+            crate::native_tool::select(app, native, curve, false);
+            app.tool = Tool::NativeNurbsEdit;
+            crate::native_tool::activate_edit(app);
+            opened_native_edit = true;
         }
     }
     // Double-clicking text with the Selection tool edits it.
@@ -989,6 +1304,25 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     }
+    // Double-click in the native editor: CV → corner or Alt colour; segment with
+    // Ctrl → exact CN.008 insertion; otherwise curve selection (Shift toggles).
+    if app.tool == Tool::NativeNurbsEdit && !opened_native_edit && !preview && resp.double_clicked() && let Some(p) = resp.interact_pointer_pos() {
+        if command {
+            if let Some((native,curve,u)) = crate::native_tool::hit_curve(app, p, |point| to_screen(point)) {
+                if u > 0.000001 && u < 0.999999 {
+                    app.run("native.edit_topology", json!({"native":native,"curve":curve,"operation":"insert","parameter":u}));
+                }
+            }
+        } else if let Some((native,curve,index)) = crate::native_tool::hit(app, p, |point| to_screen(point)) {
+            if alt { app.native_color_popup = Some((native,curve,index,p)); }
+            else { crate::native_tool::toggle_corner(app, native, curve, index); }
+        } else if let Some((native,curve,_)) = crate::native_tool::hit_curve(app, p, |point| to_screen(point)) {
+            crate::native_tool::select_edit(app, native, curve, shift);
+        } else if let Some((native,curve)) = crate::native_tool::hit_fill(app, p, |point| to_screen(point)) {
+            crate::native_tool::select_edit(app, native, curve, shift);
+        }
+    }
+    if app.tool == Tool::NativeNurbsEdit { crate::native_tool::color_popup(app, ui.ctx()); }
     // Double-clicking the transformation point puts it back at the centre (ADR 0111).
     if app.tool == Tool::Transform
         && !preview
@@ -996,7 +1330,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         && resp.double_clicked()
         && let Some(p) = resp.interact_pointer_pos()
     {
-        crate::xform::double_click(app, to_screen, p);
+        if let Some(frame) = native_frame {
+            if to_screen(frame.point).distance(p) <= crate::xform::POINT_GRAB * 2.0 {
+                app.xf.native_point = None;
+            }
+        } else { crate::xform::double_click(app, to_screen, p); }
     }
     if app.tool == Tool::Subselect
         && !preview
@@ -1008,7 +1346,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         crate::pathtools::subselect_double_click(app, p, xf);
     }
 
-    resp.context_menu(|ui| {
+    if !matches!(app.tool, Tool::NativeNurbs | Tool::Bone) { resp.context_menu(|ui| {
         ui.set_min_width(220.0);
         if crate::shape_hints::menu(app, ui) || crate::motion_path::menu(app, ui) || crate::pathtools::point_menu(app, ui) {
             return;
@@ -1042,6 +1380,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             });
             ui.separator();
             crate::library::replace_selected_stage_symbol(app, ui);
+            #[cfg(not(target_arch = "wasm32"))]
+            crate::usd_hydra::replace_selected_scene_menu(app, ui);
             for id in ["modify.convert_to_symbol", "modify.break_apart", "modify.group", "modify.ungroup"] {
                 crate::menus::cmd_item(app, ui, id);
             }
@@ -1061,7 +1401,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 crate::menus::cmd_item(app, ui, id);
             }
         }
-    });
+    }); }
 
     // ---- render the frame -----------------------------------------------------------------
     painter.rect_filled(stage_rect.translate(vec2(3.0, 4.0)), 0.0, T.stage_shadow);
@@ -1115,7 +1455,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         // Reference videos (ADR 0116): their pictures for this frame, on the stage alone. The
         // ones not decoded yet are on their way, and bring a repaint.
         let reference = crate::video_import::stage_frames(app, ui.ctx(), &pic.doc, pic.frame, true);
-        let jobs: Vec<(TileSpec, FrameJob)> = visible.into_iter().map(|t| { let j = make_job_for(raster, state, &pic.doc, pic.frame, t.view, onion).through_camera(preview).inside(pic.front.clone()).with_reference(reference.clone()).preview_effects(app.preview_motion_blur, app.preview_fx); (t, j) }).collect();
+        // FX graphs evaluate a complete Stage image in source coordinates; changing
+        // their input resolution on every Zoom would invalidate their pixel-space
+        // operations. Without FX, Native NURBS may use the actual device zoom.
+        let (picture_scene, _) = pic.doc.locate(pic.frame);
+        let stable_fx_resolution = pic.doc.timeline(picture_scene).layers.iter().any(|layer| {
+            layer.visible && layer.fx_stack.iter().any(|fx| fx.enabled)
+        });
+        let native_scale = if stable_fx_resolution { 1.0 } else { z.max(1.0).min(8.0) };
+        let jobs: Vec<(TileSpec, FrameJob)> = visible.into_iter().map(|t| { let j = make_job_for(raster, state, &pic.doc, pic.frame, t.view, onion).through_camera(preview).inside(pic.front.clone()).with_reference(reference.clone()).preview_effects(app.preview_motion_blur, app.preview_fx).with_native_scale(native_scale); (t, j) }).collect();
         let keys: Vec<u64> = jobs.iter().map(|(_, j)| j.key).collect();
         let missing: Vec<usize> = (0..jobs.len()).filter(|&i| !app.stage_cache.has(keys[i])).collect();
         let composition_preview = jobs.iter().any(|(_, job)| job.uses_composecraft_fx());
@@ -1228,9 +1576,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         let ready = keys.iter().filter(|k| app.stage_cache.tiles.iter().any(|t| t.key == **k)).count();
         app.stage_cache.ready = (ready, keys.len());
-        if ready == keys.len() {
+        if ready == keys.len() && !zooming {
             app.stage_cache.shown_state = Some(state);
             app.stage_cache.shown_frame = Some(pic.frame);
+            app.stage_cache.playback_presented = Some((app.s.state, app.s.scene, app.s.frame));
             // The view is whole: tiles of other states and zooms were only standing in for
             // it, so their textures go now instead of when 192 newer ones have pushed them out.
             if let Some(set) = set {
@@ -1249,15 +1598,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 // No speculative full-frame work while the visible FX frame is pending.
             } else if app.playing && !editing {
                 let n = app.s.frame_count().max(1);
-                let horizon = if composition_preview { 1 } else { LOOKAHEAD };
+                let horizon = if composition_preview || app.prefs.playback_display != crate::prefs::PlaybackDisplayMode::Realtime { 1 } else { LOOKAHEAD };
                 for d in 1..=horizon.min(n - 1) {
                     let f = (frame + d) % n;
                     // With the pictures already decoded for that frame (none are asked for).
                     let then = anicraft_engine::video::shown(&app.video, &app.s.doc, start + f, false).frames;
-                    ahead.extend(jobs.iter().map(|(t, _)| make_job_for(raster, state, &app.s.doc, start + f, t.view, None).through_camera(preview).with_reference(then.clone()).preview_effects(app.preview_motion_blur, app.preview_fx)));
+                    ahead.extend(jobs.iter().map(|(t, _)| make_job_for(raster, state, &app.s.doc, start + f, t.view, None).through_camera(preview).with_reference(then.clone()).preview_effects(app.preview_motion_blur, app.preview_fx).with_native_scale(native_scale)));
                 }
             } else {
-                ahead.extend(tiles_for(z, stage_px, px, 1, bg, pasteboard).into_iter().filter(|t| !jobs.iter().any(|(v, _)| v.rect == t.rect)).map(|t| make_job_for(raster, state, &pic.doc, pic.frame, t.view, onion).through_camera(preview).with_reference(reference.clone()).preview_effects(app.preview_motion_blur, app.preview_fx)));
+                ahead.extend(tiles_for(z, stage_px, px, 1, bg, pasteboard).into_iter().filter(|t| !jobs.iter().any(|(v, _)| v.rect == t.rect)).map(|t| make_job_for(raster, state, &pic.doc, pic.frame, t.view, onion).through_camera(preview).with_reference(reference.clone()).preview_effects(app.preview_motion_blur, app.preview_fx).with_native_scale(native_scale)));
             }
             svc.prefetch(ahead);
         }
@@ -1268,7 +1617,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let r = Rect::from_min_max(st_screen(Vec2::new(t.rect[0], t.rect[1])), st_screen(Vec2::new(t.rect[2], t.rect[3])));
             painter.image(t.tex.id(), r, uv, Color32::WHITE);
         };
-        if ready < keys.len() {
+        let outline_fallback = adaptive_outlines_needed(app.prefs.playback_display, app.playing, ready, keys.len());
+        if ready < keys.len() && !outline_fallback {
             let view_rect = [(vis.min.x - st_origin.x) / st_zoom, (vis.min.y - st_origin.y) / st_zoom, (vis.max.x - st_origin.x) / st_zoom, (vis.max.y - st_origin.y) / st_zoom];
             let overlaps_view = |r: &[f32; 4]| r[0] < view_rect[2] && r[2] > view_rect[0] && r[1] < view_rect[3] && r[3] > view_rect[1];
             let mut scaled_transparent: Vec<_> = if ready == 0 {
@@ -1307,8 +1657,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
         }
-        for t in tiles.iter().filter(|t| keys.contains(&t.key)) {
-            paint_tile(&painter, t);
+        if outline_fallback {
+            paint_adaptive_outlines(&painter.with_clip_rect(vis), &pic.doc, pic.frame, st_origin, st_zoom, preview);
+        } else {
+            for t in tiles.iter().filter(|t| keys.contains(&t.key)) {
+                paint_tile(&painter, t);
+            }
         }
 
         // While a background render catches up with a drag, outline where the selection is now,
@@ -1363,6 +1717,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     // Armatures' bones over their artwork (ADR 0043).
+    // In T-pose the authored NURBS controls belong above geometry but below
+    // joints and other bone manipulators, regardless of the document z-order.
+    if matches!(app.tool, Tool::NativeNurbs | Tool::NativeNurbsEdit) && !preview {
+        crate::native_tool::paint(app, &painter, |p| to_screen(p));
+        crate::native_tool::paint_draft(app, &painter, |p| to_screen(p));
+    }
+    let t_pose_overlays = app.s.timeline().layers.iter().any(|layer| layer.is_layer_rig() && layer.bone_data().is_some_and(|arm| arm.t_pose));
+    if !preview && app.tool == Tool::Select && t_pose_overlays {
+        crate::native_tool::paint_selection(app, &painter, |p| to_screen(p), T.selection);
+    }
     crate::bone_tool::draw(app, &painter, xf);
     crate::bind_tool::draw(app, &painter, xf);
     crate::warp_tool::draw(app, &painter, xf);
@@ -1544,7 +1908,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // Free transform box: recomputed every frame so it follows the artwork while you drag.
     // One element shows its own box, turned, scaled and skewed as it is (ADR 0111, #175);
     // several, or Edit Multiple Frames' selection, the upright box round them all.
-    let xf_box = if multi { crate::onion::selection_bounds(app).map(crate::xform::Frame::upright) } else if preview { None } else { crate::xform::frame(app) };
+    let xf_box = if native_transform { native_frame } else if multi { crate::onion::selection_bounds(app).map(crate::xform::Frame::upright) } else if preview { None } else { crate::xform::frame(app) };
     if transforming && !enveloped && let Some(frame) = xf_box {
         let corners: Vec<Pos2> = frame.corners().into_iter().map(to_screen).collect();
         painter.add(egui::Shape::closed_line(corners, Stroke::new(1.5, T.selection)));
@@ -1558,7 +1922,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         // point (ADR 0109), every object's (past a few hundred objects the box alone shows,
         // so a huge selection stays quick).
         let mode = app.s.style.transform_origin;
-        let own = !multi && mode != anicraft_engine::TransformOrigin::Selection && app.s.selection.len() <= MAX_ORIGIN_MARKS;
+        let own = !native_transform && !multi && mode != anicraft_engine::TransformOrigin::Selection && app.s.selection.len() <= MAX_ORIGIN_MARKS;
         let points: Vec<Pos2> = if own { anicraft_engine::transform_origins(&app.s, mode).into_iter().map(|(_, at)| to_screen(at)).collect() } else { vec![to_screen(frame.point)] };
         for c in points {
             painter.circle(c, 4.0, Color32::WHITE, Stroke::new(1.0, T.selection));
@@ -1661,6 +2025,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // zoom badge
     let badge = format!("{:.0}%", st_zoom * ppp * 100.0);
     painter.text(canvas.right_bottom() + vec2(-10.0, -8.0), egui::Align2::RIGHT_BOTTOM, badge, crate::theme::font(crate::theme::Type::Data), T.text_dim);
+    if !preview && app.tool == Tool::Select && !t_pose_overlays {
+        crate::native_tool::paint_selection(app, &painter, |p| to_screen(p), T.selection);
+    }
     // Last, so the focus ring is drawn over the artwork.
     let selected = app.s.selection.len();
     let on = app.s.selected_layers().len();
@@ -1798,7 +2165,7 @@ fn select_press(app: &mut App, sp: Pos2, shift: bool, corner: bool, copy: bool, 
         app.raw_touched.clear();
         Drag::RawPoint { at: pos2(at.x, at.y), off: pos2(at.x, at.y) - sp }
     };
-    match app.s.raw_grab(to_v(sp), GRAB_EDGE / zoom, GRAB_POINT / zoom) {
+    match app.s.raw_grab(to_v(sp), GRAB_EDGE / zoom, GRAB_POINT / zoom).filter(|(layer, _)| crate::bone_tool::geometry_editable(app, *layer)) {
         Some((_, Grab::Point { at })) => {
             app.s.begin_gesture(tr_noop!("Move Point"));
             point_drag(app, at)
@@ -1831,7 +2198,9 @@ fn select_press(app: &mut App, sp: Pos2, shift: bool, corner: bool, copy: bool, 
         }
         Some((layer, Grab::Fill { id } | Grab::Object { id })) => {
             if !app.s.selection.contains(layer, id) {
-                app.run("element.pick", json!({"x": sp.x, "y": sp.y, "add": shift}));
+                if app.s.hit_test(to_v(sp), 3.0 / zoom).is_some_and(|(layer,_)| crate::bone_tool::geometry_editable(app, layer)) {
+                        app.run("element.pick", json!({"x": sp.x, "y": sp.y, "add": shift}));
+                    }
             }
             if copy {
                 // Alt (Option) drags a copy away and leaves the original whole (Animate, ADR 0073).
@@ -6054,5 +6423,19 @@ mod hide_edges_tests {
         assert!(!app.s.selection.is_empty(), "the drawing is still selected");
         app.tool = Tool::Transform;
         assert!(marks(&mut app) > 0, "Free Transform still shows its handles");
+    }
+}
+
+#[cfg(test)]
+mod playback_outline_policy_tests {
+    use super::*;
+
+    #[test]
+    fn fallback_draws_outlines_only_while_current_frame_is_late() {
+        use crate::prefs::PlaybackDisplayMode as Mode;
+        assert!(adaptive_outlines_needed(Mode::OutlineFallback, true, 1, 4));
+        assert!(!adaptive_outlines_needed(Mode::OutlineFallback, true, 4, 4));
+        assert!(!adaptive_outlines_needed(Mode::OutlineFallback, false, 1, 4));
+        assert!(!adaptive_outlines_needed(Mode::EveryFrame, true, 1, 4));
     }
 }

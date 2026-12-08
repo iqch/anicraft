@@ -1,5 +1,7 @@
 # AniCraft: Layer Motion Blur / GPU FX starter — 2026-11-20
 
+> **Historical implementation note (November 2026).** This page describes an earlier development slice, not the full R76 implementation or its current verification status. The limitations and test statements below apply to that slice. For current embedded composition, parameter bindings, Python/MCP access and validation evidence, see [Context and animation](composecraft-context.md), [Python object API](python-object-api.md), [agent object API](agent-object-api.md) and [verification](verification.md).
+
 > GPU Stage custom FX execution was added later the same day. See [gpu-fx-runtime.md](gpu-fx-runtime.md).
 > The original notes below describe the initial discovery-only slice and are preserved for reference.
 

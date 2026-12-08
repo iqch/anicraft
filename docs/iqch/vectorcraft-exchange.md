@@ -1,7 +1,19 @@
-# VectorCraft → AniCraft exchange bridge
+# VectorCraft → AniCraft: authenticated MCP exchange
 
-> **Last updated:** 2026-11-16. **Status:** One-way object transfer implemented; the source mapping and transfer modes are part of the fork-specific contract.  
-> **Caution:** This document describes the observable **behavioral protocol**. It deliberately does not invent an unverified byte-level JSON schema, network framing or undocumented payload keys.
+> Updated 2026-12-05. Single external integration protocol: MCP through `anicraft-cli mcp --bridge <port>`. Set `ANICRAFT_CONTROL_PORT=7980` or start `anicraft --control 7980` (the CLI flag has priority). A token stored in AniCraft's private `control.json` is discovered by the MCP proxy. The old `--bridge-control` and unauthenticated JSON API are no longer accepted.
+
+The native MCP tools are `anicraft_bridge_capabilities`, `anicraft_bridge_sources`, `anicraft_bridge_import`, `anicraft_bridge_upload_begin`, `anicraft_bridge_upload_chunk`, `anicraft_bridge_upload_finish`, `anicraft_bridge_upload_abort`, `anicraft_bridge_apply_batch`, `anicraft_bridge_operation`, and `anicraft_runtime_info`. Existing `anicraft_document`, `anicraft_objects`, `anicraft_run` and `anicraft_render` remain available. See [MCP](../mcp.md) for the connection setup and upload contract.
+
+### Contract for the sender
+
+1. Start `anicraft-cli mcp --bridge 7980 --automation-read-root <read-folder> --automation-write-root <write-folder>` as an MCP stdio server, and call standard `tools/list` / `tools/call`.
+2. Read `anicraft_bridge_capabilities` to obtain active `document`, `revision`, limits and supported modes. `anicraft_document` includes current scene, layer, frame and revision (frames are 0-based). If the artist switches documents, repeat this step.
+3. For a small SVG, call `anicraft_bridge_import` with `document`, `revision`, `requestId`, `mode`, and `svg`. `update` also requires stable `sourceDocument` and positive `sourceObject`. Choose `copy` for a new independent symbol or `raw` for editable artwork; top-level raw groups remain a single Graphic Symbol, without an automatic source link.
+4. For an SVG larger than the advertised inline limit, calculate SHA-256 of its UTF-8 bytes, call `anicraft_bridge_upload_begin`, then send Base64 chunks with monotonically increasing byte `offset` (max `chunkBytes`); `upload_finish` verifies full bytes and hash. Pass its `payloadId` instead of `svg` to `bridge_import` or a batch item. `abort` releases staging memory.
+5. For multiple roots send one `anicraft_bridge_apply_batch` with the same active `document`, `expectedRevision`, a unique `requestId`, and an `items` array of import arguments. This is one engine transaction and one Undo step; if an item fails the document is restored. Passing a mismatched revision refuses the request.
+6. If the connection breaks after an import, call `anicraft_bridge_operation` with `document` and the same `requestId` before retrying. Committed results are replayable for up to 60 minutes in the current process. An unknown operation after restart does **not** prove that an edit failed; inspect the source IDs and document first.
+
+A noncurrent `scene`, `layer` or `frame` in an import request is rejected rather than silently importing into the wrong destination. Use existing MCP commands to select the intended target before committing. Upload sessions last up to 15 minutes; at most four uploads share 128 MiB process memory and each SVG is limited to 48 MiB. Payloads and operation history are in memory, not persistent document data. This release exchanges SVG, including embedded raster data supported by AniCraft's importer, **not** native `craft-nurbs-json` (a separately planned format). The `copy` semantics in older saved documents may still include previously recorded source links.
 
 ## Goal
 

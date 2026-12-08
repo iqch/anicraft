@@ -103,7 +103,8 @@ struct Swing {
 /// when no spring moves anything. `None` where [`armature::pose_at`] is.
 pub fn sprung_pose(layer: &Layer, frame: u32, fps: f32) -> Option<Pose> {
     let keyed = armature::pose_at(layer, frame)?;
-    let Some(arm) = layer.armature.as_deref().filter(|a| a.has_springs()) else { return Some(keyed) };
+    if layer.bone_data().is_some_and(|arm| arm.t_pose) { return Some(keyed); }
+    let Some(arm) = layer.bone_data().filter(|a| a.has_springs()) else { return Some(keyed) };
     let fps = sane_fps(fps);
     let window = ((fps * SPRING_SECONDS).ceil() as u32).min(MAX_SPRING_FRAMES);
     let run = run_start(layer, frame).unwrap_or(frame);

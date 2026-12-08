@@ -337,8 +337,8 @@ pub fn confirmation(s: &Session, id: &str, p: &Value) -> Option<Confirmation> {
         "bone.remove" => {
             // The bone's moves in every pose go with it (ADR 0043); one pose loses nothing.
             let id = anicraft_doc::BoneId(p.get("bone").and_then(Value::as_u64)?);
-            let l = s.timeline().layers.iter().find(|l| l.armature.as_ref().is_some_and(|a| a.bone(id).is_some()))?;
-            let arm = l.armature.as_deref()?;
+            let l = s.timeline().layers.iter().find(|l| l.bone_data().is_some_and(|a| a.bone(id).is_some()))?;
+            let arm = l.bone_data()?;
             let n = crate::cmds_bone::poses(l);
             let below = arm.subtree(id).len().saturating_sub(1);
             let name = arm.bone(id).map(|b| if b.name.is_empty() { "The bone".to_string() } else { format!("“{}”", b.name) })?;
@@ -368,9 +368,11 @@ pub fn confirmation(s: &Session, id: &str, p: &Value) -> Option<Confirmation> {
                     rows.extend(if folder { tl.group_range(i) } else { i..i + 1 });
                 }
                 let (keys, elements) = rows.iter().filter_map(|i| tl.layers.get(*i)).map(|x| layer_content(x)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-                return (elements > 0).then(|| Confirmation {
+                let selected: std::collections::HashSet<_> = rows.iter().filter_map(|i| tl.layers.get(*i)).map(|l| l.id).collect();
+                let native = s.doc.native_objects.iter().filter(|o| matches!(o.owner, anicraft_doc::NativeOwner::Layer(id) if selected.contains(&id))).count();
+                return (elements > 0 || native > 0).then(|| Confirmation {
                     title: "Delete layers?".into(),
-                    message: format!("The {} selected hold {} with {}. You can undo this.", plural(rows.len(), "layer"), plural(keys, "keyframe"), plural(elements, "element")),
+                    message: format!("The {} selected hold {} with {} and {}. You can undo this.", plural(rows.len(), "layer"), plural(keys, "keyframe"), plural(elements, "element"), plural(native, "native NURBS object")),
                     action: "Delete Layers".into(),
                     irreversible: false,
                 });
@@ -386,22 +388,25 @@ pub fn confirmation(s: &Session, id: &str, p: &Value) -> Option<Confirmation> {
                 let inner = tl.layers.get(tl.group_range(i))?;
                 let n = inner.len().saturating_sub(1);
                 let (keys, elements) = inner.iter().map(|x| layer_content(x)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-                return (n > 0).then(|| Confirmation {
+                let contained: std::collections::HashSet<_> = inner.iter().map(|l| l.id).collect();
+                let native = s.doc.native_objects.iter().filter(|o| matches!(o.owner, anicraft_doc::NativeOwner::Layer(id) if contained.contains(&id))).count();
+                return (n > 0 || native > 0).then(|| Confirmation {
                     title: "Delete folder?".into(),
                     message: format!(
                         "Folder “{}” holds {}{}. They are deleted with it. You can undo this.",
                         l.name,
                         plural(n, "layer"),
-                        if elements > 0 { format!(" with {} in {}", plural(elements, "element"), plural(keys, "keyframe")) } else { String::new() }
+                        if elements > 0 || native > 0 { format!(" with {} in {} and {}", plural(elements, "element"), plural(keys, "keyframe"), plural(native, "native NURBS object")) } else { String::new() }
                     ),
                     action: "Delete Folder".into(),
                     irreversible: false,
                 });
             }
             let (keys, elements) = layer_content(l);
-            (elements > 0).then(|| Confirmation {
+            let native = s.doc.native_objects.iter().filter(|o| o.owner == anicraft_doc::NativeOwner::Layer(l.id)).count();
+            (elements > 0 || native > 0).then(|| Confirmation {
                 title: "Delete layer?".into(),
-                message: format!("Layer “{}” has {} with {}. You can undo this.", l.name, plural(keys, "keyframe"), plural(elements, "element")),
+                message: format!("Layer “{}” has {} with {} and {}. You can undo this.", l.name, plural(keys, "keyframe"), plural(elements, "element"), plural(native, "native NURBS object")),
                 action: "Delete Layer".into(),
                 irreversible: false,
             })
@@ -410,9 +415,11 @@ pub fn confirmation(s: &Session, id: &str, p: &Value) -> Option<Confirmation> {
             let i = crate::cmds_scene::target_scene(s, p).ok()?;
             let sc = s.doc.scenes.get(i)?;
             let (keys, elements) = sc.timeline.layers.iter().map(|l| layer_content(l)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
-            (elements > 0 && s.doc.scenes.len() > 1).then(|| Confirmation {
+            let ids: std::collections::HashSet<_> = sc.timeline.layers.iter().map(|l| l.id).collect();
+            let native = s.doc.native_objects.iter().filter(|o| matches!(o.owner, anicraft_doc::NativeOwner::Layer(id) if ids.contains(&id))).count();
+            ((elements > 0 || native > 0) && s.doc.scenes.len() > 1).then(|| Confirmation {
                 title: "Delete scene?".into(),
-                message: format!("Scene “{}” has {} with {}. You can undo this.", sc.name, plural(keys, "keyframe"), plural(elements, "element")),
+                message: format!("Scene “{}” has {} with {} and {}. You can undo this.", sc.name, plural(keys, "keyframe"), plural(elements, "element"), plural(native, "native NURBS object")),
                 action: "Delete Scene".into(),
                 irreversible: false,
             })

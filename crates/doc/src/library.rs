@@ -414,10 +414,48 @@ impl Document {
     pub fn duplicate_symbol(&mut self, id: SymbolId, name: String) -> Option<SymbolId> {
         let at = self.library.iter().position(|s| s.id == id)?;
         let src = self.library.get(at)?.clone();
+        // A symbol may own NURBS directly or through its ordinary timeline layers.
+        // Copy both kinds, remapping every document-level native ID and any layer owner.
+        let layer_ids: HashSet<LayerId> = src.timeline.layers.iter().map(|l| l.id).collect();
+        let inherited: Vec<_> = self.native_objects.iter().filter(|o| match o.owner {
+            crate::NativeOwner::Symbol(owner) => owner == id,
+            crate::NativeOwner::Layer(owner) => layer_ids.contains(&owner),
+        }).cloned().collect();
+        if inherited.len().saturating_add(self.native_objects.len()) > crate::MAX_NATIVE_OBJECTS { return None; }
         let new_id = SymbolId(self.alloc_id());
-        let timeline = fresh_ids(&src.timeline, &mut || self.alloc_id());
-        let copy = Symbol { id: new_id, name, kind: src.kind, linkage: None, scale_grid_kept: src.scale_grid_kept, scale_grid: src.scale_grid, timeline };
+        let mut timeline = fresh_ids(&src.timeline, &mut || self.alloc_id());
+        // A USD symbol is still a USD symbol when duplicated. Give its private image a new
+        // document ID; neither this image nor the original belongs to the bitmap Library.
+        let mut usd=src.usd.clone();
+        if let Some(hydra)=&mut usd {
+            if let Some(image)=&mut hydra.embedded_image {
+                let previous=image.id;
+                let replacement=BitmapId(self.alloc_id());
+                image.id=replacement;
+                for layer in &mut timeline.layers {
+                    for key in &mut Arc::make_mut(layer).keyframes {
+                        for element in &mut Arc::make_mut(key).elements {
+                            if let ElementKind::Shape(shape)=&mut Arc::make_mut(element).kind {
+                                if let Some(Paint::Bitmap {bitmap,..})=&mut shape.fill {
+                                    if *bitmap==previous {*bitmap=replacement;}
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let layer_mapping: HashMap<LayerId, LayerId> = src.timeline.layers.iter().zip(&timeline.layers).map(|(old, new)| (old.id, new.id)).collect();
+        let copy = Symbol { usd, id: new_id, name, kind: src.kind, linkage: None, scale_grid_kept: src.scale_grid_kept, scale_grid: src.scale_grid, timeline };
         self.library.insert(at + 1, Arc::new(copy));
+        for mut object in inherited {
+            object.id = self.alloc_id();
+            object.owner = match object.owner {
+                crate::NativeOwner::Symbol(_) => crate::NativeOwner::Symbol(new_id),
+                crate::NativeOwner::Layer(old) => crate::NativeOwner::Layer(*layer_mapping.get(&old).unwrap_or(&old)),
+            };
+            Arc::make_mut(&mut self.native_objects).push(object);
+        }
         if let Some(f) = self.library_tree.placed.get(&LibraryItem::Symbol(id)).copied() {
             Arc::make_mut(&mut self.library_tree).placed.insert(LibraryItem::Symbol(new_id), f);
         }
@@ -535,6 +573,17 @@ pub fn fresh_ids(tl: &Timeline, alloc: &mut dyn FnMut() -> u64) -> Timeline {
             l.parent = l.parent.map(|p| layers.get(&p).copied().unwrap_or(p));
             if let Some(a) = &mut l.armature {
                 let a = Arc::make_mut(a);
+                for b in &mut a.bones {
+                    b.parent = el(b.parent);
+                    b.child = el(b.child);
+                    b.shape = b.shape.map(el);
+                }
+                for k in &mut a.skins {
+                    k.shape = el(k.shape);
+                }
+            }
+            if let Some(r) = &mut l.layer_rig {
+                let a = &mut Arc::make_mut(r).0;
                 for b in &mut a.bones {
                     b.parent = el(b.parent);
                     b.child = el(b.child);

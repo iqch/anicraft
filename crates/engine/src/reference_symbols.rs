@@ -125,7 +125,7 @@ pub fn refresh(doc: &mut Document, host: Option<&Path>) -> Vec<String> {
                 );
                 remap_timeline(&mut timeline, &symbol_ids, &bitmap_ids, 0);
                 // References never enter doc.library; this root has a stable proxy id.
-                doc.resolved_symbols.push(Arc::new(Symbol {
+                doc.resolved_symbols.push(Arc::new(Symbol { usd: None,
                     id: use_ref.id, name: format!("{}:{}", link.namespace, scene.name),
                     kind: SymbolKind::MovieClip, linkage: None, scale_grid: None,
                     scale_grid_kept: None, timeline,

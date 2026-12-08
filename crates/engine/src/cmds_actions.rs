@@ -282,6 +282,9 @@ fn set_name(s: &mut Session, p: &Value) -> Result<Value> {
             interactive_kind(s, &e)?;
         }
     }
+    if !name.is_empty() && crate::native_namespace::taken(&s.doc, s.timeline(), s.frame, &name, Some(e.id), None) {
+        return Err(EngineError::Param("MovieClip instance name conflicts with a native curve or another MovieClip in this frame".into()));
+    }
     let el = instance_mut(s, p)?;
     el.name = name.clone();
     Ok(json!({"element": el.id.0, "name": name}))

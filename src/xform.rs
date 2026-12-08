@@ -61,6 +61,9 @@ pub struct State {
     /// The frame as it was when the drag in progress began (the drag's whole transform is
     /// measured in it).
     pub drag: Option<Frame>,
+    /// A session-local Free Transform point for a native object, like the held
+    /// transformation point for raw shapes. It does not rewrite authored CVs.
+    pub native_point: Option<(u64, Vec2)>,
 }
 
 fn selection_key(app: &App) -> u64 {

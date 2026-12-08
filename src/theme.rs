@@ -997,6 +997,20 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: Option<&UserFont>, data_font:
             defs.families.entry(family).or_default().insert(0, key);
         }
     }
+    #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+    {
+        let mut keys = Vec::new();
+        for key in defs.families.get(&FontFamily::Monospace).cloned().unwrap_or_default() {
+            if let Some(data) = defs.font_data.get(&key) {
+                let mut font = (**data).clone();
+                font.tweak.tab_size = 2.0;
+                let alias = format!("python-console:{key}");
+                defs.font_data.insert(alias.clone(), Arc::new(font));
+                keys.push(alias);
+            }
+        }
+        defs.families.insert(FontFamily::Name("python-console-mono".into()), keys);
+    }
     ctx.set_fonts(defs);
 }
 

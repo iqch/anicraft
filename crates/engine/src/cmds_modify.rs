@@ -2,7 +2,7 @@
 
 use crate::params::*;
 use crate::{CommandSpec, EngineError, Result, Session, TransformOrigin};
-use anicraft_doc::{Element, ElementId, ElementKind, Layer, LayerId, LayerKind};
+use anicraft_doc::{Element, ElementId, ElementKind, Layer, LayerId, LayerKind, NativeNurbsObject, NativeOwner, NativeRepresentation, MAX_NATIVE_OBJECTS};
 use anicraft_geom::{Affine, Rect, Vec2};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -10,8 +10,8 @@ use std::sync::Arc;
 pub fn specs() -> Vec<CommandSpec> {
     let c = |id, label, menu, shortcut, params, mutates, run| CommandSpec { id, label, menu, shortcut, params, mutates, run };
     vec![
-        c("edit.cut", "Cut", "Edit", Some("Ctrl+X"), "{}", true, cut as crate::RunFn),
-        c("edit.copy", "Copy", "Edit", Some("Ctrl+C"), "{} (the selection on every layer, each layer's artwork kept apart)", false, copy),
+        c("edit.cut", "Cut", "Edit", Some("Ctrl+X"), "{native?: [object IDs]} cuts selected ordinary and native artwork", true, cut as crate::RunFn),
+        c("edit.copy", "Copy", "Edit", Some("Ctrl+C"), "{native?: [object IDs]} copies selected ordinary and authored native objects across layers/documents", false, copy),
         c("edit.paste", "Paste in Center", "Edit", Some("Ctrl+V"), "{x?, y?, float?: true} (centre of the pasted artwork; default: offset 10 px). With float (as the editor pastes) raw shapes stay whole and selected on top, and go into the drawing when they are deselected or dropped after a move; without it they cut and join what they land on at once. Artwork copied from one layer lands on the active layer; from several, back on those layers when they are all here, else on the active layer and the ones below it, creating missing ones", true, paste),
         c("edit.paste_in_place", "Paste in Place", "Edit", Some("Ctrl+Shift+V"), "{float?: true} (layers and float as edit.paste)", true, paste_in_place),
         c("modify.transform", "Transform", "", None, "{a, b, c, d, e, f, origin?: selection|registration|center (default selection)} affine applied in stage space (free transform), to the selection on every layer. With origin registration or center, the matrix's scale, rotation and skew are applied to each selected object about its own point instead (see modify.transform_origin) and its move (e, f) is left out", true, transform),
@@ -74,6 +74,14 @@ pub struct Clipboard {
     pub layers: Vec<ClipLayer>,
     /// The symbols, bitmaps and sounds the artwork uses, and the document it was copied in.
     pub carried: crate::transfer::Carried,
+    /// Native authored objects share the same clipboard and cross-document lifetime.
+    pub native: Vec<ClipNative>,
+}
+
+#[derive(Clone)]
+pub struct ClipNative {
+    pub layer: LayerId,
+    pub object: NativeNurbsObject,
 }
 
 /// One layer's copied artwork.
@@ -90,47 +98,101 @@ pub struct ClipLayer {
 
 impl Clipboard {
     pub fn is_empty(&self) -> bool {
-        self.layers.iter().all(|l| l.elements.is_empty())
+        self.native.is_empty() && self.layers.iter().all(|l| l.elements.is_empty())
     }
     /// Every copied element, layer by layer.
     pub fn elements(&self) -> impl Iterator<Item = &Element> {
         self.layers.iter().flat_map(|l| l.elements.iter())
     }
     pub fn len(&self) -> usize {
-        self.layers.iter().map(|l| l.elements.len()).sum()
+        self.native.len() + self.layers.iter().map(|l| l.elements.len()).sum::<usize>()
     }
 }
 
-fn copy(s: &mut Session, _: &Value) -> Result<Value> {
-    let layers = s.selected_layers();
-    if layers.is_empty() {
-        return Err(EngineError::State("nothing is selected".into()));
+/// The GUI supplies selected native IDs because native curve selection has its own hit-test
+/// state. Non-GUI callers can pass the same IDs to the ordinary Edit commands.
+fn selected_native(s: &Session, p: &Value) -> Result<Vec<ClipNative>> {
+    let ids: Vec<u64> = match p.get("native") {
+        None => Vec::new(),
+        Some(value) => serde_json::from_value(value.clone()).map_err(|_| EngineError::Param("'native' must be an array of object IDs".into()))?,
+    };
+    if ids.len() > MAX_NATIVE_OBJECTS { return Err(EngineError::Param("too many native objects selected".into())); }
+    let mut selected = Vec::new();
+    for id in ids {
+        if selected.iter().any(|entry: &ClipNative| entry.object.id == id) { continue; }
+        let object = s.doc.native_object(id).ok_or_else(|| EngineError::State(format!("no native object {id}")))?;
+        let layer = match object.owner {
+            NativeOwner::Layer(layer) if s.timeline().layer(layer).is_some() => layer,
+            NativeOwner::Symbol(symbol) if s.editing_symbol() == Some(symbol) => s.layer,
+            _ => return Err(EngineError::State("the selected native object is not in this timeline".into())),
+        };
+        selected.push(ClipNative { layer, object: object.clone() });
     }
+    Ok(selected)
+}
+
+fn copy(s: &mut Session, p: &Value) -> Result<Value> {
+    let native = selected_native(s, p)?;
+    let layers = s.selected_layers();
+    if layers.is_empty() && native.is_empty() { return Err(EngineError::State("nothing is selected".into())); }
     // What you see is what you copy: the evaluated state at the playhead (tweens applied).
-    let mut copied = Vec::with_capacity(layers.len());
+    let mut copied = Vec::with_capacity(layers.len() + native.len());
     for l in layers {
         let elements: Vec<Element> = s.elements_on(l).iter().filter(|e| s.selection.contains(l, e.id)).map(|e| (**e).clone()).collect();
         let name = s.timeline().layer(l).map(|x| x.name.clone()).unwrap_or_default();
-        if !elements.is_empty() {
-            copied.push(ClipLayer { layer: l, name, elements, frame: None });
+        if !elements.is_empty() { copied.push(ClipLayer { layer: l, name, elements, frame: None }); }
+    }
+    // Keep a layer entry even when it carries native artwork only: paste_targets uses these
+    // entries to apply the normal same-layer/multi-layer paste rules.
+    for item in &native {
+        if !copied.iter().any(|entry: &ClipLayer| entry.layer == item.layer) {
+            let name = s.timeline().layer(item.layer).map(|x| x.name.clone()).unwrap_or_default();
+            copied.push(ClipLayer { layer: item.layer, name, elements: Vec::new(), frame: None });
         }
     }
     let all: Vec<Element> = copied.iter().flat_map(|c| c.elements.iter().cloned()).collect();
-    let carried = crate::transfer::carry(s, &all, []);
-    let n = all.len();
+    let mut carried = crate::transfer::carry(s, &all, []);
+    // Raster-on-Path references a bitmap stored in the document library. The clipboard
+    // must carry that resource too, or a paste into another tab would leave a broken ID.
+    for item in &native {
+        for representation in std::iter::once(&item.object.representation).chain(item.object.components.iter().map(|c| &c.representation)) {
+            if let NativeRepresentation::RasterOnPath { bitmap, .. } = *representation
+                && !carried.bitmaps.iter().any(|b| b.id.0 == bitmap)
+                && let Some(source) = s.doc.bitmaps.iter().find(|b| b.id.0 == bitmap)
+            {
+                carried.bitmaps.push(source.clone());
+            }
+        }
+    }
+    let n = all.len() + native.len();
     let layers = copied.len();
-    s.clipboard = Clipboard { layers: copied, carried };
+    s.clipboard = Clipboard { layers: copied, carried, native };
     Ok(json!({"copied": n, "layers": layers}))
 }
 
 fn cut(s: &mut Session, p: &Value) -> Result<Value> {
     copy(s, p)?;
-    crate::cmds_draw::delete_selection(s, p)?;
-    Ok(json!({"cut": s.clipboard.len()}))
+    if !s.selection.is_empty() { crate::cmds_draw::delete_selection(s, p)?; }
+    let ids: Vec<u64> = s.clipboard.native.iter().map(|entry| entry.object.id).collect();
+    for id in &ids { s.doc.remove_native_object(*id); }
+    Ok(json!({"cut": s.clipboard.len(), "native_removed": ids}))
 }
 
 fn clipboard_bounds(s: &Session) -> Rect {
-    s.clipboard.elements().fold(Rect::EMPTY, |r, e| r.union(&clip_element_bounds(s, e)))
+    let mut bounds = s.clipboard.elements().fold(Rect::EMPTY, |r, e| r.union(&clip_element_bounds(s, e)));
+    // Center Paste uses rendered native geometry, not a zero-sized fallback at the origin.
+    for item in &s.clipboard.native {
+        let Ok((object, geometry)) = item.object.sampled(s.frame as f32 + 1.0, None) else { continue };
+        for record in geometry.curves.iter().filter(|curve| curve.curve.visible) {
+            for index in 0..=64 {
+                let Ok(point) = record.curve.path.evaluate(f64::from(index) / 64.0) else { continue };
+                let local = record.curve.xf * point;
+                let point = object.transform.apply(Vec2::new(local.x as f32, local.y as f32));
+                if point.is_finite() { bounds.include(point); }
+            }
+        }
+    }
+    bounds
 }
 
 fn clip_element_bounds(s: &Session, e: &Element) -> Rect {
@@ -205,6 +267,69 @@ pub(crate) fn clipboard_nests(s: &Session) -> bool {
         && s.clipboard.layers.iter().flat_map(|c| &c.elements).any(|e| matches!(e.kind, anicraft_doc::ElementKind::Symbol { symbol, .. } if crate::editing::would_nest(s, symbol)))
 }
 
+/// Add an independently authored native object. Curve IDs inside its CurveFile stay stable;
+/// only the document-level native ID changes. Named curves get free aliases in the target
+/// timeline so MovieClip/curve bindings remain unambiguous after duplication.
+fn insert_native(s: &mut Session, source: &ClipNative, owner: NativeOwner, offset: Vec2, map: &crate::transfer::IdMap, cross_document: bool) -> Result<u64> {
+    if s.doc.native_objects.len() >= MAX_NATIVE_OBJECTS { return Err(EngineError::State("too many native objects".into())); }
+    let mut object = source.object.clone();
+    object.id = s.doc.alloc_id();
+    object.owner = owner;
+    object.transform = Affine::translate(offset.x, offset.y).mul(&object.transform);
+    if cross_document {
+        // Per-instance overrides and bone IDs belong to the original document.
+        object.instance_overrides.clear();
+        object.anchors.clear();
+    }
+    for representation in std::iter::once(&mut object.representation).chain(object.components.iter_mut().map(|c| &mut c.representation)) {
+        if let NativeRepresentation::RasterOnPath { bitmap, .. } = representation {
+            *bitmap = map.bitmap(*bitmap);
+        }
+    }
+    // Resolve aliases before inserting the new object, retaining local curve IDs and all
+    // authored dynamic targets (tracks, Debris, pastes, widths and colors).
+    let timeline = crate::native_namespace::timeline_of(&s.doc, owner).ok_or_else(|| EngineError::State("missing native target timeline".into()))?;
+    let mut assigned = std::collections::HashSet::<String>::new();
+    let mut aliases = std::collections::HashMap::<u64, String>::new();
+    if let Some(curves) = object.curve_file.get_mut("curves").and_then(Value::as_array_mut) {
+        for curve in curves {
+            let Some(name) = curve.get("name").and_then(Value::as_str).filter(|name| !name.is_empty()) else { continue };
+            let stem: String = name.chars().take(240).collect();
+            let mut suffix = 1u32;
+            let name = loop {
+                let base = if suffix == 1 { stem.clone() } else { format!("{stem}_{suffix}") };
+                let candidate = crate::native_namespace::unique(&s.doc, timeline, s.frame, &base);
+                if assigned.insert(candidate.to_lowercase()) { break candidate; }
+                suffix += 1;
+            };
+            if let Some(id) = curve.get("id").and_then(Value::as_u64) { aliases.insert(id, name.clone()); }
+            curve["name"] = Value::String(name);
+        }
+    }
+    for file in object.frame_curve_files.values_mut() {
+        if let Some(curves) = file.get_mut("curves").and_then(Value::as_array_mut) {
+            for curve in curves {
+                if let Some(name) = curve.get("id").and_then(Value::as_u64).and_then(|id| aliases.get(&id)) { curve["name"] = Value::String(name.clone()); }
+            }
+        }
+    }
+    object.validate().map_err(EngineError::Param)?;
+    let id = object.id;
+    let keyed = object.keyed;
+    Arc::make_mut(&mut s.doc.native_objects).push(object);
+    if keyed { crate::cmds_native_nurbs_ext::attach_to_keyframe(s, owner, id)?; }
+    Ok(id)
+}
+
+/// Copies native objects without replacing the user's shared clipboard.
+pub(crate) fn duplicate_native(s: &mut Session, p: &Value) -> Result<Vec<u64>> {
+    let native = selected_native(s, p)?;
+    let dx = opt_f32(p, "dx")?.unwrap_or(10.0);
+    let dy = opt_f32(p, "dy")?.unwrap_or(10.0);
+    let map = crate::transfer::IdMap::default();
+    native.iter().map(|entry| insert_native(s, entry, entry.object.owner, Vec2::new(dx, dy), &map, false)).collect()
+}
+
 fn paste_with(s: &mut Session, offset: Vec2, float: bool) -> Result<Value> {
     if s.clipboard.is_empty() {
         return Err(EngineError::State("the clipboard is empty".into()));
@@ -220,7 +345,7 @@ fn paste_with(s: &mut Session, offset: Vec2, float: bool) -> Result<Value> {
     let mut merged = false;
     let mut floating = Vec::new();
     for (c, &layer) in copied.iter().zip(&targets) {
-        let (fresh, m) = s.with_layer(layer, |s| paste_layer(s, &c.elements, offset, float, &map))?;
+        let (fresh, m) = if c.elements.is_empty() { (Vec::new(), false) } else { s.with_layer(layer, |s| paste_layer(s, &c.elements, offset, float, &map))? };
         merged |= m;
         if float {
             // The raw shapes among them: every pasted element that can merge.
@@ -228,6 +353,15 @@ fn paste_with(s: &mut Session, offset: Vec2, float: bool) -> Result<Value> {
         }
         all.extend(fresh.iter().map(|e| e.0));
         sel.extend_on(layer, fresh);
+    }
+    let cross_document = s.clipboard.carried.origin != s.origin;
+    let mut native_pasted = Vec::new();
+    for entry in &s.clipboard.native.clone() {
+        let index = copied.iter().position(|c| c.layer == entry.layer)
+            .ok_or_else(|| EngineError::State("native clipboard lost its source layer".into()))?;
+        let layer = *targets.get(index).ok_or_else(|| EngineError::State("native paste has no destination layer".into()))?;
+        let owner = s.editing_symbol().map_or(NativeOwner::Layer(layer), NativeOwner::Symbol);
+        native_pasted.push(insert_native(s, entry, owner, offset, &map, cross_document)?);
     }
     s.selection = sel;
     // Floating shapes wait for the selection to let go of them (`Session::settle_floating`).
@@ -243,7 +377,7 @@ fn paste_with(s: &mut Session, offset: Vec2, float: bool) -> Result<Value> {
     {
         s.layer = first;
     }
-    let mut v = json!({"pasted": all, "merged": merged});
+    let mut v = json!({"pasted": all, "native_pasted": native_pasted, "merged": merged});
     if s.floating.is_some() {
         v["floating"] = json!(true);
     }
@@ -836,4 +970,92 @@ fn distribute(s: &mut Session, horizontal: bool) -> Result<Value> {
         .collect();
     let n = translate_each(s, &moves)?;
     Ok(json!({"moved": n}))
+}
+
+#[cfg(test)]
+mod native_clipboard_tests {
+    use super::*;
+    use anicraft_doc::Document;
+
+    fn native(s: &mut Session) -> u64 {
+        let layer = s.layer.0;
+        s.execute("native.create_curve", &json!({"layer":layer,"points":[[10.0,20.0],[50.0,25.0],[70.0,45.0]]}))
+            .expect("create native")["native"].as_u64().expect("native ID")
+    }
+
+    #[test]
+    fn native_copy_paste_in_place_duplicate_and_undo() {
+        let mut s = Session::new(Document::default());
+        let source = native(&mut s);
+        let original = s.doc.native_object(source).unwrap().clone();
+        let copy = s.execute("edit.copy", &json!({"native":[source]})).expect("copy native");
+        assert_eq!(copy["copied"], 1);
+        assert_eq!(s.clipboard.len(), 1);
+        let paste = s.execute("edit.paste_in_place", &json!({"float":true})).expect("paste in place");
+        let pasted = paste["native_pasted"][0].as_u64().unwrap();
+        assert_ne!(pasted, source);
+        let inserted = s.doc.native_object(pasted).unwrap();
+        assert_eq!(inserted.transform, original.transform, "paste in place keeps world transform");
+        assert_eq!(inserted.curve_file["format"], original.curve_file["format"]);
+        assert_eq!(inserted.owner, original.owner);
+        assert_eq!(inserted.keyed, original.keyed);
+        assert!(s.timeline().layer(s.layer).unwrap().keyframe_at(s.frame).unwrap().native_ids.contains(&pasted));
+        s.undo().expect("undo native paste");
+        assert!(s.doc.native_object(pasted).is_none());
+        s.redo().expect("redo native paste");
+        assert!(s.doc.native_object(pasted).is_some());
+        let duplicate = s.execute("edit.duplicate", &json!({"native":[source],"dx":14,"dy":-6})).expect("duplicate native");
+        let dupe = duplicate["native_created"][0].as_u64().unwrap();
+        assert_ne!(dupe, source);
+        let moved = s.doc.native_object(dupe).unwrap().transform.translation();
+        let initial = original.transform.translation();
+        assert!((moved.x - initial.x - 14.0).abs() < 0.001);
+        assert!((moved.y - initial.y + 6.0).abs() < 0.001);
+        assert_eq!(s.clipboard.len(), 1, "Duplicate must not replace Copy buffer");
+    }
+
+    #[test]
+    fn native_cut_and_cross_document_paste_keep_document_ownership() {
+        let mut a = Session::new(Document::default());
+        let source = native(&mut a);
+        let cut = a.execute("edit.cut", &json!({"native":[source]})).expect("cut native");
+        assert_eq!(cut["cut"], 1);
+        assert!(a.doc.native_object(source).is_none());
+        a.undo().expect("undo cut");
+        assert!(a.doc.native_object(source).is_some());
+        let mut b = Session::new(Document::default());
+        let target_layer = b.layer;
+        b.take_shared(&mut a);
+        let pasted = b.execute("edit.paste_in_place", &json!({})).expect("paste another document");
+        let id = pasted["native_pasted"][0].as_u64().unwrap();
+        assert_eq!(b.doc.native_object(id).unwrap().owner, NativeOwner::Layer(target_layer));
+        assert!(b.doc.validate_native_objects().is_ok());
+    }
+
+    #[test]
+    fn mixed_ordinary_and_native_selection_uses_one_shared_clipboard() {
+        let mut s = Session::new(Document::default());
+        let source = native(&mut s);
+        s.execute("draw.rect", &json!({"x":3,"y":4,"w":20,"h":15,"object":true})).expect("ordinary rectangle");
+        assert!(!s.selection.is_empty());
+        let copied = s.execute("edit.copy", &json!({"native":[source]})).expect("copy mixed");
+        assert_eq!(copied["copied"], 2);
+        let pasted = s.execute("edit.paste_in_place", &json!({"float":true})).expect("paste mixed");
+        assert_eq!(pasted["pasted"].as_array().unwrap().len(), 1);
+        assert_eq!(pasted["native_pasted"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn two_native_objects_paste_as_two_new_objects() {
+        let mut s = Session::new(Document::default());
+        let first = native(&mut s);
+        let second = native(&mut s);
+        s.execute("edit.copy", &json!({"native":[first,second]})).expect("copy two native");
+        let pasted = s.execute("edit.paste_in_place", &json!({})).expect("paste two native");
+        let ids = pasted["native_pasted"].as_array().expect("IDs");
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(s.doc.native_objects.len(), 4);
+        assert!(s.doc.validate_native_objects().is_ok());
+    }
 }

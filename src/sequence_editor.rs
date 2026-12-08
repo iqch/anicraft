@@ -81,7 +81,7 @@ impl SequenceEditor {
             ui.horizontal_wrapped(|ui| {
                 #[cfg(not(target_arch = "wasm32"))]
                 if ui.button(tr!("Browse…")).clicked()
-                    && let Some(path) = crate::platform::native_file_dialog(|| rfd::FileDialog::new().add_filter("AniCraft", &["anicraft"]).pick_file()) {
+                    && let Some(path) = crate::platform::native_file_dialog(|| crate::platform::file_picker().add_filter("AniCraft", &["anicraft"]).pick_file()) {
                     self.symbol_path = path.display().to_string();
                 }
             });
@@ -99,7 +99,7 @@ impl SequenceEditor {
             ui.horizontal_wrapped(|ui| {
                 #[cfg(not(target_arch = "wasm32"))]
                 if ui.button(tr!("Browse…")).clicked()
-                    && let Some(path) = crate::platform::native_file_dialog(|| rfd::FileDialog::new().add_filter("AniCraft", &["anicraft"]).pick_file()) {
+                    && let Some(path) = crate::platform::native_file_dialog(|| crate::platform::file_picker().add_filter("AniCraft", &["anicraft"]).pick_file()) {
                     self.scene_path = path.display().to_string();
                 }
             });
@@ -255,14 +255,14 @@ impl SequenceEditor {
             #[cfg(not(target_arch = "wasm32"))]
             if ui.button(tr!("Browse…")).clicked() {
                 let file = if self.export_kind == "png_sequence" {
-                    crate::platform::native_file_dialog(|| rfd::FileDialog::new().pick_folder())
+                    crate::platform::native_file_dialog(|| crate::platform::file_picker().pick_folder())
                 } else {
                     let ext = match self.export_kind.as_str() {
                         "apng" | "sprite_sheet" | "png" => "png",
                         "webm" => "webm", "mp4" => "mp4", "gif" => "gif",
                         "webp" => "webp", "svg" => "svg", _ => "png",
                     };
-                    crate::platform::native_file_dialog(|| rfd::FileDialog::new().add_filter(tr!("Export"), &[ext]).save_file())
+                    crate::platform::native_file_dialog(|| crate::platform::file_picker().add_filter(tr!("Export"), &[ext]).save_file())
                 };
                 if let Some(file) = file { self.export_path = file.display().to_string(); }
             }

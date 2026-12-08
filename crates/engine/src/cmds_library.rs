@@ -349,6 +349,10 @@ pub(crate) fn remove(s: &mut Session, items: &[LibraryItem], folders: &[FolderId
             }
         }
         s.doc.library.retain(|x| !gone.contains(&LibraryItem::Symbol(x.id)));
+        if s.doc.native_objects.iter().any(|o| matches!(o.owner, anicraft_doc::NativeOwner::Symbol(id) if gone.contains(&LibraryItem::Symbol(id)))) {
+            Arc::make_mut(&mut s.doc.native_objects).retain(|o| !matches!(o.owner, anicraft_doc::NativeOwner::Symbol(id) if gone.contains(&LibraryItem::Symbol(id))));
+        }
+        s.doc.prune_native_routing();
         s.doc.bitmaps.retain(|x| !gone.contains(&LibraryItem::Bitmap(x.id)));
         s.doc.sounds.retain(|x| !gone.contains(&LibraryItem::Sound(x.id)));
         // A data table goes with the bindings that read it (ADR 0118): each counts as a use.

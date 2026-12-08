@@ -218,7 +218,7 @@ pub(crate) fn import_limited(data: &[u8], max_converted: usize, max_edges: usize
             1 => SymbolKind::Button,
             _ => SymbolKind::MovieClip,
         };
-        doc.library.push(Arc::new(Symbol { id, name: item.label.clone(), kind, linkage: None, scale_grid: None, scale_grid_kept: None, timeline }));
+        doc.library.push(Arc::new(Symbol { usd: None,  id, name: item.label.clone(), kind, linkage: None, scale_grid: None, scale_grid_kept: None, timeline }));
         place_in_folder(&mut doc, &folders, item.parent, DocItem::Symbol(id));
         report.keep("library symbols");
     }

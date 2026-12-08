@@ -49,7 +49,7 @@ The design is ADR 0124.
 Without `--bridge` the server edits a document of its own, with no window: good for pipelines and
 batch work. Save it (`file.save`) to keep the result.
 
-With `--bridge <port>` the same tools act on the AniCraft window you have open, started with
+With optional `--bridge <port>` the same tools act on the AniCraft window you have open, started with
 `anicraft --control <port>`: every edit appears there at once, and Ctrl+Z undoes it
 (`docs/control-protocol.md`, ADR 0104). The server starts even when AniCraft isn't open (an
 assistant starts its servers when it starts) and connects on the first tool call; until AniCraft is
@@ -57,13 +57,10 @@ open with remote control, the tools answer with how to start it. Close and reope
 you like: the next call reconnects, with no need to restart the assistant. It finds the run's token
 in `control.json` in AniCraft's settings folder, so there is nothing to copy.
 
-The two roots apply live too: the bridge sends them with each call and the window keeps that
-call's commands inside them, while your own work in the window is not limited. The window must
-be an AniCraft that applies roots (control protocol 2); the bridge refuses to send commands to an
-older one, which would ignore them.
+The two roots apply live too: the optional bridge sends them as MCP `params._meta["anicraft/roots"]` for each call. The window keeps that call's commands inside them, while your own work in the window is not limited. The optional CLI bridge itself now uses MCP Streamable HTTP, not an additional proprietary protocol.
+Normal VectorCraft/AniCraft exchange never uses the CLI at all.
 
-The server talks MCP's stdio transport: JSON-RPC 2.0, one message per line on stdin and stdout.
-It speaks protocol revisions 2025-06-18, 2025-03-26 and 2024-11-05.
+The optional `anicraft-cli mcp` server speaks MCP over stdio. The open GUI has its own native MCP Streamable HTTP endpoint at `http://127.0.0.1:PORT/mcp` and VectorCraft connects to it directly, with no CLI intermediary. Both transports use the same tools. Streamable HTTP supports the 2025-11-25 protocol revision; see `docs/control-protocol.md`.
 
 ## Connecting a client
 
@@ -106,6 +103,22 @@ For live editing, start AniCraft with `--control 9878` (a desktop shortcut is ha
 | `anicraft_run_script` | Runs several commands in order; stops at the first error and says which step failed. |
 | `anicraft_document` | Describes the document: stage, scenes, layers and keyframes, library, and the current scene, frame, layer and selection. |
 | `anicraft_render` | Returns a frame of the current scene as a PNG picture, exactly as exported. |
+
+### VectorCraft exchange (MCP only)
+
+AniCraft now exposes specialized tools for VectorCraft **within the same authenticated MCP server**:
+
+| Tool | Purpose |
+|---|---|
+| `anicraft_bridge_capabilities` | Determine current document ID, revision, formats, limits and Python status. |
+| `anicraft_bridge_sources` | Find linked Graphic Symbols for a stable VectorCraft source identity. |
+| `anicraft_bridge_import` | Import/update one SVG with `requestId`, `document`, `revision` and `mode`. |
+| `anicraft_bridge_upload_begin/chunk/finish/abort` | Transfer UTF-8 SVG data as SHA-256-verified Base64 chunks (256 KiB each). |
+| `anicraft_bridge_apply_batch` | Apply multiple imports as one atomic Undo step with `expectedRevision`. |
+| `anicraft_bridge_operation` | Retrieve status after a lost connection, without blindly repeating an edit. |
+| `anicraft_runtime_info` | Runtime diagnostics, not remote Python execution. |
+
+The new tools share MCP authentication and filesystem roots. Pass exactly one of `svg` and `payloadId` for each import; a source-linked `update` needs `sourceDocument` plus `sourceObject`. A `copy` is independent of subsequent updates; `raw` sends editable geometry, except that a top-level group still becomes one Graphic Symbol. `bridge.import_svg` remains reachable via the existing `anicraft_run` tool. The legacy `--bridge-control` JSON server was removed; run AniCraft with `--control <port>` or `ANICRAFT_CONTROL_PORT` instead. See `docs/iqch/vectorcraft-exchange.md` for the sender workflow and limits.
 
 The assistant sees one tool per job, not one per command: the command list is long and grows
 with every release, and `anicraft_commands` lets it find what it needs. Frames in params are

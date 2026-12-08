@@ -14,6 +14,8 @@ use std::path::PathBuf;
 pub enum Tool {
     Select,
     Subselect,
+    NativeNurbs,
+    NativeNurbsEdit,
     Transform,
     /// Asset Warp (ADR 0079): pins on shapes and bitmaps that bend them.
     Warp,
@@ -71,12 +73,14 @@ impl GapSize {
 }
 
 impl Tool {
-    pub const ALL: [Tool; 24] = [Tool::Select, Tool::Subselect, Tool::Transform, Tool::Warp, Tool::GradientTransform, Tool::Width, Tool::Bone, Tool::Bind, Tool::Pen, Tool::Text, Tool::Pencil, Tool::Brush, Tool::PaintBrush, Tool::Eraser, Tool::Rect, Tool::Oval, Tool::Star, Tool::Line, Tool::PaintBucket, Tool::InkBottle, Tool::Eyedropper, Tool::Camera, Tool::Hand, Tool::Zoom];
+    pub const ALL: [Tool; 26] = [Tool::Select, Tool::Subselect, Tool::NativeNurbs, Tool::NativeNurbsEdit, Tool::Transform, Tool::Warp, Tool::GradientTransform, Tool::Width, Tool::Bone, Tool::Bind, Tool::Pen, Tool::Text, Tool::Pencil, Tool::Brush, Tool::PaintBrush, Tool::Eraser, Tool::Rect, Tool::Oval, Tool::Star, Tool::Line, Tool::PaintBucket, Tool::InkBottle, Tool::Eyedropper, Tool::Camera, Tool::Hand, Tool::Zoom];
 
     pub fn label(self) -> &'static str {
         match self {
             Tool::Select => tr_noop!("Selection"),
             Tool::Subselect => tr_noop!("Subselection"),
+            Tool::NativeNurbs => tr_noop!("Draw NURBS"),
+            Tool::NativeNurbsEdit => tr_noop!("Edit NURBS"),
             Tool::Transform => tr_noop!("Free Transform"),
             Tool::Warp => tr_noop!("Asset Warp"),
             Tool::GradientTransform => tr_noop!("Gradient Transform"),
@@ -106,6 +110,7 @@ impl Tool {
         match self {
             Tool::Select => Some("V"),
             Tool::Subselect => Some("A"),
+            Tool::NativeNurbs | Tool::NativeNurbsEdit => None,
             Tool::Transform => Some("Q"),
             Tool::Warp => Some("Shift+Q"),
             Tool::GradientTransform => Some("F"),
@@ -134,6 +139,8 @@ impl Tool {
     pub fn hint(self) -> &'static str {
         match self {
             Tool::Select => tr_noop!("Click to select, drag to move, drag on empty space to marquee-select. Shift adds to the selection."),
+            Tool::NativeNurbs => tr_noop!("Click to place control points; Delete removes the last, C toggles Closed, Enter finishes and starts another curve, Esc finishes and returns to Selection."),
+            Tool::NativeNurbsEdit => tr_noop!("Double-click a curve to edit it (Shift toggles membership). Drag a CV or curve; Ctrl-drag a single curve, Ctrl+horizontal drag changes CV weight, double-click toggles corner, Alt+double-click edits CV colour, Ctrl+double-click subdivides."),
             Tool::Subselect => tr_noop!("Click a shape to show its points; on a merged drawing, the points of everything connected to it. Drag points or handles to reshape (a shared point moves every shape that has it; a smooth point's handles stay in line, Alt moves one alone); drag a line or fill to move everything connected. Shift adds to the point selection, drag on empty space to marquee points, arrow keys nudge them. Double-click an edge to add a point, Delete removes points, and right-click makes a point smooth or a corner. A motion path's points edit the same way (its ends stay), and so does the path of text on a path (the text follows)."),
             Tool::Pen => tr_noop!("Click to place corner points, drag to pull smooth handles (Alt moves one handle, Shift keeps 45° steps). Click the first point to close; Enter, Esc or a double-click finishes. Click the last point to make it a corner, drag from it for a new handle, Alt-drag it to draw its curve again; Backspace removes it. On a selected path: click a point to make it a corner and again to delete it, click the outline to add a point, click an open end to continue it. Ctrl-click a path to select it. Points snap to points and lines while Snap to Objects is on."),
             Tool::Text => tr_noop!("Click to type new text, or click text to edit it. Esc or a click elsewhere finishes. The options set the font, size and colour; double-click text with the Selection tool to edit it too."),
@@ -142,8 +149,8 @@ impl Tool {
             Tool::PaintBrush => tr_noop!("Drag to draw a line in the stroke colour whose width follows the pen's pressure and the brush's tapers. Shape it afterwards with the Width tool. [ and ] change the size; the options set the brush and its pressure curve."),
             Tool::Eraser => tr_noop!("Drag to erase lines and fills drawn with Object Drawing off (drawing objects and symbols are kept). [ and ] change the size; the options set the shape and erase mode, and the Faucet deletes a whole fill or line with a click. Double-click the tool to erase everything on the stage."),
             Tool::Width => tr_noop!("Hover a stroke to see its width points. Drag a point's handle to widen or narrow the stroke there (Alt: one side only), drag its dot to slide it along, or drag anywhere on the stroke to add a point. Click a point and press Delete to remove it."),
-            Tool::Bone => tr_noop!("Drag from one symbol instance to another to join them with a bone (they move to an armature layer), or drag inside a shape to draw a bone in it (the shape bends with its bones); start on a bone's end to continue the chain. Instances and shapes mix: from a shape's bone end, release over an instance to carry it; from an instance, release over a shape, then draw bones inside it from that bone's end. Click a bone to select it. Pose the armature by dragging bones or instances with the Selection tool."),
-            Tool::Bind => tr_noop!("Shows the points of shapes with bones: a square follows one bone, a triangle several. Click a bone to see the points it moves (filled). Click a point, or drag a box around points, to make them follow only that bone; Shift shares the bone with the ones they follow, Ctrl takes them from it. Turn on Paint Weights in Properties to brush the bone's influence on, off or smooth, shown as a heat map."),
+            Tool::Bone => tr_noop!("Click to place successive joints, like the NURBS tool. Drag any draft joint to reposition it before binding; Enter, Esc or right-click commits the entire chain. With a joint already selected on the bone sublayer, a new chain continues from that joint. The skeleton is a child layer and controls all artwork on its parent: geometry bends, symbols follow the bone nearest their origin. Use Selection to pose after construction."),
+            Tool::Bind => tr_noop!("For the new Layer Rig, click a bone or joint to inspect its geodesic influences on the whole artwork layer; weights are calculated without selecting individual objects. In older Legacy armature documents, this tool retains the original per-shape binding and weight painting."),
             Tool::Warp => tr_noop!("Click a shape or a bitmap to pin it (the first pin covers it with a warp mesh). Drag a pin to bend the artwork around the other pins; with one pin it moves. Click a pin and press Delete to remove it. A pin moved at another frame keys it, and pins tween."),
             Tool::GradientTransform => tr_noop!("Click a shape with a gradient or bitmap fill to show its handles. Drag the centre to move the fill, the square to change its width, the circle to change its size, the knob to rotate it (Shift: 15° steps) and, on a radial gradient, the triangle to move its focal point. A bitmap fill also has a square for its height and diamonds to skew it. Each drag is one undo step."),
             Tool::Transform => tr_noop!("Drag a handle to scale (Shift keeps proportions, Alt scales from the centre), a line between handles to skew (Alt skews about the centre), just outside a corner to rotate (Shift snaps 15°), inside to move."),
@@ -187,6 +194,7 @@ pub struct TextEditing {
 }
 
 /// Stage camera.
+#[derive(Clone, Copy)]
 pub struct StageView {
     /// Egui points per stage pixel. Zoom controls display device pixels instead.
     pub zoom: f32,
@@ -220,6 +228,15 @@ impl StageView {
     }
 }
 
+/// The original view before a held Home key temporarily fitted the scene.
+#[derive(Clone, Copy)]
+pub struct HomeFit {
+    original: StageView,
+    pressed_at: f64,
+}
+
+const HOME_HOLD_SECONDS: f64 = 0.35;
+
 /// The percentage being typed, with edits tracked across frames until it is submitted.
 pub struct ZoomDraft {
     pub text: String,
@@ -231,6 +248,8 @@ pub struct ZoomDraft {
 pub enum Drag {
     None,
     Move { last: egui::Pos2 },
+    /// Ctrl orbit / Shift zoom of a Hydra image, captured only on a nontransparent pixel.
+    HydraCamera { symbol: anicraft_engine::doc::SymbolId, zoom: bool },
     /// Selection tool on the camera preview (ADR 0082): moving the selection with the pointer,
     /// which was at picture point `last`; each move maps back through the camera and the
     /// active layer's depth.
@@ -253,6 +272,15 @@ pub enum Drag {
     /// keyframe the selection is on, about one shared pivot.
     MultiTransform { kind: XfKind, start: egui::Pos2, bounds: [f32; 4], applied: anicraft_engine::geom::Affine },
     Shape { start: egui::Pos2, cur: egui::Pos2 },
+    /// A Craft NURBS CV whose local position is being edited with the native tool.
+    NativeControl { native: u64, curve: u64, index: usize },
+    /// Ctrl+horizontal drag edits the rational weight, leaving the CV position unchanged.
+    NativeWeight { native: u64, curve: u64, index: usize, last: egui::Pos2 },
+    /// Selection tool drags the authored native object without editing any CV.
+    NativeMove { native: u64, last: egui::Pos2 },
+    NativeDraftControl { index: usize },
+    NativeEditMove { native: u64, curve: u64, last: egui::Pos2, isolated: bool },
+    NativeXf { native: u64, kind: XfKind, start: egui::Pos2, bounds: [f32;4], applied: anicraft_engine::geom::Affine },
     /// Subselection: dragging the selected points (stage position of the last frame).
     Points { last: egui::Pos2 },
     /// Subselection: dragging handle `slot` of segment `cmd` of raw shape `id` (ADR 0042); the
@@ -295,12 +323,29 @@ pub enum Drag {
     /// from a shape bone's joint node, ADR 0071), joint `head` to `cur` (stage). `parent`: the
     /// bone whose end the drag began on (ADR 0098).
     Bone { from: anicraft_engine::doc::ElementId, parent: Option<anicraft_engine::doc::BoneId>, head: egui::Pos2, cur: egui::Pos2 },
+    /// A real armature joint drawn on a native CurveFile; no Shape proxy.
+    NativeBone { native: u64, curve: u64, parent: Option<anicraft_engine::doc::BoneId>, head: egui::Pos2, cur: egui::Pos2 },
+    /// Drag an uncommitted joint only. Rest/bind artwork is unchanged until finish.
+    BoneDraftJoint { index: usize },
+    /// Move a shared rest joint; only available in skeleton T-pose.
+    BoneRestJoint { bone: anicraft_engine::doc::BoneId, end: bool },
+    /// Resize the influence ring around the selected Pushup joint; geometry bind
+    /// remains untouched. The drag is recorded as one undoable operation.
+    PushupFalloff { bone: anicraft_engine::doc::BoneId },
+    /// Resize one of the bone's two attraction areas, without posing it.
+    BoneAttraction { bone: anicraft_engine::doc::BoneId, tail: bool, inner: bool },
+    /// Edit the selected joint's Pushup base size in skeleton rest mode.
+    PushupRadius { layer: anicraft_engine::doc::LayerId, joint: anicraft_engine::doc::ElementId },
     /// Bind tool (ADR 0071): a box from `start` to `cur` (stage) binding the points inside it.
     BindMarquee { start: egui::Pos2, cur: egui::Pos2 },
     /// Bind tool, Paint Weights (ADR 0090): a brush stroke whose last dab was at `last` (stage).
     BindPaint { last: egui::Pos2 },
     /// Posing by inverse kinematics: point `local` of the bone's instance follows the pointer.
     BonePose { bone: anicraft_engine::doc::BoneId, local: egui::Pos2 },
+    /// Move a LayerRig joint in the animated pose; pointer offset avoids snapping on grab.
+    JointPose { layer: anicraft_engine::doc::LayerId, joint: anicraft_engine::doc::ElementId, offset: egui::Vec2 },
+    /// Rotate a LayerRig bone by dragging its body, without moving the starting joint.
+    BoneRotate { bone: anicraft_engine::doc::BoneId, pivot: egui::Pos2, last: egui::Pos2 },
     /// Moving a whole armature by its root, from stage point `last` last frame.
     ArmatureMove { layer: anicraft_engine::doc::LayerId, last: egui::Pos2 },
     /// Asset Warp (ADR 0079): pin `pin` of `element` follows the pointer.
@@ -381,9 +426,83 @@ impl PolyStarOptions {
     }
 }
 
+/// Number of Timeline steps this UI tick may take. Only the complete-frame policy waits
+/// for a fully presented picture; unlike the realtime policies it never accumulates a debt
+/// which would cause a burst of skipped frames after a slow raster finishes.
+fn playback_due_steps(mode: prefs::PlaybackDisplayMode, presented: bool, acc: &mut f64, dt: f64, fps: f64) -> u32 {
+    let frame_secs = 1.0 / fps.max(1.0);
+    if mode == prefs::PlaybackDisplayMode::EveryFrame && !presented {
+        *acc = 0.0;
+        return 0;
+    }
+    *acc += dt.clamp(0.0, 0.25);
+    if mode == prefs::PlaybackDisplayMode::EveryFrame {
+        if *acc < frame_secs { return 0; }
+        *acc = 0.0;
+        return 1;
+    }
+    let steps = (*acc / frame_secs).floor() as u32;
+    *acc -= f64::from(steps) * frame_secs;
+    steps
+}
+
+#[cfg(test)]
+mod home_fit_tests {
+    use super::*;
+
+    #[test]
+    fn home_tap_keeps_the_fitted_view_but_home_hold_restores_the_original_pan_and_zoom() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::new(anicraft_engine::doc::Document::default()), None);
+        app.view.zoom = 3.0;
+        app.view.pan = egui::vec2(41.0, -19.0);
+        app.view.fit = false;
+        app.view.fitted = None;
+        let before = app.view;
+        app.home_fit = Some(HomeFit { original: before, pressed_at: 10.0 });
+        app.view.zoom = 0.4;
+        app.view.pan = egui::Vec2::ZERO;
+        app.view.fitted = Some((egui::vec2(1000.0, 700.0), 0.4));
+        app.finish_home_fit(10.1);
+        assert_eq!(app.view.zoom, 0.4, "a short Home tap must keep the new fit");
+        assert_eq!(app.view.pan, egui::Vec2::ZERO);
+        assert!(app.home_fit.is_none());
+
+        app.home_fit = Some(HomeFit { original: before, pressed_at: 12.0 });
+        app.view.zoom = 0.4;
+        app.view.pan = egui::Vec2::ZERO;
+        app.finish_home_fit(12.8);
+        assert_eq!(app.view.zoom, before.zoom, "a held Home restores the former zoom");
+        assert_eq!(app.view.pan, before.pan, "a held Home restores the former pan");
+        assert_eq!(app.view.fitted, before.fitted);
+        assert!(app.home_fit.is_none());
+    }
+}
+
+#[cfg(test)]
+mod playback_display_policy_tests {
+    use super::*;
+
+    #[test]
+    fn every_frame_waits_for_full_presentation_and_never_skips() {
+        let mut acc = 0.0;
+        assert_eq!(playback_due_steps(prefs::PlaybackDisplayMode::EveryFrame, false, &mut acc, 0.25, 24.0), 0);
+        assert_eq!(acc, 0.0, "late render must not build playback debt");
+        assert_eq!(playback_due_steps(prefs::PlaybackDisplayMode::EveryFrame, true, &mut acc, 0.20, 24.0), 1);
+        assert_eq!(playback_due_steps(prefs::PlaybackDisplayMode::EveryFrame, false, &mut acc, 0.20, 24.0), 0);
+    }
+
+    #[test]
+    fn realtime_and_outline_modes_follow_elapsed_time() {
+        for mode in [prefs::PlaybackDisplayMode::Realtime, prefs::PlaybackDisplayMode::OutlineFallback] {
+            let mut acc = 0.0;
+            assert!(playback_due_steps(mode, false, &mut acc, 0.20, 24.0) > 1);
+        }
+    }
+}
+
 pub struct App {
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) legacy_remote: crate::legacy_remote::Remote,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) updates: crate::updates::Updates,
     /// The live control port, with `--control` (ADR 0104).
@@ -392,13 +511,25 @@ pub struct App {
     pub s: Session,
     pub tool: Tool,
     pub view: StageView,
+    pub home_fit: Option<HomeFit>,
     pub stage_cache: stage::Cache,
     pub drag: Drag,
+    /// The native authored control selected in the Stage NURBS editor.
+    pub native_pick: Option<(u64, u64, usize)>,
+    /// Native objects selected with the ordinary Selection tool (click, Shift, marquee).
+    pub native_selected: Vec<u64>,
+    /// Uncommitted click-to-create NURBS; it is never inserted in the document until Enter/Escape.
+    pub native_draft: crate::native_tool::Draft,
+    /// Multi-selection of curves in native editing mode, independent of the active CV.
+    pub native_edit_set: Vec<(u64, u64)>,
+    pub native_color_popup: Option<(u64, u64, usize, egui::Pos2)>,
+    /// Appearance inherited by the next curve authored in this session.
+    pub native_last_style: Option<craft_nurbs::model::Appearance>,
     /// The shape hint a right-click landed on (its menu is showing).
     pub hint_menu: Option<usize>,
     pub playing: bool,
     pub looping: bool,
-    play_acc: f64,
+    pub(crate) play_acc: f64,
     /// Onion skin and Edit Multiple Frames (ADR 0047): view state, passed with each render.
     pub onion: anicraft_engine::onion::OnionSkin,
     pub onion_ui: crate::onion::OnionUi,
@@ -417,6 +548,8 @@ pub struct App {
     pub layer_props: Option<crate::layer_props::LayerPropsDialog>,
     /// Floating, non-modal FX stack editor; follows the active local layer.
     pub fx_panel: crate::fx_panel::FxPanel,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub usd_rt: crate::usd_hydra::Runtime,
     /// Open the timeline's Frame View menu on the next frame (screenshots, the audit).
     pub tl_frame_view_open: bool,
     /// How far the timeline header's content overflowed its width last frame (points; ≤ 0: it
@@ -551,6 +684,14 @@ pub struct App {
     pub zoom_text: Option<ZoomDraft>,
     /// The bone picked on the stage (ADR 0043; view state).
     pub bone_sel: Option<anicraft_engine::doc::BoneId>,
+    /// Ctrl-click multi-selection of bones on one armature layer.
+    pub bone_multi: Vec<anicraft_engine::doc::BoneId>,
+    /// Independently selectable angle spring object (layer, stable spring ID).
+    pub angle_link_sel: Option<(anicraft_engine::doc::LayerId, u64)>,
+    /// A joint is selected independently of its incident bones, including the root.
+    pub joint_sel: Option<(anicraft_engine::doc::LayerId, anicraft_engine::doc::ElementId)>,
+    /// Uncommitted Bone joint chain: one undoable write only on Enter/Esc/right-click.
+    pub bone_draft: Option<crate::bone_tool::BoneDraft>,
     /// The Bind tool's options: Paint Weights, the brush, the focused point (ADR 0090).
     pub bind: crate::bind_tool::BindOptions,
     /// The warp pin picked with the Warp tool, and the artwork it is on (ADR 0079; view state).
@@ -738,11 +879,16 @@ const SYSTEM_LOOK_EVERY: f64 = 4.0;
 /// How finished this version is, shown next to the version number (docs/release.md). English:
 /// translated where the interface shows it (`--version` prints it as is).
 pub const RELEASE_STAGE: &str = tr_noop!("early alpha");
-pub const SOURCE_REVISION: &str = "AC-MERGE-R41";
+/// Internal revision, displayed only when explicitly enabled.
+pub const SOURCE_REVISION: &str = "AC-R168";
+pub fn displayed_revision() -> Option<&'static str> {
+    static SHOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    (*SHOW.get_or_init(|| std::env::var("ANICRAFT_REVISION").is_ok_and(|value| value.trim().eq_ignore_ascii_case("ON")))).then_some(SOURCE_REVISION)
+}
 #[cfg(not(target_arch = "wasm32"))]
-pub const COMPOSECRAFT_RUNTIME_REVISION: &str = composecraft_runtime::SOURCE_REVISION;
+pub const CRAFT_COMPOSITOR_REVISION: &str = composecraft_runtime::SOURCE_REVISION;
 #[cfg(target_arch = "wasm32")]
-pub const COMPOSECRAFT_RUNTIME_REVISION: &str = "not embedded"; // i18n-exempt: runtime revision identifier, also used in diagnostics
+pub const CRAFT_COMPOSITOR_REVISION: &str = "not embedded"; // i18n-exempt: runtime revision identifier, also used in diagnostics
 
 /// View-state keys, as Animate users know them: `(keys, action)`.
 pub const VIEW_SHORTCUTS: &[(&str, &str)] = &[
@@ -842,7 +988,6 @@ impl App {
         session.style.object_drawing = false;
         let mut app = App {
             #[cfg(not(target_arch = "wasm32"))]
-            legacy_remote: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             updates: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -850,8 +995,15 @@ impl App {
             s: session,
             tool: Tool::Select,
             view: StageView { zoom: 1.0, pixels_per_point: None, pan: egui::Vec2::ZERO, fit: true, fitted: None, clip_to_stage: false },
+            home_fit: None,
             stage_cache: stage::Cache::default(),
             drag: Drag::None,
+            native_pick: None,
+            native_selected: Vec::new(),
+            native_draft: Default::default(),
+            native_edit_set: Vec::new(),
+            native_color_popup: None,
+            native_last_style: None,
             hint_menu: None,
             playing: false,
             looping: true,
@@ -866,6 +1018,8 @@ impl App {
             convert: None,
             layer_props: None,
             fx_panel: Default::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            usd_rt: crate::usd_hydra::Runtime::new_live(),
             tl_frame_view_open: false,
             tl_header_spill: 0.0,
             preview_motion_blur: true,
@@ -938,6 +1092,10 @@ impl App {
             xf: crate::xform::State::default(),
             zoom_text: None,
             bone_sel: None,
+            bone_multi: Vec::new(),
+            angle_link_sel: None,
+            joint_sel: None,
+            bone_draft: None,
             bind: crate::bind_tool::BindOptions::default(),
             warp_pin: None,
             motion_anchors: Vec::new(),
@@ -1111,6 +1269,13 @@ impl App {
     }
 
     pub fn run(&mut self, id: &str, params: Value) -> Option<Value> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if id == "usd.create" && params.get("scene").and_then(Value::as_str).is_none() {
+            let path = crate::platform::file_picker().add_filter("USD", &["usd", "usda", "usdc", "usdz"]).pick_file()?;
+            let mut params = if params.is_object() {params} else {json!({})};
+            params["scene"] = json!(path.to_string_lossy());
+            return self.run("usd.create", params);
+        }
         // Strokes still on their way in are painted first: commands run in the order they
         // were asked for (ADR 0129).
         crate::ink::flush(self);
@@ -1122,8 +1287,28 @@ impl App {
         }
         match result {
             Ok(v) => {
+                if id.starts_with("native.") || id.starts_with("bone.") || matches!(id, "file.import" | "file.import_to_library" | "edit.paste" | "edit.duplicate" | "edit.cut" | "edit.delete") {
+                    crate::bone_tool::invalidate_binding_preview();
+                }
                 if matches!(id, "edit.copy" | "edit.cut" | "timeline.copy_frames" | "timeline.cut_frames" | "frames.copy" | "frames.cut") {
                     self.copied = true;
+                }
+                if matches!(id, "edit.paste" | "edit.paste_in_place" | "edit.duplicate") {
+                    let key = if id == "edit.duplicate" { "native_created" } else { "native_pasted" };
+                    let ids = v[key].as_array().map(|ids| ids.iter().filter_map(Value::as_u64).collect::<Vec<_>>()).unwrap_or_default();
+                    crate::native_tool::clear_selection(self);
+                    if !ids.is_empty() {
+                        self.native_selected = ids;
+                        self.native_pick = self.native_selected.last().and_then(|id| {
+                            self.s.doc.native_object(*id)?.typed_curve_file().ok()?.curves.first().map(|curve| (*id, curve.id.0, 0))
+                        });
+                    }
+                }
+                if id == "edit.cut" { crate::native_tool::clear_selection(self); }
+                #[cfg(not(target_arch = "wasm32"))]
+                if id == "usd.create" || (id == "file.import" && v.get("hydra") == Some(&Value::Bool(true))) {
+                    self.show_panel(crate::dock::Panel::Hydra);
+                    crate::usd_hydra::render_selected(self);
                 }
                 if id == "view.hide_edges" {
                     self.status_ok(if self.s.aids.hide_edges { tr!("Selection edges hidden") } else { tr!("Selection edges shown") });
@@ -3625,7 +3810,7 @@ impl App {
         }
         #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
         crate::python::trace("perform.before_announce");
-        self.announce(id, &v, selected);
+        anicraft_engine::access::unconfined(|| self.announce(id, &v, selected));
         #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
         crate::python::trace("perform.after_announce");
         Some(v)
@@ -3708,6 +3893,10 @@ impl App {
                     tr!("{name} ({secs} s) is in the Library. Select a keyframe and pick it under Sound in Properties.", name = name, secs = secs)
                 });
             }
+            "file.import" if v.get("hydra") == Some(&Value::Bool(true)) => {
+                self.library_sel = v["symbol"].as_u64().map(|id| LibraryItem::Symbol(anicraft_engine::doc::SymbolId(id)));
+                self.status_ok(tr!("Imported the USD Hydra object “{name}” onto the stage. {undo} to undo.", name = v["name"].as_str().unwrap_or("USD"), undo = self.undo_key()));
+            }
             "file.import_to_library" if v.get("symbol").is_some() => {
                 // A drawing: a graphic symbol (ADR 0065), the Library's current item.
                 self.library_sel = v["symbol"].as_u64().map(|id| LibraryItem::Symbol(anicraft_engine::doc::SymbolId(id)));
@@ -3758,6 +3947,18 @@ impl App {
                 self.video.retry();
                 self.video_failed = None;
                 self.status_ok(if v["video"].is_null() { tr!("Removed the reference video — {undo} to undo", undo = self.undo_key()) } else { tr!("The reference video is relinked — {undo} to undo", undo = self.undo_key()) });
+            }
+            "file.import" if v.get("native").is_some() => {
+                if let Some(native) = v["native"].as_u64() {
+                    if let Some(file) = self.s.doc.native_object(native).and_then(|object| object.typed_curve_file().ok()) {
+                        if let Some(curve) = file.curves.first() {
+                            self.native_pick = Some((native, curve.id.0, 0));
+                        }
+                    }
+                }
+                let n = v["curves"].as_u64().unwrap_or(0);
+                self.status_ok(trn!("Imported {n} native NURBS curve onto the stage. {undo} to undo.",
+                    "Imported {n} native NURBS curves onto the stage. {undo} to undo.", n, undo = self.undo_key()));
             }
             "file.import" => {
                 if let Some(b) = self.s.doc.bitmaps.last().filter(|b| v["bitmap"].as_u64() == Some(b.id.0)) {
@@ -3873,6 +4074,30 @@ impl App {
             "edit.paste" if self.timeline_focus && !self.s.frame_clipboard.is_empty() => "timeline.paste_frames",
             other => other,
         };
+        // Native geometry belongs to the same visual stack as symbol/Hydra
+        // instances. Route the standard Arrange actions to the native stack
+        // position when a native (not an ordinary Element) is selected.
+        if self.s.selection.is_empty() && matches!(id, "arrange.bring_to_front" | "arrange.send_to_back" | "arrange.bring_forward" | "arrange.send_backward") {
+            if let Some(native) = crate::native_tool::selected_ids(self).last().copied() {
+                if let Some(object) = self.s.doc.native_object(native) {
+                    if let anicraft_engine::doc::NativeOwner::Layer(layer_id) = object.owner {
+                        if let Some(layer) = self.s.timeline().layer(layer_id) {
+                            let count = layer.keyframe_at(self.s.frame).map_or(0, |key| key.elements.iter().filter(|el| !matches!(el.kind, anicraft_engine::doc::ElementKind::Shape(_))).count());
+                            let default = if object.placement == anicraft_engine::doc::NativePlacement::BelowTimeline { 0 } else { layer.keyframe_at(self.s.frame).map_or(0, |key| key.elements.iter().filter(|el| !matches!(el.kind, anicraft_engine::doc::ElementKind::Shape(_)) && el.id.0 < native).count()) };
+                            let at = object.stack_position.map_or(default, |slot| slot as usize).min(count);
+                            let next = match id {
+                                "arrange.bring_to_front" => count,
+                                "arrange.send_to_back" => 0,
+                                "arrange.bring_forward" => (at + 1).min(count),
+                                _ => at.saturating_sub(1),
+                            };
+                            self.run("native.stack", json!({"native":native,"position":next}));
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         if let Some(why) = platform::unavailable(id) {
             self.status_err(crate::i18n::t(why));
             return;
@@ -3984,6 +4209,12 @@ impl App {
             crate::convert_symbol::open(self);
             return;
         }
+        // Native and ordinary Stage selections use the same Edit commands and document
+        // clipboard. The native IDs come from hit-testing, not Session.selection.
+        if matches!(id, "edit.copy" | "edit.cut" | "edit.duplicate") {
+            self.request(id, json!({"native": crate::native_tool::selected_ids(self)}));
+            return;
+        }
         // A picture copied in another app (a paint program, a screenshot) is what Paste means
         // when it is the newest thing copied (#263).
         if matches!(id, "edit.paste" | "edit.paste_in_place") && self.paste_from_system() {
@@ -4068,8 +4299,8 @@ impl App {
             "file.export_lottie" => Some((tr_noop!("Export Lottie animation (JSON, for web and apps)"), "path", "animation.json".to_string())),
             "file.export_html" => Some((tr_noop!("Export HTML canvas (one web page)"), "path", "movie.html".to_string())),
             "file.export_audio" => Some((tr_noop!("Export audio (the movie's soundtrack as a WAV)"), "path", "soundtrack.wav".to_string())),
-            "file.import_to_library" => Some((tr_noop!("Import to library (WAV, OGG or MP3 sound; PNG or JPEG image)"), "path", "sound.wav".to_string())),
-            "file.import" => Some((tr_noop!("Import to stage (SVG, PNG or JPEG; WAV, OGG or MP3 onto a new layer)"), "path", "drawing.svg".to_string())),
+            "file.import_to_library" => Some((tr_noop!("Import to library (sound, image, SVG or USD)"), "path", "sound.wav".to_string())),
+            "file.import" => Some((tr_noop!("Import to stage (SVG, Craft NURBS JSON, USD, image or sound)"), "path", "drawing.svg".to_string())),
             // A video, read by the ffmpeg on this computer (ADR 0116); or another file for the
             // active layer's reference video.
             "file.import_video" => Some((tr_noop!("Import video (frames in the document, or a reference layer for tracing)"), "path", "video.mp4".to_string())),
@@ -4234,7 +4465,14 @@ impl App {
 
     /// Starts the sound from the playhead, or stops it; the playhead follows the sound's clock
     /// while it plays.
-    fn start_sound(&mut self) {
+    pub(crate) fn start_sound(&mut self) {
+        // Every-frame mode intentionally gives picture priority over the real-time sound clock.
+        // Do not let an independent sound clock skip frames or drift behind the Stage.
+        if self.prefs.playback_display == prefs::PlaybackDisplayMode::EveryFrame {
+            self.audio_clock = false;
+            self.sound.stop();
+            return;
+        }
         self.audio_clock = self.playing && self.shot.is_none() && self.sound.play(&self.s.doc, self.s.state, self.movie_frame());
         if !self.playing {
             self.sound.stop();
@@ -4282,7 +4520,7 @@ impl App {
             return;
         }
         let n = self.s.frame_count();
-        if self.audio_clock {
+        if self.audio_clock && self.prefs.playback_display != prefs::PlaybackDisplayMode::EveryFrame {
             // Picture follows sound: the frame is wherever the sound has got to (edits made
             // while playing are heard at once).
             self.sound.sync(&self.s.doc, self.s.state);
@@ -4318,10 +4556,11 @@ impl App {
             }
         }
         let fps = f64::from(self.s.doc.stage.fps.max(1.0));
-        self.play_acc += f64::from(ctx.input(|i| i.stable_dt)).min(0.25);
+        let mode = self.prefs.playback_display;
+        let ready = self.stage_cache.playback_presented == Some((self.s.state, self.s.scene, self.s.frame));
+        let steps = playback_due_steps(mode, ready, &mut self.play_acc, f64::from(ctx.input(|i| i.stable_dt)), fps);
         let n = self.s.frame_count();
-        while self.play_acc >= 1.0 / fps {
-            self.play_acc -= 1.0 / fps;
+        for _ in 0..steps {
             if self.s.frame + 1 >= n {
                 if self.looping {
                     self.s.set_frame(0);
@@ -4356,6 +4595,43 @@ impl App {
         }
     }
 
+    fn finish_home_fit(&mut self, time: f64) {
+        if let Some(hold) = self.home_fit.take() {
+            if time - hold.pressed_at >= HOME_HOLD_SECONDS { self.view = hold.original; }
+        }
+    }
+
+    /// Home tap permanently fits the Stage; holding it only peeks at the fitted scene.
+    /// A key release is processed even if focus has moved to another panel meanwhile.
+    fn handle_home_fit(&mut self, ctx: &egui::Context) {
+        let (time, down) = ctx.input(|i| (i.time, i.key_down(Key::Home)));
+        if self.home_fit.is_some() {
+            if !down {
+                self.finish_home_fit(time);
+                ctx.request_repaint();
+            } else {
+                // Continue receiving input while the user holds the key, including on
+                // otherwise idle scenes; otherwise Windows may not deliver a repaint.
+                ctx.request_repaint_after(std::time::Duration::from_millis(60));
+            }
+            return;
+        }
+        if self.modal_open() || self.key_capture.is_some() || self.start.is_some() || self.reference_scene.is_some() {
+            return;
+        }
+        if crate::a11y::keyboard(ctx) == crate::a11y::Keyboard::Text {
+            return;
+        }
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        if crate::python::console_has_keyboard(ctx) { return; }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Home)) {
+            if down { self.home_fit = Some(HomeFit { original: self.view, pressed_at: time }); }
+            self.view.fit = true;
+            self.view.fitted = None;
+            ctx.request_repaint();
+        }
+    }
+
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         // F1: help for what the person is working with (ADR 0096), from anywhere, a dialog that
         // holds the editor and a text field included; only the shortcut editor's recording
@@ -4365,6 +4641,12 @@ impl App {
         }
         // While the shortcut editor records a key, every key press belongs to it.
         if self.modal_open() || self.key_capture.is_some() {
+            return;
+        }
+        // The script editor and the read-only transcript own their text shortcuts.
+        // In particular, don't turn clipboard events into document commands.
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        if crate::python::console_has_keyboard(ctx) {
             return;
         }
         // Alt+letter opens a menu (ADR 0064), before the tool letters: egui would match those
@@ -4441,8 +4723,19 @@ impl App {
         if swallowed && self.paste_from_system() {
             return;
         }
+        // A pending bone chain belongs to the Stage, not to the toolbar that
+        // activated the tool. Finish it before a focused button can consume
+        // Enter/Escape; actual text fields still retain their own keyboard.
+        if self.tool == Tool::Bone && self.bone_draft.is_some() {
+            let finish = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter) || i.consume_key(Modifiers::NONE, Key::Escape));
+            if finish {
+                if crate::bone_tool::finish_draft(self) { self.tool = Tool::Select; }
+                return;
+            }
+        }
         let control = keys == crate::a11y::Keyboard::Control;
         if !control {
+            crate::native_tool::consume_keys(self, ctx);
             crate::motion_path::consume_keys(self, ctx);
             pathtools::consume_keys(self, ctx);
             crate::widthtool::consume_keys(self, ctx);
@@ -4533,7 +4826,11 @@ impl App {
             }
         }
         if let Some(t) = tool {
+            if self.tool == Tool::Bone && t != Tool::Bone && self.bone_draft.is_some() && !crate::bone_tool::finish_draft(self) { return; }
+            if self.tool == Tool::NativeNurbs && t != Tool::NativeNurbs { crate::native_tool::finish_draft(self); }
             self.tool = t;
+            if t == Tool::NativeNurbsEdit { crate::native_tool::activate_edit(self); }
+            else { self.native_edit_set.clear(); }
         }
         if frame_step != 0 {
             self.playing = false;
@@ -4616,7 +4913,10 @@ impl App {
     }
 
     fn update_title(&mut self, ctx: &egui::Context) {
-        let title = format!("{} [{} / {}]", crate::tabs::window_title(self), SOURCE_REVISION, COMPOSECRAFT_RUNTIME_REVISION); // i18n-exempt: product and revision identifiers
+        let mut title = crate::tabs::window_title(self);
+        if let Some(revision) = displayed_revision() {
+            title = format!("{title} [{revision} / {CRAFT_COMPOSITOR_REVISION}]"); // i18n-exempt: product and revision identifiers
+        }
         if title != self.title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.title = title;
@@ -4678,6 +4978,10 @@ impl App {
             } else {
                 ui.label(tr!("Version {version} · {stage}", version = env!("ANICRAFT_BUILT_VERSION"), stage = crate::i18n::t(RELEASE_STAGE)));
             }
+            if let Some(revision) = displayed_revision() {
+                ui.label(tr!("Revision: {revision}", revision = revision));
+            }
+            ui.label(format!("craft-compositor: {CRAFT_COMPOSITOR_REVISION}")); // i18n-exempt: technical build identity
             ui.label(tr!("Open-source 2D vector animation studio, written in Rust."));
             ui.label(trn!("{n} engine command — all available headless via anicraft-cli.", "{n} engine commands — all available headless via anicraft-cli.", commands().len()));
             ui.colored_label(T.text_dim, "MIT OR Apache-2.0"); // i18n-exempt: licence identifiers
@@ -4874,10 +5178,11 @@ impl eframe::App for App {
     /// A clean exit (saved, or the user chose Don't Save) removes this session's recovery
     /// copy; otherwise the work is written once more and offered at the next start.
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        crate::python::console_finish();
         #[cfg(not(target_arch = "wasm32"))]
         {
             crate::freeze_diag::mark(crate::freeze_diag::Phase::ExitBegin);
-            self.legacy_remote.stop();
             crate::remote::finish(self);
         }
         // The Test Movie window's place, for next time (ADR 0062).
@@ -4911,11 +5216,26 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(all(windows, feature = "python"))]
+        if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
+            let frame = &*frame;
+            return crate::win_tool_windows::with_root_frame(frame, || self.ui_with_frame(ui, frame));
+        }
+        self.ui_with_frame(ui, frame);
+    }
+}
+
+impl App {
+    fn ui_with_frame(&mut self, ui: &mut egui::Ui, frame: &eframe::Frame) {
         // Stage work on the window's device is submitted only while this frame runs (ADR 0105).
         let _in_frame = crate::gpu_stage::in_frame(ui.ctx());
         #[cfg(not(target_arch = "wasm32"))]
         self.poll_file_dialog();
         self.frame(ui);
+        #[cfg(all(windows, feature = "python"))]
+        if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
+            crate::win_tool_windows::root_dialog(self.modal_open() || self.key_capture.is_some() || self.recovery.show);
+        }
         // A few frames drawn: the window started (#207).
         crate::startup::frame();
         #[cfg(not(target_arch = "wasm32"))]
@@ -5013,6 +5333,7 @@ impl App {
         }
         self.view.sync_display_scale(ctx.pixels_per_point());
         self.press_scripted_key(&ctx);
+        self.handle_home_fit(&ctx);
         // The colour pickers show the document's swatches (ADR 0078).
         crate::swatches_panel::publish_to_pickers(&ctx, self);
         self.handle_shortcuts(&ctx);
@@ -5030,35 +5351,18 @@ impl App {
         crate::motion_path::upkeep(self);
         crate::widthtool::upkeep(self);
         crate::bone_tool::upkeep(self);
+        crate::native_tool::upkeep(self);
         crate::warp_tool::upkeep(self);
         // An open button shows its hit area over its other states, in the theme's colour (ADR 0057).
         self.s.hit_area = Some(theme::hit_area());
-        #[cfg(not(target_arch = "wasm32"))]
-        let imported_from_bridge = {
-            let mut remote = std::mem::take(&mut self.legacy_remote);
-            let imported = if crate::remote::person_is_dragging(self, &ctx) {
-                ctx.request_repaint_after(std::time::Duration::from_millis(50));
-                false
-            } else { remote.poll(self) };
-            crate::freeze_diag::mark(crate::freeze_diag::Phase::RemoteDone);
-            self.legacy_remote = remote;
-            imported
-        };
-        #[cfg(all(not(feature = "python"), not(target_arch = "wasm32")))]
-        let _ = imported_from_bridge;
         #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
         {
-            // Defer Python/Qt processing after an SVG or bitmap bridge import.
-            if imported_from_bridge {
-                crate::python::trace("frame.python_tick.deferred_after_bridge_import");
-                ctx.request_repaint();
-            } else {
-                crate::freeze_diag::mark(crate::freeze_diag::Phase::PythonBegin);
-                crate::python::trace("frame.before_python_tick");
-                if crate::python::tick(self) { ctx.request_repaint_after(std::time::Duration::from_millis(16)); }
-                crate::python::trace("frame.after_python_tick");
-                crate::freeze_diag::mark(crate::freeze_diag::Phase::PythonDone);
-            }
+            crate::python::console_autosave(&ctx);
+            crate::freeze_diag::mark(crate::freeze_diag::Phase::PythonBegin);
+            crate::python::trace("frame.before_python_tick");
+            if crate::python::tick(self) { ctx.request_repaint_after(std::time::Duration::from_millis(16)); }
+            crate::python::trace("frame.after_python_tick");
+            crate::freeze_diag::mark(crate::freeze_diag::Phase::PythonDone);
         }
         let volume = self.playback_volume();
         self.sound.set_volume(volume);
@@ -5132,6 +5436,8 @@ impl App {
         crate::aids_dialog::window(self, &ctx);
         crate::templates::save_window(self, &ctx);
         crate::layer_props::window(self, &ctx);
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::usd_hydra::poll(self, &ctx);
         crate::fx_panel::poll(self, &ctx);
         crate::fx_panel::show(self, &ctx);
         crate::fx_panel::show_diagnostics(self, &ctx);

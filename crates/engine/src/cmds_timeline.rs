@@ -2,7 +2,7 @@
 
 use crate::params::*;
 use crate::{CommandSpec, EngineError, MAX_FRAME, Result, Session};
-use anicraft_doc::{ElementId, Keyframe, Layer, LayerId, LayerKind, Tween, TweenKind, evaluate_layer_elements};
+use anicraft_doc::{ElementId, ElementKind, Keyframe, Layer, LayerId, LayerKind, SymbolId, Tween, TweenKind, evaluate_layer_elements};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -184,6 +184,9 @@ pub(crate) fn set_type(s: &mut Session, id: LayerId, ty: &str) -> Result<()> {
     }
     if tl.layers.get(i).is_some_and(|l| l.kind == LayerKind::Armature) {
         return Err(EngineError::State("an armature layer holds its armature; it can't become another kind of layer (removing its bones frees the instances)".into()));
+    }
+    if tl.layers.get(i).is_some_and(|l| tl.bone_sublayer(l.id).is_some()) && !matches!(ty,"normal" | "masked" | "guided") {
+        return Err(EngineError::State("remove or relocate the Bones sublayer before changing its parent artwork layer to a mask or guide".into()));
     }
     // Whatever the type, the layer stays in the folder it is in.
     let folder = tl.folder_of(i);
@@ -442,6 +445,7 @@ pub(crate) fn insert_keyframe_at(layer: &mut Layer, frame: u32, copy: bool) -> R
             // F7 on a keyframe clears it
             if let Some(k) = layer.keyframe_starting_at(frame).and_then(|i| layer.keyframe_mut(i)) {
                 k.elements.clear();
+                k.native_ids.clear();
                 k.tween = None;
                 k.motion = None;
                 k.pose = anicraft_doc::Pose::default();
@@ -450,6 +454,7 @@ pub(crate) fn insert_keyframe_at(layer: &mut Layer, frame: u32, copy: bool) -> R
         return Ok(());
     }
     let elements = if copy { evaluate_layer_elements(layer, frame).map(|(_, e)| e.into_owned()) } else { None };
+    let native_ids = if copy { layer.keyframe_at(frame).or_else(|| layer.keyframes.iter().rev().find(|k| k.start < frame).map(|k| k.as_ref())).map(|k| k.native_ids.clone()).unwrap_or_default() } else { Vec::new() };
     // On an armature layer a copy keeps the pose the frame shows (tweened between keys).
     let pose = if copy { anicraft_doc::armature::pose_at(layer, frame) } else { None };
     // Past the end of a motion tween, a copy starts from how its object looks at the end.
@@ -476,6 +481,7 @@ pub(crate) fn insert_keyframe_at(layer: &mut Layer, frame: u32, copy: bool) -> R
             k.duration = frame - k.start;
             let mut nk = Keyframe::new(frame, end - frame);
             nk.elements = elements.unwrap_or_default();
+            nk.native_ids = native_ids.clone();
             nk.tween = tween;
             nk.motion = motion;
             nk.pose = pose.unwrap_or_default();
@@ -490,6 +496,7 @@ pub(crate) fn insert_keyframe_at(layer: &mut Layer, frame: u32, copy: bool) -> R
                 if let Some(k) = layer.keyframe_mut(i) {
                     if copy {
                         nk.elements = last_state.unwrap_or_else(|| k.elements.clone());
+                        nk.native_ids = native_ids.clone();
                         nk.pose = k.pose.clone();
                     }
                     k.duration = frame - k.start;
@@ -506,18 +513,57 @@ pub(crate) fn insert_keyframe_at(layer: &mut Layer, frame: u32, copy: bool) -> R
     Ok(())
 }
 
+/// USD view animation follows the same layer/scene keyframe commands as the placed
+/// Graphic Symbol. The symbol owns the view data; an ordinary keyframe owns its placement.
+fn usd_symbols_on_frame(s: &Session, layer: LayerId, frame: u32) -> Vec<SymbolId> {
+    let mut symbols=Vec::new();
+    if let Some(key)=s.timeline().layer(layer).and_then(|layer|layer.keyframe_at(frame)) {
+        for element in &key.elements {
+            if let ElementKind::Symbol{symbol,..}=&element.kind {
+                if s.doc.symbol(*symbol).is_some_and(|item|item.usd.is_some()) && !symbols.contains(symbol) {
+                    symbols.push(*symbol);
+                }
+            }
+        }
+    }
+    symbols
+}
+
+fn key_usd_views(s: &mut Session, layer: LayerId, frame: u32) {
+    for symbol in usd_symbols_on_frame(s,layer,frame) {
+        let Some(view)=s.doc.symbol(symbol).and_then(|item|item.usd.as_ref()).map(|hydra|anicraft_doc::usd_hydra::UsdViewPose::from_spec(&hydra.spec_at(frame))) else {continue};
+        if let Some(item)=s.doc.library.iter_mut().find(|item|item.id==symbol) {
+            if let Some(hydra)=&mut Arc::make_mut(item).usd {hydra.put_view_key(frame,view);}
+        }
+    }
+}
+
+fn clear_usd_views(s: &mut Session, symbols: Vec<SymbolId>, frame: u32) {
+    for symbol in symbols {
+        if let Some(item)=s.doc.library.iter_mut().find(|item|item.id==symbol) {
+            if let Some(hydra)=&mut Arc::make_mut(item).usd {hydra.view_keys.retain(|key|key.at!=frame);}
+        }
+    }
+}
+
 /// F6. Over a range (`count`, as with frames selected in the editor) every frame in it becomes a
 /// keyframe holding what that frame showed, as Animate's Convert to Keyframes does (#272).
 fn insert_keyframe(s: &mut Session, p: &Value) -> Result<Value> {
     let frame = key_frame(s, p)?;
     let last = last_key_frame(frame, count_param(p)?);
     for id in target_layers(s, p)? {
-        let layer = s.layer_mut(Some(id))?;
+        crate::cmds_native_nurbs_ext::adopt_legacy_on_layer(s, id)?;
         for f in frame..=last {
-            // Inside a motion tween F6 keys every property there; the span stays whole.
-            if !crate::cmds_motion::key_all_at(layer, f) {
-                insert_keyframe_at(layer, f, true)?;
+            {
+                let layer = s.layer_mut(Some(id))?;
+                // Inside a motion tween F6 keys every property there; the span stays whole.
+                if !crate::cmds_motion::key_all_at(layer, f) {
+                    insert_keyframe_at(layer, f, true)?;
+                }
             }
+            // A USD symbol on this layer receives a view key on exactly the same
+            // frame when the standard F6 command inserts its artwork key.
+            key_usd_views(s,id,f);
         }
     }
     advanced(s, p, frame)
@@ -531,6 +577,7 @@ fn insert_blank_keyframe(s: &mut Session, p: &Value) -> Result<Value> {
     let frame = key_frame(s, p)?;
     let last = last_key_frame(frame, count_param(p)?);
     for id in target_layers(s, p)? {
+        crate::cmds_native_nurbs_ext::adopt_legacy_on_layer(s, id)?;
         let layer = s.layer_mut(Some(id))?;
         for f in frame..=last {
             if last > frame && layer.keyframe_starting_at(f).is_some() {
@@ -577,11 +624,12 @@ fn clear_keyframe(s: &mut Session, p: &Value) -> Result<Value> {
     let count = count_param(p)?;
     let mut cleared = 0;
     for id in removal_layers(s, p, frame)? {
-        let layer = s.layer_mut(Some(id))?;
-        let starts: Vec<u32> = layer.keyframes.iter().map(|k| k.start).filter(|&f| f >= frame && f - frame < count).collect();
+        let starts: Vec<u32> = s.layer_mut(Some(id))?.keyframes.iter().map(|k| k.start).filter(|&f| f >= frame && f - frame < count).collect();
         // Last first, so each removal merges into a span that is still there.
         for f in starts.into_iter().rev() {
-            clear_keyframe_at(layer, f)?;
+            let symbols=usd_symbols_on_frame(s,id,f);
+            clear_keyframe_at(s.layer_mut(Some(id))?, f)?;
+            clear_usd_views(s,symbols,f);
             cleared += 1;
         }
     }
@@ -610,9 +658,48 @@ fn move_keyframes(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut moved = 0;
     for id in target_layers(s, p)? {
-        moved += move_keys(s.layer_mut(Some(id))?, from, to, by)?;
+        let usd_moves=usd_keys_moved_with_layer(s,id,from,to,by);
+        let count=move_keys(s.layer_mut(Some(id))?, from, to, by)?;
+        if count>0 {retime_usd_views(s,usd_moves);}
+        moved+=count;
     }
     Ok(json!({"moved": moved}))
+}
+
+/// Keep USD view keys at the same frames as their Graphic Symbol keys when ordinary
+/// Timeline keyframes are dragged within one layer. The render cache is untouched.
+fn usd_keys_moved_with_layer(s: &Session, layer: LayerId, from: u32, to: u32, by: i64) -> Vec<(SymbolId, u32, u32, anicraft_doc::usd_hydra::UsdViewPose)> {
+    let mut result=Vec::new();
+    let Some(layer)=s.timeline().layer(layer) else {return result};
+    for key in layer.keyframes.iter().filter(|key|key.start>=from && key.start<=to) {
+        let destination=i64::from(key.start)+by;
+        if destination<0 || destination>i64::from(MAX_FRAME) {continue;}
+        for element in &key.elements {
+            if let ElementKind::Symbol{symbol,..}=&element.kind {
+                if let Some(view)=s.doc.symbol(*symbol).and_then(|item|item.usd.as_ref()).and_then(|hydra|hydra.view_keys.iter().find(|view|view.at==key.start)) {
+                    if !result.iter().any(|(id,old,_,_)|id==symbol && *old==key.start) {
+                        result.push((*symbol,key.start,destination as u32,view.view.clone()));
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+fn retime_usd_views(s: &mut Session, moves: Vec<(SymbolId,u32,u32,anicraft_doc::usd_hydra::UsdViewPose)>) {
+    // Remove source keys first: a move from frame 3 to 5 must not erase another
+    // selected source key already at frame 5.
+    for (symbol,from,_,_) in &moves {
+        if let Some(item)=s.doc.library.iter_mut().find(|item|item.id==*symbol) {
+            if let Some(hydra)=&mut Arc::make_mut(item).usd {hydra.view_keys.retain(|key|key.at!=*from);}
+        }
+    }
+    for (symbol,_,to,pose) in moves {
+        if let Some(item)=s.doc.library.iter_mut().find(|item|item.id==symbol) {
+            if let Some(hydra)=&mut Arc::make_mut(item).usd {hydra.put_view_key(to,pose);}
+        }
+    }
 }
 
 /// Moving whole spans (ADR 0083): the spans starting in `from..=to` keep their lengths, motion
@@ -852,6 +939,9 @@ fn captured_layers(s: &Session, id: LayerId) -> Result<Vec<Arc<Layer>>> {
     let tl = s.timeline();
     let i = tl.layers.iter().position(|layer| layer.id == id)
         .ok_or_else(|| EngineError::State(format!("no layer with id {}", id.0)))?;
+    if tl.layers.get(i).is_some_and(|l| l.kind == LayerKind::Armature && l.parent.is_some_and(|p| tl.layer(p).is_some_and(|parent| parent.kind == LayerKind::Normal))) {
+        return Err(EngineError::State("Copy the parent artwork layer to include its skeleton".into()));
+    }
     let range = tl.group_range(i);
     Ok(tl.layers.get(range).unwrap_or(&[]).to_vec())
 }
@@ -868,11 +958,15 @@ fn copy_layer(s: &mut Session, p: &Value) -> Result<Value> {
 /// the nested layer tree. All operations are a single undoable engine command.
 fn insert_layer_tree(s: &mut Session, source: Vec<Arc<Layer>>, target: LayerId) -> Result<Value> {
     let tl = s.timeline();
-    let at = tl.layers.iter().position(|l| l.id == target)
+    let target_index = tl.layers.iter().position(|l| l.id == target)
         .ok_or_else(|| EngineError::State("the target layer no longer exists".into()))?;
+    let at = tl.layers.get(target_index).and_then(|l| l.parent).filter(|p| tl.layer(*p).is_some_and(|l| l.kind == LayerKind::Normal)).and_then(|p| tl.layers.iter().position(|l| l.id == p)).unwrap_or(target_index);
     if source.is_empty() { return Err(EngineError::State("the layer clipboard is empty".into())); }
     if source.iter().any(|l| l.kind == LayerKind::Camera) {
         return Err(EngineError::State("a camera layer is unique; it cannot be duplicated or pasted".into()));
+    }
+    if source.first().is_some_and(|l| l.kind == LayerKind::Armature && l.parent.is_some()) {
+        return Err(EngineError::State("copy the artwork host together with its Bones sublayer".into()));
     }
     if tl.layers.len() + source.len() > 1000 {
         return Err(EngineError::State("too many layers (limit 1000)".into()));
@@ -884,7 +978,10 @@ fn insert_layer_tree(s: &mut Session, source: Vec<Arc<Layer>>, target: LayerId) 
     let name = if !used.contains(&base) { base.clone() } else {
         (2..=1001).map(|n| format!("{base} {n}")).find(|n| !used.contains(n)).unwrap_or(base)
     };
-    let mut cloned = crate::cmds_scene::reid(s, &anicraft_doc::Timeline { layers: source }).layers;
+    let original = anicraft_doc::Timeline { layers: source };
+    let mut reidentified = crate::cmds_scene::reid(s, &original);
+    crate::cmds_scene::copy_native_for_reid(s, &original, &mut reidentified)?;
+    let mut cloned = reidentified.layers;
     let new_id = cloned.first().map_or(LayerId(0), |l| l.id);
     if let Some(root) = cloned.first_mut() {
         let first = Arc::make_mut(root);
@@ -991,7 +1088,10 @@ fn add_layer(s: &mut Session, p: &Value, kind: LayerKind) -> Result<Value> {
     let folder = kind == LayerKind::Folder;
     let default_name = if folder { format!("Folder {}", tl.layers.iter().filter(|l| l.kind == LayerKind::Folder).count() + 1) } else { format!("Layer {n}") };
     let name = opt_str(p, "name")?.map(|x| x.chars().take(128).collect()).unwrap_or(default_name);
-    let at = s.active_layer_index().unwrap_or(0);
+    let active = s.active_layer_index().unwrap_or(0);
+    // A skeleton must always immediately follow its host; never insert a new
+    // layer between a normal layer and its Bones sublayer.
+    let at = tl.layers.get(active).and_then(|l| l.parent).filter(|p| tl.layer(*p).is_some_and(|l| l.kind == LayerKind::Normal)).and_then(|p| tl.layers.iter().position(|l| l.id == p)).unwrap_or(active);
     // It joins the active layer's parent: added above a masked layer it is masked too, and
     // added inside a folder it stays in the folder. A folder never goes inside a mask.
     let mut parent = tl.layers.get(at).and_then(|l| l.parent);
@@ -1042,20 +1142,36 @@ fn delete_one(s: &mut Session, id: LayerId) -> Result<Value> {
     let tl = s.timeline();
     let i = tl.layers.iter().position(|l| l.id == id).ok_or_else(|| EngineError::State(format!("no layer with id {}", id.0)))?;
     let is_folder = tl.layers.get(i).is_some_and(|l| l.kind == LayerKind::Folder);
-    let range = if is_folder { tl.group_range(i) } else { i..i + 1 };
+    let owns_skeleton = tl.layers.get(i).is_some_and(|l| l.kind == LayerKind::Normal) && tl.bone_sublayer(id).is_some();
+    let range = if is_folder || owns_skeleton { tl.group_range(i) } else { i..i + 1 };
     let drawable_left = tl.layers.iter().enumerate().filter(|(j, l)| !range.contains(j) && !matches!(l.kind, LayerKind::Folder | LayerKind::Camera)).count();
     if drawable_left == 0 {
         return Err(EngineError::State("a document needs at least one layer to draw on".into()));
     }
     let up = tl.layers.get(i).and_then(|l| l.parent);
     let tl = crate::editing::edited_mut(&mut s.doc, s.scene, &s.editing)?;
-    if !is_folder {
+    if !is_folder && !owns_skeleton {
         for l in tl.layers.iter_mut().filter(|l| l.parent == Some(id)) {
             Arc::make_mut(l).parent = up;
         }
     }
+    let mut removed_deep = std::collections::HashSet::new();
+    for layer in &tl.layers[range.clone()] {
+        removed_deep.insert(layer.id);
+        for key in &layer.keyframes {
+            for element in &key.elements {
+                if let ElementKind::Group { members } = &element.kind {
+                    crate::cmds_scene::layer_ids_deep(members, &mut removed_deep);
+                }
+            }
+        }
+    }
     let removed: Vec<LayerId> = tl.layers.drain(range.clone()).map(|l| l.id).collect();
     tl.repair_masks();
+    if s.doc.native_objects.iter().any(|o| matches!(o.owner, anicraft_doc::NativeOwner::Layer(id) if removed_deep.contains(&id))) {
+        Arc::make_mut(&mut s.doc.native_objects).retain(|o| !matches!(o.owner, anicraft_doc::NativeOwner::Layer(id) if removed_deep.contains(&id)));
+    }
+    s.doc.prune_native_routing();
     if removed.contains(&s.layer) {
         let j = range.start.min(s.timeline().layers.len().saturating_sub(1));
         s.layer = s.timeline().layers.get(j).map_or(LayerId(0), |l| l.id);
@@ -1212,6 +1328,9 @@ fn move_blocks(tl: &mut anicraft_doc::Timeline, heads: &[LayerId], to: Landing) 
         if tl.layers.get(i).is_some_and(|l| l.kind == LayerKind::Camera) {
             return Err(EngineError::State("The camera layer stays on top".into()));
         }
+        if tl.layers.get(i).is_some_and(|l| l.kind == LayerKind::Armature && l.parent.is_some_and(|p| tl.layer(p).is_some_and(|parent| parent.kind == LayerKind::Normal))) {
+            return Err(EngineError::State("Move the parent artwork layer together with its Bones sublayer".into()));
+        }
         blocks.push(tl.group_range(i));
     }
     let Some(first) = blocks.first().cloned() else { return Err(EngineError::State("no layer to move".into())) };
@@ -1232,7 +1351,8 @@ fn move_blocks(tl: &mut anicraft_doc::Timeline, heads: &[LayerId], to: Landing) 
             (fi + 1, Some(f))
         }
         Landing::Before(beside) | Landing::After(beside) => {
-            let bi = pos(tl, beside)?;
+            let original = pos(tl, beside)?;
+            let bi = tl.layers.get(original).and_then(|l| l.parent).filter(|p| tl.layer(*p).is_some_and(|l| l.kind == LayerKind::Normal)).and_then(|p| pos(tl,p).ok()).unwrap_or(original);
             let above = matches!(to, Landing::Before(_));
             match block_of(bi) {
                 // Beside itself or something inside it: it is there already.
@@ -1294,6 +1414,26 @@ fn move_layer(s: &mut Session, p: &Value, d: i64) -> Result<Value> {
     let tl = crate::editing::edited_mut(&mut s.doc, s.scene, &s.editing)?;
     let i = tl.layers.iter().position(|l| l.id == id).ok_or_else(|| EngineError::State(format!("no layer with id {}", id.0)))?;
     let n = tl.layers.len();
+    if tl.layers.get(i).is_some_and(|l| l.kind == LayerKind::Armature && l.parent.is_some_and(|p| tl.layer(p).is_some_and(|parent| parent.kind == LayerKind::Normal))) {
+        return Err(EngineError::State("Move the parent artwork layer, not its Bones sublayer".into()));
+    }
+    if tl.layers.get(i).is_some_and(|l| l.kind == LayerKind::Normal && tl.bone_sublayer(l.id).is_some()) {
+        // Treat artwork + its bones as one unit so ordinary Move Up/Down cannot
+        // separate them and silently break the rig.
+        let block = tl.group_range(i);
+        if d < 0 {
+            let Some(before) = i.checked_sub(1) else { return Ok(json!({"index": i})); };
+            let mut top = before;
+            while let Some(p) = tl.layers.get(top).and_then(|l| l.parent).filter(|p| Some(*p) != tl.layers.get(i).and_then(|l| l.parent)) {
+                match tl.layers.iter().position(|l| l.id == p) { Some(t) if t < top => top = t, _ => break }
+            }
+            let beside = tl.layers[top].id;
+            return move_blocks(tl, &[id], Landing::Before(beside));
+        }
+        if block.end >= n { return Ok(json!({"index":i})); }
+        let beside = tl.layers[block.end].id;
+        return move_blocks(tl, &[id], Landing::After(beside));
+    }
     if tl.layers.get(i).is_some_and(|l| matches!(l.kind, LayerKind::Mask | LayerKind::Folder)) {
         // A folder or mask moves with everything in it, past one sibling (with its contents),
         // or out of its folder at either end.

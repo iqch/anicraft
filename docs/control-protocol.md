@@ -1,119 +1,91 @@
-# The live control port
+# AniCraft GUI MCP endpoint (R116)
 
-In this fork, `--control <port>` keeps the upstream authenticated MCP service unchanged. The separate, explicitly enabled localhost JSON API for VectorCraft Bridge uses `--bridge-control <port>` (for example `7980`). Use different ports if both services are enabled. The bridge protocol is not the MCP protocol and does not use its token or file-access policy; enable it only for trusted local clients. Existing VectorCraft launchers must change the AniCraft argument from `--control` to `--bridge-control`.
+The open AniCraft GUI is itself an **MCP Streamable HTTP server**. There is no auxiliary
+`anicraft-cli` process and no proprietary JSON-lines TCP control protocol involved in transfers
+between AniCraft and VectorCraft.
 
-`anicraft --control <port>` opens the AniCraft window as usual and also listens on a port on this
-computer, so an assistant (or a script) can edit the open document while you watch. Every edit
-appears in the window at once and undoes with Ctrl+Z, like your own. The status bar says
-"Remote control on (port N)" while it is open. ADR 0104 records the design.
+## Activate and discover
 
-Most people never speak this protocol themselves: AI assistants reach it through
-`anicraft-cli mcp --bridge <port>` (see `docs/mcp.md`).
+`ANICRAFT_CONTROL_PORT=7980` (or the higher-priority GUI flag `--control 7980`) causes the GUI to
+listen **only on 127.0.0.1:7980**, at **`http://127.0.0.1:7980/mcp`**. No variable/flag means
+no listening socket. The menu shows `MCP :7980` when the server has started successfully.
+The server stops when AniCraft closes.
 
-```sh
-anicraft --control 9878                 # 9878 by convention
-ANICRAFT_CONTROL_PORT=9878 anicraft     # the same; --control wins over the variable
+The GUI creates `%APPDATA%/AniCraft/control.json` on Windows (equivalently its AniCraft settings
+directory on macOS/Linux), or the configured portable location. It is private to the user and
+contains `port`, `token`, `pid`, `version`, `transport: "streamable-http"`, `endpoint`, and
+`protocolVersion: "2025-11-25"`. VectorCraft should read it, check the process is still alive,
+then connect directly. The token is 32 random bytes encoded as hex; **never log or serialize it
+into a project**. `ANICRAFT_CONTROL_TOKEN` is a deliberate override for local tests.
+
+## Standard MCP over HTTP
+
+* POST `/mcp` with `Content-Type: application/json` and
+  `Accept: application/json, text/event-stream`.
+* `Authorization: Bearer <token>` on **every** request. The token is the value of `control.json.token`.
+* Each JSON request is a JSON-RPC 2.0 object; the server implements `initialize`,
+  `notifications/initialized`, `ping`, `tools/list`, `tools/call`.
+* `initialize` negotiates 2025-11-25 (also accepts clients asking 2025-06-18 or 2025-03-26).
+  It returns the standard `serverInfo`, `capabilities.tools`, and `protocolVersion`.
+* Send `MCP-Protocol-Version: <negotiated version>` after initialization. If a newer unknown
+  version was requested, **use the version returned by initialize**, not the requested version.
+* A request gets HTTP 200 with `application/json` and one JSON-RPC result/error body.
+  Notifications get HTTP 202 without a response body.
+* The server is **stateless** at the transport level, so it does not issue a session ID.
+  SSE GET is not needed for the current client-driven tools; GET/DELETE return 405.
+  One HTTP connection per request is supported, including `Transfer-Encoding: chunked` requests.
+* Maximum body: 4 MiB. For large SVG use `anicraft_bridge_upload_begin/chunk/finish`, followed
+  by `anicraft_bridge_import` or `anicraft_bridge_apply_batch` with the resulting `payloadId`.
+* `tools/list` advertises all the R115 `anicraft_bridge_*` tools and the original AniCraft tools.
+  The same `mcp::call_tool_in` dispatcher handles the GUI and headless tools.
+
+Example message (the token is intentionally not shown):
+
+```http
+POST /mcp HTTP/1.1
+Host: 127.0.0.1:7980
+Authorization: Bearer <control.json.token>
+Accept: application/json, text/event-stream
+Content-Type: application/json
+MCP-Protocol-Version: 2025-11-25
+Content-Length: ...
+
+{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}
 ```
 
-## Transport
+## File operation policy
 
-* TCP on `127.0.0.1` only.
-* One JSON object per line (UTF-8, `\n`; a `\r` before it is ignored), each way.
-* Connections stay open; requests on one connection are answered in order.
-
-## Authentication
-
-Each run makes a fresh token: 64 hex digits from the operating system's random numbers. The app
-writes it to `control.json` in AniCraft's settings folder:
-
-| System | File |
-|---|---|
-| Windows | `%APPDATA%\AniCraft\control.json` |
-| macOS | `~/Library/Application Support/AniCraft/control.json` |
-| Linux | `$XDG_CONFIG_HOME/anicraft/control.json` (default `~/.config/anicraft/`) |
+Calls that only change the in-memory document, such as inline SVG synchronization, **do not need
+filesystem roots**. File-touching tools need per-call automation roots provided as an optional MCP
+extension `params._meta["anicraft/roots"]`:
 
 ```json
-{"port": 9878, "token": "3f1c…", "pid": 12345, "version": "0.2.1"}
+{"read":["C:/work/inputs"],"write":"C:/work/outputs"}
 ```
 
-On macOS and Linux the file is readable only by you; on Windows the settings folder already is.
-It is made new when AniCraft starts with `--control` (an older file, or a link left under its
-name, is removed first and never written through) and removed when AniCraft closes. A program
-running as you finds the token there, with nothing to copy into its settings.
+If absent, `Roots::none()` prevents file access. A client without the local Bearer token cannot
+submit tools or roots. Roots are checked by the existing AniCraft engine access layer.
 
-A portable AniCraft keeps `control.json` in its own data folder, like its other settings. Tell
-the bridge where that is with `ANICRAFT_CONTROL_FILE=<path to control.json>`.
+## Lifecycle and hardening
 
-A connection has 10 seconds to send its first request with the right token; after that it may
-stay idle. At most 16 connections are open at once. The port closes with the window.
+* The socket is loopback IPv4 only. HTTP/1.1 Host must be `localhost:PORT` or `127.0.0.1:PORT`.
+  If Origin is sent it must be the corresponding loopback HTTP origin. Cross-site browser requests
+  are refused; no CORS header is issued.
+* The token is checked against the `Authorization` header using a constant-time comparison.
+  Other schemes or missing tokens get HTTP 401. Path and host are validated before dispatch.
+* Strict limits: 16 concurrent HTTP connections; header sizes 16 KiB total / 8 KiB per line;
+  body 4 MiB; tool wait 60 seconds. The HTTP parser does not accept multiple requests on a socket.
+* During a GUI gesture, mutating MCP tools queue without merging into the person's undo action.
+  All tools run on the GUI frame thread, not in the HTTP listener thread.
+* On disconnect, **never blindly retry a mutating operation**. Use `requestId` and
+  `anicraft_bridge_operation` for imports. A timed-out queued request is discarded before execution.
+* No network bind outside localhost. `control.json` is removed on normal shutdown if still owned
+  by this instance; clients should rediscover after a restart.
 
-If `ANICRAFT_CONTROL_TOKEN` is set, it is the token instead (set it for both the app and the
-client: CI, power users).
+## Testing
 
-Every request carries `"token"`. A missing or wrong token gets an error and the connection
-closes before anything runs.
-
-## Requests and replies
-
-```json
-{"id": 1, "token": "…", "method": "hello"}
-{"id": 1, "ok": true, "result": {"app": "AniCraft", "version": "0.2.1", "protocol": 2}}
-```
-
-`id` is any JSON value and comes back as it was. A reply is `{"id", "ok": true, "result"}` or
-`{"id", "ok": false, "error": "message"}`.
-
-| Method | Params | Result |
-|---|---|---|
-| `hello` | | `{app, version, protocol}` |
-| `tools.list` | | the tools, exactly as MCP `tools/list` lists them (`docs/mcp.md`) |
-| `tools.call` | `{name, arguments, roots?}` | exactly what MCP `tools/call` returns: `{content: […], isError}` |
-
-`tools.call` runs the same code as the headless MCP server. A tool that fails (a command's error)
-is a result with `"isError": true`; a malformed call (an unknown tool, a missing `name`) is an
-`"ok": false` reply.
-
-`roots` is `{"read": [folder, …], "write": folder}`: the automation roots (ADR 0124,
-`docs/mcp.md`) the call's commands may read from and write to, as absolute paths of folders that
-exist. The window applies them to that call only. **A call without `roots` may touch no file**:
-commands that only edit the document run, and any that would read or write a file is refused.
-`anicraft-cli mcp --bridge` sends the roots it was started with. This is protocol 2; the bridge
-does not send commands to a window that reports protocol 1, which would ignore the roots.
-
-```json
-{"id": 2, "token": "…", "method": "tools.call", "params": {"name": "anicraft_run", "arguments": {"command": "draw.rect", "params": {"x": 10, "y": 10, "w": 50, "h": 50}}}}
-{"id": 2, "ok": true, "result": {"content": [{"type": "text", "text": "{\"frame\": 0, \"result\": {…}, \"revision\": 3, \"scene\": 0}"}], "isError": false}}
-```
-
-## When calls run
-
-The window runs calls at the start of a frame, so an edit shows in that frame. It never takes
-keyboard focus and doesn't need to be the front window. An edit made while the start screen is showing closes it, so you see
-the document it changed.
-
-While you are dragging (or a plug-in dialog is previewing), calls that could change the document
-wait until you let go, so your drag and the assistant's edit stay separate undo steps. Calls that
-only read run at once. If you were typing in a field, your change is kept as its own undo step
-first. A call that waited 60 seconds is not run, and its reply says so.
-
-Commands that would lose work or replace a file still need `"confirm": true` (ADR 0004).
-
-## Limits
-
-| | |
-|---|---|
-| Line length | 4 MiB; a longer line gets an error and the connection closes |
-| Connections | 16 at once; another gets an error line and is closed |
-| Waiting | 60 s per call |
-| First line | must be a JSON object with a string `"method"`, or the connection closes (this also refuses a web page's request to localhost) |
-
-## Trying it by hand
-
-With AniCraft open with `--control 9878`, in PowerShell:
-
-```powershell
-$t = (Get-Content "$env:APPDATA\AniCraft\control.json" | ConvertFrom-Json).token
-$c = New-Object Net.Sockets.TcpClient 127.0.0.1, 9878
-$w = New-Object IO.StreamWriter $c.GetStream(); $r = New-Object IO.StreamReader $c.GetStream()
-$w.WriteLine("{""id"":1,""token"":""$t"",""method"":""hello""}"); $w.Flush(); $r.ReadLine()
-```
+Use a standard Streamable HTTP MCP client: initialize, send `notifications/initialized`,
+then `tools/list` and `tools/call`. Verify discovery, unauthenticated refusal, invalid Origin/Host,
+import `update/copy/raw`, chunked payloads and atomic batch, request replay, app restart and
+port cleanup. This document describes the **R116 implementation**, pending Cargo/Windows
+integration validation; do not claim GUI-to-GUI parity before running the two applications.

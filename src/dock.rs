@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Panel {
     Properties,
+    Hydra,
     Align,
     Colour,
     Library,
@@ -37,13 +38,14 @@ pub enum Panel {
 
 impl Panel {
     /// In the Window menu's order.
-    pub const ALL: [Panel; 15] = [Panel::Actions, Panel::Align, Panel::Colour, Panel::History, Panel::LayerDepth, Panel::Library, Panel::MotionEditor, Panel::SequenceEditor, Panel::MovieExplorer, Panel::Output, Panel::Properties, Panel::Swatches, Panel::Timeline,Panel::PythonConsole, Panel::Tools];
+    pub const ALL: [Panel; 16] = [Panel::Hydra, Panel::Actions, Panel::Align, Panel::Colour, Panel::History, Panel::LayerDepth, Panel::Library, Panel::MotionEditor, Panel::SequenceEditor, Panel::MovieExplorer, Panel::Output, Panel::Properties, Panel::Swatches, Panel::Timeline,Panel::PythonConsole, Panel::Tools];
 
 
     /// Its machine name, in the preferences (English, never translated).
     pub fn id(self) -> &'static str {
         match self {
             Panel::Properties => "properties",
+            Panel::Hydra => "hydra",
             Panel::Align => "align",
             Panel::Colour => "colour",
             Panel::Library => "library",
@@ -66,6 +68,7 @@ impl Panel {
     pub fn action(self) -> &'static str {
         match self {
             Panel::Properties => "view.panel.properties",
+            Panel::Hydra => "view.panel.hydra",
             Panel::Align => "view.panel.align",
             Panel::Colour => "view.panel.colour",
             Panel::Library => "view.panel.library",
@@ -95,6 +98,7 @@ impl Panel {
     pub fn label(self) -> &'static str {
         match self {
             Panel::Properties => tr_noop!("Properties"),
+            Panel::Hydra => "USD Hydra",
             Panel::Align => tr_noop!("Align"),
             Panel::Colour => tr_noop!("Colour"),
             Panel::Library => tr_noop!("Library"),
@@ -115,7 +119,9 @@ impl Panel {
     /// The size a floating window of it starts at, in points.
     pub fn float_size(self) -> [f32; 2] {
         match self {
-            Panel::Timeline | Panel::MotionEditor | Panel::SequenceEditor | Panel::PythonConsole => [900.0, 320.0],
+            Panel::Timeline | Panel::MotionEditor | Panel::SequenceEditor => [900.0, 320.0],
+            Panel::PythonConsole => [1000.0, 540.0],
+            Panel::Hydra => [500.0, 700.0],
             Panel::Actions => [460.0, 520.0],
             Panel::Output => [520.0, 300.0],
             Panel::Align => [300.0, 140.0],
@@ -337,6 +343,10 @@ pub struct Layout {
     pub floating: Vec<Float>,
     #[serde(deserialize_with = "lenient_map")]
     pub homes: BTreeMap<Panel, Home>,
+    /// Old R63–R66 layouts forced the console into a native window. Migrate each
+    /// saved layout once, without overriding later user-controlled floats.
+    #[serde(default)]
+    pub python_console_dock_migrated: bool,
     /// The tools' slim bar (ADR 0087), outside the dock on that side; `None` while the tools
     /// are a panel in a dock or window, or closed. Files from before it was movable have no
     /// such field: their tools stay on the left, where they always were.
@@ -718,6 +728,7 @@ impl Layout {
 fn default_home(p: Panel) -> Home {
     let (side, near) = match p {
         Panel::Properties => (Side::Right, Some(Panel::Align)),
+        Panel::Hydra => (Side::Right, Some(Panel::Properties)),
         Panel::Align | Panel::Colour => (Side::Right, Some(Panel::Align)),
         // Beside the Colour panel when it is open, as Animate tabs them together.
         Panel::Swatches => (Side::Right, Some(Panel::Colour)),
@@ -750,25 +761,26 @@ pub fn built_in(key: &str) -> Option<Layout> {
         // right; the timeline and the Motion Editor below the stage.
         "essentials" => Layout {
             right: zone(vec![Group::of(&[Panel::Properties], 5.8), Group::of(&[Panel::Align], 1.9), Group::of(&[Panel::Library, Panel::MovieExplorer], 3.2), Group::of(&[Panel::History], 1.4)], None),
-            bottom: zone(vec![Group::of(&[Panel::Timeline, Panel::MotionEditor, Panel::SequenceEditor, Panel::PythonConsole], 1.0)], None),
+            bottom: zone(vec![Group::of(&[Panel::Timeline, Panel::MotionEditor, Panel::SequenceEditor], 1.0)], None),
             ..Layout::default()
         },
         // Animation first: a tall timeline with the Output and History beside it, a slim right
         // dock.
         "animator" => Layout {
             right: zone(vec![Group::of(&[Panel::Properties, Panel::Align], 5.0), Group::of(&[Panel::Library, Panel::MovieExplorer], 4.0)], Some(280.0)),
-            bottom: zone(vec![Group::of(&[Panel::Timeline, Panel::MotionEditor, Panel::SequenceEditor, Panel::PythonConsole], 3.0), Group::of(&[Panel::Output, Panel::History], 1.0)], Some(440.0)),
+            bottom: zone(vec![Group::of(&[Panel::Timeline, Panel::MotionEditor, Panel::SequenceEditor], 3.0), Group::of(&[Panel::Output, Panel::History], 1.0)], Some(440.0)),
             ..Layout::default()
         },
         // Drawing first: a wide Properties with Colour, Swatches and Align, a short timeline.
         "designer" => Layout {
             right: zone(vec![Group::of(&[Panel::Properties], 6.0), Group::of(&[Panel::Colour, Panel::Swatches, Panel::Align], 2.6), Group::of(&[Panel::Library, Panel::MovieExplorer, Panel::History], 3.6)], Some(400.0)),
-            bottom: zone(vec![Group::of(&[Panel::Timeline, Panel::MotionEditor, Panel::SequenceEditor, Panel::PythonConsole], 1.0)], Some(200.0)),
+            bottom: zone(vec![Group::of(&[Panel::Timeline, Panel::MotionEditor, Panel::SequenceEditor], 1.0)], Some(200.0)),
             ..Layout::default()
         },
         _ => return None,
     };
     l.tools_bar = Some(Side::Left);
+    l.python_console_dock_migrated = true;
     for p in Panel::ALL {
         if !l.is_open(p) {
             l.homes.insert(p, default_home(p));
@@ -810,16 +822,15 @@ impl Workspaces {
     /// The layout in use (Essentials when the current one is gone).
     pub fn layout(&self) -> Layout {
         let mut l = self.live.get(&self.current).cloned().or_else(|| self.base(&self.current)).or_else(|| built_in("essentials")).unwrap_or_default();
-        // Upgrade saved layouts from builds without the Python Console tab, without
-        // changing their currently active tab or undoing an intentional close.
-        if !l.homes.contains_key(&Panel::PythonConsole) && !l.is_open(Panel::PythonConsole) {
-            if let Some(Place::Docked { side, group, .. }) = l.place(Panel::Timeline) {
-                let active = l.zone(side).groups[group].active;
-                l.move_to(Panel::PythonConsole, Target::Stack(Panel::Timeline));
-                if let Some(g) = l.zone_mut(side).groups.get_mut(group) { g.active = active; }
-            } else {
-                l.homes.insert(Panel::PythonConsole, default_home(Panel::PythonConsole));
+        if !l.python_console_dock_migrated {
+            let p = Panel::PythonConsole;
+            if l.is_floating(p) {
+                l.dock_home(p, default_home(p));
+                l.homes.insert(p, default_home(p));
+            } else if !l.is_open(p) {
+                l.homes.insert(p, default_home(p));
             }
+            l.python_console_dock_migrated = true;
         }
         // An older workspace has no Sequence Editor entry. Put it beside the Timeline
         // without replacing the user's active tab; from then on it can be docked anywhere.
@@ -1008,13 +1019,55 @@ mod tests {
         let l = essentials();
         let tabs = |z: &Zone| z.groups.iter().map(|g| g.tabs.clone()).collect::<Vec<_>>();
         assert_eq!(tabs(&l.right), vec![vec![Panel::Properties], vec![Panel::Align], vec![Panel::Library, Panel::MovieExplorer], vec![Panel::History]]);
-        assert_eq!(tabs(&l.bottom), vec![vec![Panel::Timeline, Panel::MotionEditor, Panel::SequenceEditor, Panel::PythonConsole]]);
+        assert_eq!(tabs(&l.bottom), vec![vec![Panel::Timeline, Panel::MotionEditor, Panel::SequenceEditor]]);
         assert!(l.left.groups.is_empty() && l.top.groups.is_empty() && l.floating.is_empty());
         assert_eq!((l.right.size, l.bottom.size), (None, None), "sized from the window, as before");
         for p in [Panel::Properties, Panel::Align, Panel::Library, Panel::History, Panel::Timeline] {
             assert!(l.is_shown(p), "{p:?}");
         }
         assert!(!l.is_shown(Panel::MovieExplorer) && l.is_open(Panel::MovieExplorer));
+    }
+
+    #[test]
+    fn python_console_docks_floats_and_reopens_like_timeline() {
+        let p = Panel::PythonConsole;
+        let mut l = essentials();
+        assert!(!l.is_open(p));
+        l.show(p);
+        assert!(l.is_shown(p) && !l.is_floating(p));
+        assert!(l.bottom.groups.iter().any(|g| g.tabs.contains(&p) && g.tabs.contains(&Panel::Timeline)));
+        l.move_to(p, Target::Float(None));
+        assert!(l.is_floating(p));
+        l.dock_back(p);
+        assert!(l.is_shown(p) && !l.is_floating(p));
+        l.move_to(p, Target::Float(None));
+        l.move_to(Panel::Timeline, Target::Stack(p));
+        assert!(l.is_floating(p) && l.is_floating(Panel::Timeline));
+        l.close(p);
+        l.show(p);
+        assert!(l.is_shown(p));
+    }
+
+    #[test]
+    fn old_console_layout_migrates_once_and_preserves_later_float() {
+        let p = Panel::PythonConsole;
+        let mut l = essentials();
+        l.move_to(p, Target::Float(None));
+        l.python_console_dock_migrated = false;
+        let mut w = Workspaces::default();
+        w.keep(&l);
+        let mut migrated = w.layout();
+        assert!(migrated.is_shown(p) && !migrated.is_floating(p));
+        assert!(migrated.is_open(Panel::Timeline));
+        migrated.move_to(p, Target::Float(None));
+        w.keep(&migrated);
+        assert!(w.layout().is_floating(p));
+        l.close(p);
+        w.keep(&l);
+        let mut closed = w.layout();
+        assert!(!closed.is_open(p));
+        closed.show(p);
+        assert!(!closed.is_floating(p));
     }
 
     #[test]
@@ -1069,7 +1122,7 @@ mod tests {
         // The timeline above the stage (#249).
         l.move_to(Panel::Timeline, Target::Split { side: Side::Top, before: None });
         assert_eq!(l.top.groups.len(), 1);
-        assert_eq!(l.bottom.groups[0].tabs, vec![Panel::MotionEditor, Panel::SequenceEditor, Panel::PythonConsole]);
+        assert_eq!(l.bottom.groups[0].tabs, vec![Panel::MotionEditor, Panel::SequenceEditor]);
         // Stacked with the Library as a tab, and shown.
         l.move_to(Panel::History, Target::Stack(Panel::Library));
         assert_eq!(l.right.groups.len(), 3);

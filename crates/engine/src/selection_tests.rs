@@ -64,6 +64,16 @@ fn select_takes_ids_on_any_layer_and_reports_them() {
 }
 
 #[test]
+fn hidden_layer_is_excluded_from_direct_stage_hit_test_and_camera_hit_test() {
+    let (mut s, top, bottom, a, b) = two_layers();
+    run(&mut s, "layer.toggle_visible", json!({"layer": top.0}));
+    assert_eq!(s.hit_test(anicraft_geom::Vec2::new(50.0, 50.0), 0.0), None);
+    assert_eq!(s.hit_test_camera(anicraft_geom::Vec2::new(50.0, 50.0), 0.0), None);
+    assert_eq!(s.hit_test(anicraft_geom::Vec2::new(225.0, 125.0), 0.0), Some((bottom, b)));
+    assert!(!s.selection.contains(top, a));
+}
+
+#[test]
 fn shift_click_adds_and_removes_across_layers() {
     let (mut s, top, bottom, a, b) = two_layers();
     run(&mut s, "edit.deselect", json!({}));

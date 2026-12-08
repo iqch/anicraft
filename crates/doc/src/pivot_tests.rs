@@ -25,7 +25,7 @@ fn arm_doc(a: Element, b: Element) -> Document {
     let mut l = Layer::new(LayerId(50), "arm");
     l.keyframes = vec![Arc::new(Keyframe { elements: vec![Arc::new(square(2, 0.0, 40.0, 20.0))], ..Keyframe::new(0, 1) })];
     tl.layers.push(Arc::new(l));
-    d.library.push(Arc::new(Symbol { id: SymbolId(1), name: "arm".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: tl }));
+    d.library.push(Arc::new(Symbol { usd: None,  id: SymbolId(1), name: "arm".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: tl }));
     let mut k0 = Keyframe::new(0, 10);
     k0.elements.push(Arc::new(a));
     k0.tween = Some(Tween::default());

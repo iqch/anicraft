@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 anicraft-geom.workspace = true
 anicraft-doc.workspace = true
+craft-nurbs.workspace = true
 anicraft-render.workspace = true
 anicraft-xfl.workspace = true
 # The Flash 8–CS4 era compound binary `.fla` (ADR 0120).

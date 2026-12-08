@@ -36,12 +36,13 @@ pub fn specs() -> Vec<CommandSpec> {
             label: "Import to Stage…",
             menu: "File/Import",
             shortcut: Some("Ctrl+R"),
-            params: "{path (.svg, .png, .jpg; or a .wav, .ogg or .mp3 sound: onto a new layer at the playhead), x?, y? (top-left on the stage; default: centred), cx?, cy? (centred on that point instead), layer? (new (default) | active: a one-layer drawing goes into the active layer's keyframe at the playhead), match_stage?: false (SVG only: set the stage to the SVG size rounded up to whole pixels, and place it at the origin unless coordinates are given)}",
+            params: "{path (.svg, .usd/.usdz/.usda/.usdc, .json Craft NURBS CurveFile, image or sound), x?, y? (top-left on the stage; default: centred), cx?, cy? (centred on that point instead), layer? (new (default) | active: put a single drawing or native curve on the active layer at the playhead), match_stage?: false (SVG only: set the stage to the SVG size rounded up to whole pixels, and place it at the origin unless coordinates are given)}",
             mutates: true,
             run: import_to_stage,
         },
         CommandSpec { id: "file.export_svg", label: "Export Frame as SVG…", menu: "File/Export", shortcut: None, params: "{path, frame? (in the current scene), confirm?, source?: movie | sequence}", mutates: false, run: export_svg },
-        CommandSpec { id: "bridge.import_svg", label: "Import SVG from VectorCraft", menu: "", shortcut: None, params: "{svg: UTF-8 SVG (max 48 MiB), x?, y?, mode?: update | copy | raw, isGroup?: bool, sourceDocument?, sourceObject?, sourceName?} one selected VC root; update linked AC symbols without moving instances, copy a new linked Graphic Symbol, or import raw shapes (groups always symbols)", mutates: true, run: bridge_import_svg },
+        CommandSpec { id: "bridge.import_svg", label: "Import SVG from VectorCraft", menu: "", shortcut: None, params: "{svg: UTF-8 SVG (max 48 MiB), x?, y?, mode?: update | copy | raw, isGroup?: bool, sourceDocument?, sourceObject?, sourceName?} one selected VC root; update linked AC symbols without moving instances, copy an independent Graphic Symbol, or import raw shapes (groups remain independent symbols)", mutates: true, run: bridge_import_svg },
+        CommandSpec { id: "bridge.import_batch", label: "Import VectorCraft SVG batch", menu: "", shortcut: None, params: "{document: current document ID, expectedRevision: current revision, items: [SVG import parameters]} atomic; a single Undo step", mutates: true, run: bridge_import_batch },
         CommandSpec {
             id: "file.export_video",
             label: "Export Video…",
@@ -396,11 +397,17 @@ pub(crate) fn import_to_stage(s: &mut Session, p: &Value) -> Result<Value> {
     if match_stage && ext.as_deref() != Some("svg") {
         return Err(EngineError::Param("match_stage is only available for SVG drawings".into()));
     }
+    if crate::cmds_usd_hydra::is_usd_path(&path) {
+        return crate::cmds_usd_hydra::import_file(s, p, false);
+    }
+    if ext.as_deref() == Some("json") {
+        return import_curve_json_to_stage(s, p, &path);
+    }
     if crate::cmds_sound::is_sound(&path) {
         return crate::cmds_sound::import_to_stage(s, &path);
     }
     if !matches!(ext.as_deref(), Some("svg" | "png" | "jpg" | "jpeg" | "bmp" | "tif" | "tiff" | "exr")) {
-        return Err(EngineError::Param("Import to Stage reads SVG drawings, PNG, JPEG, BMP, TIFF or EXR images, and WAV, Ogg Vorbis or MP3 sounds".into()));
+        return Err(EngineError::Param("Import to Stage reads SVG, USD/USDZ/USDA/USDC, Craft NURBS CurveFile JSON, image and sound files".into()));
     }
     let size = crate::vfs::len(&path)?;
     if size > MAX_IMPORT_BYTES {
@@ -558,6 +565,79 @@ pub(crate) fn import_to_stage(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+/// Import a standalone Craft NURBS CurveFile as an authored, frame-keyed native object.
+/// The JSON is embedded once; it does not become an external reference. Validate before
+/// adding a layer so unrelated JSON files cannot create empty timeline content.
+fn import_curve_json_to_stage(s: &mut Session, p: &Value, path: &std::path::Path) -> Result<Value> {
+    if crate::vfs::len(path)? > anicraft_doc::MAX_CURVE_FILE_BYTES as u64 {
+        return Err(EngineError::Format(format!("{} exceeds the native CurveFile 8 MiB limit", path.display())));
+    }
+    let text = crate::vfs::read_to_string(path)?;
+    let json: Value = serde_json::from_str(&text).map_err(|error| EngineError::Format(format!("{} is not valid JSON: {error}", path.display())))?;
+    if json.get("format").and_then(Value::as_str) != Some("craft-nurbs-curve") {
+        return Err(EngineError::Format(format!("{} does not contain a Craft NURBS CurveFile ('craft-nurbs-curve')", path.display())));
+    }
+    let file = craft_nurbs::CurveFile::from_json(&text).map_err(|error| EngineError::Format(format!("{}: {error}", path.display())))?;
+    file.validate().map_err(|error| EngineError::Format(format!("{}: {error}", path.display())))?;
+
+    let onto_active = match opt_str(p, "layer")? {
+        None | Some("new") => false,
+        Some("active") => true,
+        Some(other) => return Err(EngineError::Param(format!("param 'layer' must be new or active, not '{other}'"))),
+    };
+    // The curve is rational and may have several pieces: the transformed control hull
+    // contains its geometry. Use that hull for placement without changing authored CVs.
+    let mut min = [f64::INFINITY; 2];
+    let mut max = [f64::NEG_INFINITY; 2];
+    for record in &file.curves {
+        for control in record.curve.path.controls() {
+            let point = record.curve.xf * control.position;
+            min[0] = min[0].min(point.x);
+            min[1] = min[1].min(point.y);
+            max[0] = max[0].max(point.x);
+            max[1] = max[1].max(point.y);
+        }
+    }
+    if min.iter().chain(max.iter()).any(|value| !value.is_finite()) {
+        return Err(EngineError::Format("CurveFile has no finite control bounds".into()));
+    }
+    let width = max[0] - min[0];
+    let height = max[1] - min[1];
+    let cx = opt_f32(p, "cx")?.map(f64::from);
+    let cy = opt_f32(p, "cy")?.map(f64::from);
+    let x = match cx {
+        Some(cx) => cx - width * 0.5,
+        None => opt_f32(p, "x")?.map(f64::from).unwrap_or((f64::from(s.doc.stage.width) - width) * 0.5),
+    };
+    let y = match cy {
+        Some(cy) => cy - height * 0.5,
+        None => opt_f32(p, "y")?.map(f64::from).unwrap_or((f64::from(s.doc.stage.height) - height) * 0.5),
+    };
+    let dx = x - min[0];
+    let dy = y - min[1];
+    if !dx.is_finite() || !dy.is_finite() || dx.abs() > f64::from(f32::MAX) || dy.abs() > f64::from(f32::MAX) {
+        return Err(EngineError::Param("native CurveFile placement must be finite".into()));
+    }
+    let name: String = path.file_stem().map_or_else(|| "Imported NURBS".into(), |stem| stem.to_string_lossy().chars().take(128).collect());
+    if onto_active {
+        // Refuse locked, camera and armature layers just as importing regular artwork does.
+        s.editable_keyframe()?;
+    } else {
+        crate::cmds_timeline::new_layer(s, &json!({"name": name}))?;
+    }
+    let layer = s.layer;
+    let imported = crate::cmds_native_nurbs::import_curve_file(s, &json!({
+        "layer": layer.0, "name": name, "curve_file": json, "keyframe": true, "at_frame": s.frame + 1,
+    }))?;
+    let native = imported["native"].as_u64().ok_or_else(|| EngineError::State("native import did not return an object id".into()))?;
+    let object = std::sync::Arc::make_mut(&mut s.doc.native_objects).iter_mut().find(|object| object.id == native)
+        .ok_or_else(|| EngineError::State("imported native object disappeared".into()))?;
+    object.transform = anicraft_geom::Affine::translate(dx as f32, dy as f32);
+    s.selection.clear();
+    Ok(json!({"layer": layer.0, "layers": u8::from(!onto_active), "native": native,
+        "curves": file.curves.len(), "debris": file.debris.len(), "width": width, "height": height}))
+}
+
 /// A stage has whole-pixel edges. Round up so the imported drawing fits at its original scale.
 fn svg_stage_edge(pixels: f32) -> Result<u32> {
     let edge = pixels.ceil();
@@ -628,7 +708,7 @@ pub(crate) fn import_svg_symbol(s: &mut Session, path: &std::path::Path, name: O
     let mut timeline = Timeline { layers };
     timeline.repair_masks();
     let id = SymbolId(s.doc.alloc_id());
-    s.doc.library.push(Arc::new(Symbol { id, name: name.clone(), kind: SymbolKind::Graphic, linkage: None, scale_grid: None, scale_grid_kept: None, timeline }));
+    s.doc.library.push(Arc::new(Symbol { usd: None,  id, name: name.clone(), kind: SymbolKind::Graphic, linkage: None, scale_grid: None, scale_grid_kept: None, timeline }));
     Ok(json!({"symbol": id.0, "name": name, "elements": count, "layers": timeline_len(s, id), "width": width, "height": height, "report": report.summary(), "skipped": report.skipped}))
 }
 
@@ -1163,10 +1243,35 @@ fn set_stage(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"width": s.doc.stage.width, "height": s.doc.stage.height, "fps": s.doc.stage.fps, "background": s.doc.stage.background.to_hex()}))
 }
 
+/// A batch is a *single* mutating engine command. Session::execute takes one snapshot,
+/// rolls the whole batch back on any item error, and commits exactly one Undo step.
+/// Do not replace it with a sequence of independent MCP tool calls.
+fn bridge_import_batch(s: &mut Session, p: &Value) -> Result<Value> {
+    let document = p.get("document").and_then(Value::as_u64).ok_or_else(|| EngineError::Param("document is required".into()))?;
+    if document != s.object_document_id { return Err(EngineError::State("document changed since bridge inspection".into())); }
+    let expected = p.get("expectedRevision").and_then(Value::as_u64).ok_or_else(|| EngineError::Param("expectedRevision is required".into()))?;
+    if expected != s.revision { return Err(EngineError::State(format!("revision_conflict: expected {expected}, current {}", s.revision))); }
+    let items = p.get("items").and_then(Value::as_array).ok_or_else(|| EngineError::Param("items must be an array".into()))?;
+    if items.is_empty() || items.len() > 128 { return Err(EngineError::Param("items must contain 1..128 SVG roots".into())); }
+    // Bound the aggregate import even for direct anicraft_run calls that bypass the
+    // higher-level MCP wrapper. Never allocate all imported geometry unchecked.
+    let total_svg: usize = items.iter().map(|item| item.get("svg").and_then(Value::as_str).map_or(0, str::len)).fold(0usize, usize::saturating_add);
+    if total_svg > 96 * 1024 * 1024 { return Err(EngineError::Param("batch SVG data exceeds 96 MiB".into())); }
+    // The importer validates each root. If a later one fails, Session::execute restores
+    // the complete document/selection to the one snapshot taken before this command.
+    let mut results = Vec::with_capacity(items.len());
+    for item in items {
+        if !item.is_object() { return Err(EngineError::Param("every batch item must be an object".into())); }
+        results.push(bridge_import_svg(s, item)?);
+    }
+    let count = results.len();
+    Ok(json!({"results": results, "count": count}))
+}
+
 /// VectorCraft → AniCraft. One selected root at a time, with an optional persistent
 /// source identity. `update` refreshes *all* linked symbol definitions in place, not
-/// their instances; `copy` places a new linked symbol; `raw` places individual
-/// shapes unless the selected root was a group (groups always stay one symbol).
+/// their instances; `copy` places an independent symbol; `raw` places individual
+/// shapes unless the selected root was a group (groups stay one unlinked symbol).
 /// Without `mode`, use the original legacy vector/bitmap import behaviour.
 fn bridge_import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     use std::collections::{HashMap, HashSet};
@@ -1189,8 +1294,8 @@ fn bridge_import_svg(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(EngineError::Param("isGroup must be a boolean".into())),
     };
     // The group rule wins over raw: its complete drawing remains one graphic symbol.
-    let effective_mode = if is_group && mode == "raw" { "copy" } else { mode };
-    let source_key = if matches!(effective_mode, "update" | "copy") {
+    let effective_mode = if is_group && mode == "raw" { "raw_group" } else { mode };
+    let source_key = if effective_mode == "update" {
         let document = str_req(p, "sourceDocument")?;
         let id = p.get("sourceObject").and_then(Value::as_u64).filter(|id| *id > 0)
             .ok_or_else(|| EngineError::Param("sourceObject must be a positive VC object ID".into()))?;
@@ -1259,7 +1364,7 @@ fn bridge_import_svg(s: &mut Session, p: &Value) -> Result<Value> {
         }).collect()
     };
     let template_layers = drawing.layers;
-    if matches!(effective_mode, "update" | "copy") {
+    if matches!(effective_mode, "update" | "copy" | "raw_group") {
         let make_timeline = |s: &mut Session| -> Timeline {
             let mut layers = Vec::new();
             let runs = template_layers.len();
@@ -1323,7 +1428,7 @@ fn bridge_import_svg(s: &mut Session, p: &Value) -> Result<Value> {
         let timeline = make_timeline(s);
         let symbol_id = SymbolId(s.doc.alloc_id());
         let name = s.doc.unique_name(None, name);
-        s.doc.library.push(Arc::new(Symbol { id:symbol_id, name:name.clone(), kind:SymbolKind::Graphic, linkage:None,
+        s.doc.library.push(Arc::new(Symbol { usd: None,  id:symbol_id, name:name.clone(), kind:SymbolKind::Graphic, linkage:None,
             scale_grid:None, scale_grid_kept:None, timeline }));
         let instance_id = ElementId(s.doc.alloc_id());
         s.editable_keyframe()?.elements.push(Arc::new(Element { id:instance_id, name:name.clone(), transform:place,
@@ -1339,7 +1444,7 @@ fn bridge_import_svg(s: &mut Session, p: &Value) -> Result<Value> {
             if !entry.is_array() { *entry = json!([]); }
             if let Some(array) = entry.as_array_mut() { array.push(json!(symbol_id.0)); }
         }
-        return Ok(json!({"mode":effective_mode,"updatedSymbols":[],"createdSymbols":[symbol_id.0],"placed":true,
+        return Ok(json!({"mode": if effective_mode == "raw_group" { "raw" } else { effective_mode },"updatedSymbols":[],"createdSymbols":[symbol_id.0],"placed":true,
             "symbols":[symbol_id.0], "symbol":symbol_id.0,"instance":instance_id.0,"elements":count,
             "bitmaps":raster_count,"masks":mask_count,"layer":layer_id.0,"scene":s.scene,"frame":s.frame,
             "width":width,"height":height,"report":report}));
@@ -1381,7 +1486,7 @@ fn bridge_import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     let mut timeline = Timeline { layers };
     timeline.repair_masks();
     let symbol_id = SymbolId(s.doc.alloc_id());
-    s.doc.library.push(Arc::new(Symbol { id:symbol_id,name:"VectorCraft artwork".into(),kind:SymbolKind::Graphic,
+    s.doc.library.push(Arc::new(Symbol { usd: None,  id:symbol_id,name:"VectorCraft artwork".into(),kind:SymbolKind::Graphic,
         linkage:None,scale_grid:None,scale_grid_kept:None,timeline }));
     let instance_id = ElementId(s.doc.alloc_id());
     s.editable_keyframe()?.elements.push(Arc::new(Element { id:instance_id,name:"VectorCraft artwork".into(),transform:place,
@@ -1395,6 +1500,110 @@ fn bridge_import_svg(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sample_native_curve_file() -> Value {
+        use craft_nurbs::{ControlPoint, CurveFile, NurbsPath, geom::{Affine, Point},
+            model::{Appearance, Curve, StrokeStyle}, color::{Color, Paint}};
+        let controls = vec![ControlPoint::new(Point::new(10.0, 20.0), 1.0),
+            ControlPoint::new(Point::new(90.0, 60.0), 1.0),
+            ControlPoint::new(Point::new(110.0, 20.0), 1.0)];
+        let curve = Curve { path: NurbsPath::from_controls(controls).expect("control polygon"),
+            xf: Affine::IDENTITY, appearance: Appearance { fill: Paint::None,
+                stroke: StrokeStyle::new(Paint::solid(Color::WHITE), 2.0) },
+            colored: None, opacity: 1.0, visible: true };
+        serde_json::to_value(CurveFile::new(curve)).expect("serialize CurveFile")
+    }
+
+    #[test]
+    fn importing_curve_json_on_stage_creates_a_keyed_native_layer_and_undoes() {
+        std::thread::spawn(|| {
+            crate::vfs::use_memory();
+            let path = std::path::Path::new("flower.json");
+            let source = sample_native_curve_file();
+            crate::vfs::put(path, serde_json::to_vec(&source).unwrap()).unwrap();
+            let mut s = Session::default();
+            s.set_frame(3);
+            let layers_before = s.timeline().layers.len();
+            let result = s.execute("file.import", &json!({"path": "flower.json"})).expect("import JSON CurveFile");
+            let native = result["native"].as_u64().expect("native id");
+            let owner = anicraft_doc::LayerId(result["layer"].as_u64().expect("layer id"));
+            assert_eq!(s.timeline().layers.len(), layers_before + 1);
+            assert_eq!(s.timeline().layer(owner).expect("layer").name, "flower");
+            let object = s.doc.native_object(native).expect("embedded native object");
+            assert_eq!(object.curve_file, source, "import must preserve the authored CurveFile");
+            assert!(object.keyed);
+            let centre = object.transform.apply(anicraft_geom::Vec2::new(60.0, 40.0));
+            assert!((centre.x - s.doc.stage.width as f32 * 0.5).abs() < 0.01);
+            assert!((centre.y - s.doc.stage.height as f32 * 0.5).abs() < 0.01);
+            let key = s.timeline().layer(owner).unwrap().keyframe_at(3).expect("key at playhead");
+            assert!(key.native_ids.contains(&native));
+            assert!(!s.timeline().layer(owner).unwrap().keyframe_at(2).is_some_and(|key| key.native_ids.contains(&native)),
+                "a mid-timeline import must not appear before its frame");
+            // Embedding is one-time: no later filesystem read is required.
+            crate::vfs::remove_file(path).unwrap();
+            assert!(s.doc.native_object(native).unwrap().typed_curve_file().is_ok());
+            s.execute("edit.undo", &json!({})).expect("undo import");
+            assert!(s.doc.native_object(native).is_none());
+            assert_eq!(s.timeline().layers.len(), layers_before);
+            s.execute("edit.redo", &json!({})).expect("redo import");
+            assert!(s.doc.native_object(native).is_some());
+            let serialized = crate::format::to_json(&s.doc).expect("save document");
+            assert!(crate::format::from_json(&serialized).expect("reopen").native_object(native).is_some());
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn importing_curve_json_to_active_layer_preserves_source_and_rejects_non_curves() {
+        std::thread::spawn(|| {
+            crate::vfs::use_memory();
+            let mut s = Session::default();
+            let original_layer = s.layer;
+            let count = s.timeline().layers.len();
+            for (path, bytes) in [("note.json", br#"{"not_a_curve":true}"#.to_vec()),
+                ("broken.json", b"{".to_vec()),
+                ("incomplete.json", br#"{"format":"craft-nurbs-curve","version":1,"root":1,"curves":[],"debris":[]}"#.to_vec())] {
+                crate::vfs::put(std::path::Path::new(path), bytes).unwrap();
+                let before = s.doc.clone();
+                assert!(s.execute("file.import", &json!({"path":path})).is_err());
+                assert_eq!(s.doc, before, "invalid JSON must not change the document");
+            }
+            let path = std::path::Path::new("curve.JSON");
+            let original = sample_native_curve_file();
+            crate::vfs::put(path, serde_json::to_vec(&original).unwrap()).unwrap();
+            let report = s.execute("file.import", &json!({"path":"curve.JSON","layer":"active","cx":250.0,"cy":125.0})).expect("import active");
+            assert_eq!(s.layer, original_layer);
+            assert_eq!(s.timeline().layers.len(), count);
+            assert_eq!(report["layers"], 0);
+            let obj = s.doc.native_object(report["native"].as_u64().unwrap()).unwrap();
+            let world = obj.transform.apply(anicraft_geom::Vec2::new(60.0, 40.0));
+            assert!((world.x - 250.0).abs() < 0.01);
+            assert!((world.y - 125.0).abs() < 0.01);
+            assert_eq!(obj.curve_file, original);
+        }).join().unwrap();
+    }
+
+    #[test]
+    fn import_curve_json_keeps_authored_affine_beneath_object_placement() {
+        std::thread::spawn(|| {
+            crate::vfs::use_memory();
+            let mut file = craft_nurbs::CurveFile::from_json(&sample_native_curve_file().to_string()).expect("typed source");
+            let authored = craft_nurbs::geom::Affine::translate((35.0, -12.0));
+            file.curves[0].curve.xf = authored;
+            let original = serde_json::to_value(&file).expect("encoded source");
+            crate::vfs::put(std::path::Path::new("offset.json"), serde_json::to_vec(&original).unwrap()).unwrap();
+            let mut s = Session::default();
+            let imported = s.execute("file.import", &json!({"path":"offset.json","layer":"active","cx":250.0,"cy":125.0}))
+                .expect("import transformed curve");
+            let object = s.doc.native_object(imported["native"].as_u64().unwrap()).expect("imported native");
+            assert_eq!(object.curve_file, original, "import must retain curve-local transform and all other source data");
+            let typed = object.typed_curve_file().expect("typed embedded file");
+            assert_eq!(typed.curves[0].curve.xf, authored);
+            let local = typed.curves[0].curve.xf * craft_nurbs::geom::Point::new(60.0, 40.0);
+            let world = object.transform.apply(anicraft_geom::Vec2::new(local.x as f32, local.y as f32));
+            assert!((world.x - 250.0).abs() < 0.01 && (world.y - 125.0).abs() < 0.01,
+                "object placement must compose after curve-local affine instead of replacing or duplicating it");
+        }).join().unwrap();
+    }
 
     #[test]
     fn png_movie_and_sequence_keep_transparent_background() {

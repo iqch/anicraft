@@ -7,6 +7,7 @@ use crate::{ColorTransform, Document, Element, ElementId, ElementKind, Layer, La
 use anicraft_geom::walk::PathWalk;
 use anicraft_geom::{Affine, FillRule, Path, Vec2};
 use std::borrow::Cow;
+use crate::native_nurbs::{NativeOwner, NativePlacement};
 use std::cell::Cell;
 use std::sync::Arc;
 
@@ -37,11 +38,12 @@ pub const LIBRARY_ENTRIES_PER_UNIT: usize = 1024;
 pub(crate) struct Work {
     left: Cell<u32>,
     ran_out: Cell<bool>,
+    native_pixels: Cell<u64>,
 }
 
 impl Work {
     pub(crate) fn new(units: u32) -> Work {
-        Work { left: Cell::new(units), ran_out: Cell::new(false) }
+        Work { left: Cell::new(units), ran_out: Cell::new(false), native_pixels: Cell::new(0) }
     }
 
     /// Takes `units`; `false` once the allowance is spent (and from then on).
@@ -57,6 +59,21 @@ impl Work {
                 false
             }
         }
+    }
+
+    /// Keep all ephemeral bitmap previews in one evaluation below 64 MB, including
+    /// nested symbol instances. Large native scenes need tiled/streaming evaluation.
+    pub(crate) fn native_pixels(&self, count: u64) -> bool {
+        let Some(total) = self.native_pixels.get().checked_add(count) else {
+            self.ran_out.set(true);
+            return false;
+        };
+        if total > 16_000_000 {
+            self.ran_out.set(true);
+            return false;
+        }
+        self.native_pixels.set(total);
+        true
     }
 
     /// Something was left out because the allowance was spent.
@@ -244,7 +261,7 @@ pub fn evaluate_scene(doc: &Document, scene: usize, frame: u32) -> DisplayList {
     let mut out = DisplayList::default();
     let work = Work::new(MAX_EVAL_ELEMENTS);
     eval_timeline(doc, doc.timeline(scene), frame, &Ctx::top(Affine::IDENTITY, &work), &mut out, None, None);
-    out.left_out = work.ran_out();
+    out.left_out |= work.ran_out();
     out
 }
 
@@ -255,7 +272,7 @@ pub fn evaluate_timeline(doc: &Document, tl: &Timeline, frame: u32) -> DisplayLi
     let mut out = DisplayList::default();
     let work = Work::new(MAX_EVAL_ELEMENTS);
     eval_timeline(doc, tl, frame, &Ctx::top(Affine::IDENTITY, &work), &mut out, None, None);
-    out.left_out = work.ran_out();
+    out.left_out |= work.ran_out();
     out
 }
 
@@ -267,7 +284,7 @@ pub fn evaluate_timeline_at(doc: &Document, tl: &Timeline, frame: u32, xf: Affin
     let mut out = DisplayList::default();
     let work = Work::new(MAX_EVAL_ELEMENTS);
     eval_timeline(doc, tl, frame, &Ctx::top(xf, &work), &mut out, None, None);
-    out.left_out = work.ran_out();
+    out.left_out |= work.ran_out();
     out
 }
 
@@ -279,7 +296,7 @@ pub fn evaluate_scene_camera(doc: &Document, scene: usize, frame: u32) -> Displa
     let mut out = DisplayList::default();
     let work = Work::new(MAX_EVAL_ELEMENTS);
     eval_timeline(doc, tl, frame, &Ctx::through(tl.camera_at(frame, &doc.stage), &work), &mut out, None, None);
-    out.left_out = work.ran_out();
+    out.left_out |= work.ran_out();
     out
 }
 
@@ -291,7 +308,7 @@ pub fn evaluate_scene_fractional(doc: &Document, scene: usize, time: f32) -> Dis
     let mut out = DisplayList::default();
     let work = Work::new(MAX_EVAL_ELEMENTS);
     eval_timeline(doc, doc.timeline(scene), frame, &Ctx::top(Affine::IDENTITY, &work), &mut out, None, Some(time));
-    out.left_out = work.ran_out();
+    out.left_out |= work.ran_out();
     out
 }
 
@@ -305,7 +322,7 @@ pub fn evaluate_scene_camera_fractional(doc: &Document, scene: usize, time: f32)
     let mut out = DisplayList::default();
     let work = Work::new(MAX_EVAL_ELEMENTS);
     eval_timeline(doc, tl, frame, &Ctx::through(tl.camera_at(frame, &doc.stage), &work), &mut out, None, Some(time));
-    out.left_out = work.ran_out();
+    out.left_out |= work.ran_out();
     out
 }
 
@@ -318,7 +335,7 @@ pub fn evaluate_player(doc: &Document, state: &PlayerState) -> DisplayList {
     let play = Play { state, path: Vec::new() };
     let tl = doc.timeline(state.scene);
     eval_timeline(doc, tl, state.root.frame, &Ctx::through(tl.camera_at(state.root.frame, &doc.stage), &work), &mut out, Some(&play), None);
-    out.left_out = work.ran_out();
+    out.left_out |= work.ran_out();
     out
 }
 
@@ -333,7 +350,7 @@ pub(crate) fn evaluate_symbol(doc: &Document, tl: &Timeline, frame: u32, xf: Aff
     cx.depth = 1;
     cx.stage = false;
     eval_timeline(doc, tl, frame, &cx, &mut out, play, None);
-    out.left_out = work.ran_out();
+    out.left_out |= work.ran_out();
     out
 }
 
@@ -367,10 +384,11 @@ pub fn evaluate_layer_elements(layer: &Layer, frame: u32) -> Option<(u32, Cow<'_
 /// (tweened between pose keyframes): forward kinematics from the root's own transform.
 pub fn evaluate_guided<'a>(layer: &'a Layer, frame: u32, guide: Option<&PathWalk>) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
     let (start, els) = evaluate_tweened(layer, frame, guide)?;
-    let Some(arm) = layer.armature.as_deref().filter(|a| layer.kind == crate::LayerKind::Armature && !a.is_empty()) else { return Some((start, els)) };
+    let Some(arm) = layer.bone_data().filter(|a| layer.kind == crate::LayerKind::Armature && !a.is_empty()) else { return Some((start, els)) };
     let pose = crate::armature::pose_at(layer, layer.displayed_frame(frame)?).unwrap_or_default();
     let mut els = els.into_owned();
-    crate::armature::apply(arm, &mut els, &pose);
+    if let Some(rig) = &layer.layer_rig { rig.apply(&mut els, &pose); }
+    else { crate::armature::apply(arm, &mut els, &pose); }
     Some((start, Cow::Owned(els)))
 }
 
@@ -379,11 +397,12 @@ pub fn evaluate_guided<'a>(layer: &'a Layer, frame: u32, guide: Option<&PathWalk
 /// renderer, export, the player and the stage draw; commands edit the keyed pose
 /// ([`evaluate_guided`]). The same as [`evaluate_guided`] without springs.
 pub fn evaluate_shown<'a>(layer: &'a Layer, frame: u32, guide: Option<&PathWalk>, fps: f32) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
-    let Some(arm) = layer.armature.as_deref().filter(|a| layer.kind == crate::LayerKind::Armature && a.has_springs()) else { return evaluate_guided(layer, frame, guide) };
+    let Some(arm) = layer.bone_data().filter(|a| layer.kind == crate::LayerKind::Armature && a.has_springs()) else { return evaluate_guided(layer, frame, guide) };
     let (start, els) = evaluate_tweened(layer, frame, guide)?;
     let pose = crate::spring::sprung_pose(layer, layer.displayed_frame(frame)?, fps).unwrap_or_default();
     let mut els = els.into_owned();
-    crate::armature::apply(arm, &mut els, &pose);
+    if let Some(rig) = &layer.layer_rig { rig.apply(&mut els, &pose); }
+    else { crate::armature::apply(arm, &mut els, &pose); }
     Some((start, Cow::Owned(els)))
 }
 
@@ -437,12 +456,13 @@ fn evaluate_tweened_at<'a>(layer: &'a Layer, frame: u32, subframe: f32, guide: O
 
 /// Fractional evaluation for shutter accumulation, without mutating authoring keyframes.
 fn evaluate_shown_fractional<'a>(layer: &'a Layer, frame: u32, subframe: f32, guide: Option<&PathWalk>, fps: f32) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
-    if layer.armature.as_ref().is_some_and(|a| a.has_springs()) { return evaluate_shown(layer, frame, guide, fps); }
+    if layer.bone_data().is_some_and(|a| a.has_springs()) { return evaluate_shown(layer, frame, guide, fps); }
     let (start, els) = evaluate_tweened_at(layer, frame, subframe, guide)?;
-    let Some(arm) = layer.armature.as_deref().filter(|a| layer.kind == LayerKind::Armature && !a.is_empty()) else { return Some((start, els)); };
+    let Some(arm) = layer.bone_data().filter(|a| layer.kind == LayerKind::Armature && !a.is_empty()) else { return Some((start, els)); };
     let pose = crate::armature::pose_at(layer, frame).unwrap_or_default();
     let mut els = els.into_owned();
-    crate::armature::apply(arm, &mut els, &pose);
+    if let Some(rig) = &layer.layer_rig { rig.apply(&mut els, &pose); }
+    else { crate::armature::apply(arm, &mut els, &pose); }
     Some((start, Cow::Owned(els)))
 }
 
@@ -1003,6 +1023,14 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
     if cx.depth > MAX_SYMBOL_DEPTH {
         return;
     }
+    // A symbol definition can own native objects directly, without synthetic timeline layers.
+    // This pointer identity is stable while a library Symbol is Arc-shared in the Document.
+    let symbol_owner = if doc.native_objects.is_empty() { None } else {
+        doc.library.iter().find(|sym| std::ptr::eq(&sym.timeline, tl)).map(|sym| NativeOwner::Symbol(sym.id))
+    };
+    if let Some(owner) = symbol_owner {
+        emit_native(doc, owner, NativePlacement::BelowTimeline, cx, LayerId(0), tl, frame, subframe, out, None);
+    }
     // One clip per visible mask layer, nested in the enclosing clip. Inside mask artwork every
     // layer is artwork, so masks there do not mask again. A hidden mask layer masks nothing.
     let mut clips: Vec<(LayerId, u32)> = Vec::new();
@@ -1092,9 +1120,25 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
                 warp: None,
             });
         }
-        let Some((kf_start, elements)) = shown else { continue };
+        let native_clock = layer.display_clock(frame).unwrap_or(frame);
+        let has_native = doc.native_objects.iter().any(|obj| obj.owner == NativeOwner::Layer(layer.id) && native_in_keyframe(layer, obj.id, obj.keyed, native_clock));
+        if shown.is_none() && !has_native { continue; }
+        let (kf_start, elements) = shown.unwrap_or_else(|| (frame, Cow::Borrowed(&[])));
         // Data bindings (ADR 0118): a table's column in place of a bound instance's property.
-        let elements = doc.bound_elements(elements, frame);
+        let mut elements = doc.bound_elements(elements, frame);
+        // Layer-wide armature lives on a dedicated child layer and affects ALL host
+        // artwork in the canonical DisplayList used by stage, player and exports.
+        if let Some(bones) = tl.bone_sublayer(layer.id) {
+            if let Some(arm) = bones.bone_data() {
+                let sampled = bones.displayed_frame(frame).unwrap_or(frame);
+                let base_pose = crate::spring::sprung_pose(bones, sampled, doc.stage.fps).unwrap_or_else(|| crate::armature::pose_at(bones, sampled).unwrap_or_default());
+                let pose = if arm.joint_effectors.is_empty() { base_pose } else { scene_effectored_pose(doc, tl, arm, &base_pose, layer.id, frame) };
+                let mut posed = elements.into_owned();
+                if let Some(rig) = &bones.layer_rig { rig.apply(&mut posed, &pose); }
+                else { crate::armature::apply(arm, &mut posed, &pose); }
+                elements = Cow::Owned(posed);
+            }
+        }
         // Sample artwork at the boundary. Hold also freezes nested symbol time there;
         // Continue keeps the scene clock, including a backwards-running pre-span loop.
         let clock = layer.display_clock(frame).unwrap_or(frame);
@@ -1106,7 +1150,7 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
         // its artwork composites in a group, and the group blends at the layer's opacity, so
         // its overlapping parts don't show through each other. Mask artwork ignores opacity,
         // and guide artwork is never in the movie; an empty frame needs no group.
-        let fade = if masks.is_none() && !guide && !elements.is_empty() { tl.layer_opacity(index) } else { 1.0 };
+        let fade = if masks.is_none() && !guide && (!elements.is_empty() || has_native) { tl.layer_opacity(index) } else { 1.0 };
         let faded;
         let cx = if fade < 1.0 - 1e-4 {
             let gid = out.groups.len() as u32;
@@ -1116,8 +1160,151 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
         } else {
             cx
         };
-        for el in elements.iter() {
+        let native_cx = Ctx { xf: layer_xf, clip, masks, guide, outline: layer_outline, ..*cx };
+        // Shape pieces are the bottom of the artwork stratum. Native NURBS,
+        // ordinary symbols and USD/Hydra clip instances occupy a unified
+        // ordering above them, rather than drawing all NURBS last.
+        for el in elements.iter().filter(|el| matches!(el.kind, ElementKind::Shape(_))) {
             eval_element(doc, cx, &lc, el, out, play);
+        }
+        let non_shapes: Vec<_> = elements.iter().filter(|el| !matches!(el.kind, ElementKind::Shape(_))).collect();
+        let native_objects: Vec<_> = doc.native_objects.iter().filter(|obj| obj.owner == NativeOwner::Layer(layer.id) && native_in_keyframe(layer, obj.id, obj.keyed, native_clock)).collect();
+        for slot in 0..=non_shapes.len() {
+            for obj in &native_objects {
+                let position = obj.stack_position.map(|n| n as usize).unwrap_or_else(|| {
+                    if obj.placement == NativePlacement::BelowTimeline { 0 } else {
+                        // Historic objects had only Above/Below. Global document
+                        // IDs reflect creation order, so reconstruct a useful
+                        // position relative to symbols without mutating files.
+                        non_shapes.iter().filter(|el| el.id.0 < obj.id).count()
+                    }
+                }).min(non_shapes.len());
+                if position == slot {
+                    emit_native(doc, NativeOwner::Layer(layer.id), obj.placement, &native_cx, layer.id, tl, frame, subframe, out, Some(obj.id));
+                }
+            }
+            if let Some(el) = non_shapes.get(slot) {
+                eval_element(doc, cx, &lc, el, out, play);
+            }
+        }
+    }
+    if let Some(owner) = symbol_owner {
+        emit_native(doc, owner, NativePlacement::AboveTimeline, cx, LayerId(0), tl, frame, subframe, out, None);
+    }
+}
+
+/// Resolve a joint's clip driver from the authored scene at the requested
+/// frame, including the clip's layer parenting. Registration origin (0, 0)
+/// is used, not the movable transform pivot. No display-list recursion or
+/// rig feedback is allowed while reading a target: even a clip on the artwork
+/// layer acts as an independently animated controller.
+fn clip_effector_origin(doc: &Document, tl: &Timeline, frame: u32, clip: ElementId) -> Option<Vec2> {
+    let spaces = tl.has_rig().then(|| tl.rig_spaces(frame, doc.stage.fps));
+    for (index, layer) in tl.layers.iter().enumerate() {
+        let Some((_, raw)) = evaluate_layer_elements(layer, frame) else { continue; };
+        let elements = doc.bound_elements(raw, frame);
+        if let Some(el) = elements.iter().find(|el| el.id == clip && matches!(el.kind, ElementKind::Symbol { .. })) {
+            let layer_space = spaces.as_ref().and_then(|spaces| spaces.get(index)).copied().unwrap_or(Affine::IDENTITY);
+            let origin = layer_space.mul(&el.transform).apply(Vec2::ZERO);
+            return origin.is_finite().then_some(origin);
+        }
+    }
+    None
+}
+
+/// Evaluate clip-driven joints after the keyed/sprung pose, without modifying
+/// animation keys. Hard pin has priority; a Free/Sticky joint uses the existing
+/// bounded IK solver with its effector target. Multiple targets are applied in
+/// stable order and revisited twice for basic multi-effector convergence.
+pub(crate) fn scene_effectored_pose(doc: &Document, tl: &Timeline, arm: &crate::armature::Armature, pose: &crate::armature::Pose, host: LayerId, frame: u32) -> crate::armature::Pose {
+    if arm.t_pose || arm.joint_effectors.is_empty() { return pose.clone(); }
+    let host_to_stage = tl.rig_space(host, frame, doc.stage.fps);
+    let Some(stage_to_host) = host_to_stage.inverse() else { return pose.clone(); };
+    let mut targets = Vec::new();
+    for item in arm.joint_effectors.iter().take(16) {
+        if arm.joint_pinned(item.joint) || !arm.contains(item.joint) { continue; }
+        let Some(world) = clip_effector_origin(doc, tl, frame, item.clip) else { continue; };
+        let local = stage_to_host.apply(world);
+        if local.is_finite() { targets.push((item.joint, local, item.strength.clamp(0.0, 1.0))); }
+    }
+    if targets.is_empty() { return pose.clone(); }
+    let mut result = pose.clone();
+    for _ in 0..2 {
+        for &(joint, target, strength) in &targets {
+            if strength <= 0.0 { continue; }
+            if let Some(incoming) = arm.bone_into(joint).filter(|b| b.layer_joint) {
+                if let Some(solved) = crate::armature::solve_limited(arm, &[], &result, incoming.id, incoming.tail, target, 28) {
+                    result = result.lerp(&solved.pose, strength, arm);
+                }
+            } else {
+                // The root has no incoming bone to rotate. Its sibling
+                // branches translate together; a descendant pin blocks this
+                // translation rather than being torn loose by the driver.
+                if arm.bones.iter().any(|b| arm.joint_pinned(b.child) && arm.chain(b.id).last().is_some_and(|r| r.parent == joint)) { continue; }
+                let shown = crate::armature::bones_at(arm, &[], &result);
+                let Some(current) = shown.iter().find(|at| arm.bone(at.id).is_some_and(|b| b.parent == joint)).map(|at| at.head) else { continue; };
+                let offset = (target - current) * strength;
+                for bone in arm.bones.iter().filter(|b| b.parent == joint && b.layer_joint) {
+                    result.set_slide(bone.id, bone.allow_slide(result.slide(bone.id) + offset));
+                }
+            }
+        }
+    }
+    result
+}
+
+/// New native geometry belongs to keyframes; unindexed R80–R91 data retains legacy visibility.
+fn native_in_keyframe(layer: &Layer, native: u64, keyed: bool, frame: u32) -> bool {
+    !keyed || layer.keyframe_at(frame).is_some_and(|key| key.native_ids.contains(&native))
+}
+
+/// Emit independent native raster tiles through the *same* DisplayList consumed by Stage,
+/// the CPU renderer and frame export. Each tile inherits the native object's layer/clip,
+/// mask, transform, color and symbol-instance identity. The renderer owns no authored data.
+fn emit_native(doc: &Document, owner: NativeOwner, placement: NativePlacement, cx: &Ctx<'_>, layer: LayerId, tl: &Timeline, frame: u32, subframe: Option<f32>, out: &mut DisplayList, native_filter: Option<u64>) {
+    for obj in doc.native_objects.iter().filter(|obj| obj.owner == owner && obj.placement == placement && native_filter.is_none_or(|id| obj.id == id)) {
+        if let NativeOwner::Layer(layer_id) = owner {
+            if let Some(layer) = tl.layer(layer_id) {
+                if !native_in_keyframe(layer, obj.id, obj.keyed, layer.display_clock(frame).unwrap_or(frame)) { continue; }
+            }
+        }
+        if !cx.work.spend(1) { return; }
+        let sampled = (|| {
+            let instance = cx.root.map(|(_, id)| id.0);
+            let (sampled, mut file) = obj.sampled(subframe.unwrap_or(frame as f32) + 1.0, instance)?;
+            if !sampled.visible || sampled.opacity == 0.0 { return Ok((sampled, Vec::new())); }
+            crate::native_motion::apply_bone_anchors(&mut file, obj, doc, tl, frame)?;
+            let previews = crate::native_render::render_previews(&sampled, &file, |bitmap| {
+                doc.bitmap(crate::BitmapId(bitmap)).and_then(|b| b.pixels())
+            })?;
+            Ok::<_, String>((sampled, previews))
+        })();
+        match sampled {
+            Ok((sampled, previews)) => {
+                // Do not leave a partially tiled object if the evaluation memory cap is hit.
+                let needed: u64 = previews.iter().map(|tile| u64::from(tile.pixels.width) * u64::from(tile.pixels.height)).sum();
+                if !cx.work.native_pixels(needed) { out.left_out = true; return; }
+                for preview in previews {
+                    let (x, y) = (preview.x, preview.y);
+                    let (w, h) = (preview.pixels.width as f32 / preview.scale, preview.pixels.height as f32 / preview.scale);
+                    let (layer, element) = cx.root.unwrap_or((layer, crate::ElementId(obj.id)));
+                    out.items.push(DisplayItem {
+                        path: Arc::new(Path::rect(x, y, w, h)),
+                        transform: cx.xf.mul(&sampled.transform),
+                        fill: Some(Paint::Bitmap { bitmap: crate::BitmapId(0), repeat: false, matrix: Affine::translate(x, y).mul(&Affine::scale(1.0 / preview.scale, 1.0 / preview.scale)) }),
+                        stroke: None, fill_rule: FillRule::NonZero,
+                        color: cx.color.concat(&ColorTransform::alpha(sampled.opacity)),
+                        layer, element, outline: cx.outline, clip: cx.clip, masks: cx.masks,
+                        guide: cx.guide, group: cx.group, image: Some(preview.pixels), smooth: true, warp: None,
+                    });
+                }
+            }
+            // The native object remains authored, but the evaluation explicitly reports
+            // unsupported geometry or exhausted budgets instead of pretending to render it.
+            Err(error) => {
+                crate::native_render::report_native_issue(obj, "scene/evaluate", &error);
+                out.left_out = true;
+            }
         }
     }
 }

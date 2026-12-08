@@ -1,12 +1,9 @@
 use super::*;
 use crate::mcp::Backend;
 use anicraft_engine::Session;
-use std::sync::atomic::AtomicBool;
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
-/// A control port on a free port, with a stand-in for the app's frame loop running each call on
-/// its own session (as `App::poll_remote` does). Stops when dropped.
 struct App {
     port: u16,
     stop: Arc<AtomicBool>,
@@ -14,343 +11,216 @@ struct App {
 }
 
 impl App {
-    fn start(session: Session) -> App {
+    fn start(session: Session) -> Self {
         let server = listen(0, TOKEN.into(), Arc::new(|| {})).unwrap();
         let port = server.port;
         let stop = Arc::new(AtomicBool::new(false));
-        let stop2 = stop.clone();
+        let wake = stop.clone();
         let loop_thread = std::thread::spawn(move || {
-            let mut s = session;
-            while !stop2.load(Ordering::SeqCst) {
-                while let Some(r) = server.try_recv() {
-                    r.run(&mut s);
-                }
+            let mut session = session;
+            while !wake.load(Ordering::SeqCst) {
+                while let Some(r) = server.try_recv() { r.run(&mut session); }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            s
+            session
         });
-        App { port, stop, loop_thread: Some(loop_thread) }
+        Self { port, stop, loop_thread: Some(loop_thread) }
     }
-
     fn session(mut self) -> Session {
         self.stop.store(true, Ordering::SeqCst);
         self.loop_thread.take().unwrap().join().unwrap()
     }
-
-    fn connect(&self) -> (BufReader<TcpStream>, TcpStream) {
-        let s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+    fn request(&self, message: &Value) -> (u16, Value) {
+        self.raw(&format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: {MCP_VERSION}\r\nContent-Length: {}\r\n\r\n{message}", self.port, message.to_string().len()))
+    }
+    fn raw(&self, request: &str) -> (u16, Value) {
+        let mut s = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        (BufReader::new(s.try_clone().unwrap()), s)
+        s.write_all(request.as_bytes()).unwrap();
+        let mut reader = BufReader::new(s);
+        let status = read_http_line(&mut reader).unwrap();
+        let code = status.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+        let mut len = None;
+        loop {
+            let line = read_http_line(&mut reader).unwrap();
+            if line.is_empty() { break; }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") { len = value.trim().parse::<usize>().ok(); }
+            }
+        }
+        let mut body = vec![0; len.unwrap()];
+        reader.read_exact(&mut body).unwrap();
+        (code, if body.is_empty() { Value::Null } else { serde_json::from_slice(&body).unwrap() })
     }
 }
 
 impl Drop for App {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-    }
+    fn drop(&mut self) { self.stop.store(true, Ordering::SeqCst); }
 }
 
-fn send(conn: &mut (BufReader<TcpStream>, TcpStream), line: &str) -> Value {
-    writeln!(conn.1, "{line}").unwrap();
-    serde_json::from_str(&read_line(&mut conn.0, MAX_LINE).unwrap().unwrap()).unwrap()
-}
-
-/// The app closed the connection: nothing more to read.
-fn closed(conn: &mut (BufReader<TcpStream>, TcpStream)) -> bool {
-    matches!(read_line(&mut conn.0, MAX_LINE), Ok(None) | Err(LineError::Io(_)))
+fn rpc(method: &str, id: u64, params: Value) -> Value {
+    json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params})
 }
 
 #[test]
-fn requests_are_json_objects_with_a_string_method() {
-    let r = parse_request(r#"{"id":3,"token":"t","method":"hello"}"#).unwrap();
-    assert_eq!((r.id, r.token.as_deref(), r.method.as_str(), r.params), (json!(3), Some("t"), "hello", json!({})));
-    // A web page's fetch to localhost starts with an HTTP request line: refused.
-    assert!(parse_request("GET / HTTP/1.1").is_err());
-    assert!(parse_request("POST /tools HTTP/1.1").is_err());
-    assert!(parse_request("[1,2]").is_err());
-    assert!(parse_request(r#"{"id":1}"#).is_err(), "no method");
-    assert!(parse_request(r#"{"id":1,"method":7}"#).is_err(), "method must be a string");
-}
-
-#[test]
-fn tokens_must_match_exactly() {
+fn tokens_must_match_exactly_and_are_fresh() {
     assert!(token_matches(Some(TOKEN), TOKEN));
-    assert!(!token_matches(None, TOKEN));
-    assert!(!token_matches(Some(""), ""), "an empty token never opens the port");
     assert!(!token_matches(Some(&TOKEN[..63]), TOKEN));
+    assert!(!token_matches(Some(""), ""));
     assert!(!token_matches(Some(&TOKEN.replace('f', "e")), TOKEN));
-    let t = new_token().unwrap();
-    assert_eq!(t.len(), 64);
-    assert!(t.bytes().all(|b| b.is_ascii_hexdigit()));
-    assert_ne!(t, new_token().unwrap(), "fresh each time");
+    let a = new_token().unwrap();
+    let b = new_token().unwrap();
+    assert_eq!(a.len(), 64);
+    assert!(a.bytes().all(|x| x.is_ascii_hexdigit()));
+    assert_ne!(a, b);
 }
 
 #[test]
-fn lines_are_capped() {
-    let mut r = &b"one\r\ntwo\nthree"[..];
-    assert_eq!(read_line(&mut r, 10).unwrap().as_deref(), Some("one"));
-    assert_eq!(read_line(&mut r, 10).unwrap().as_deref(), Some("two"));
-    assert_eq!(read_line(&mut r, 10).unwrap().as_deref(), Some("three"));
-    assert!(read_line(&mut r, 10).unwrap().is_none());
-    let mut exact = &b"0123456789\n"[..];
-    assert_eq!(read_line(&mut exact, 10).unwrap().as_deref(), Some("0123456789"));
-    let mut long = &b"0123456789A\n"[..];
-    assert!(matches!(read_line(&mut long, 10), Err(LineError::TooLong)));
-}
-
-#[test]
-fn ports_and_bridge_targets() {
-    assert_eq!(parse_port("9878"), Ok(9878));
-    assert!(parse_port("0").is_err());
-    assert!(parse_port("70000").is_err());
-    assert!(parse_port("port").is_err());
-    let local = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9878));
-    assert_eq!(parse_bridge_target("9878"), Ok(local));
-    assert_eq!(parse_bridge_target("127.0.0.1:9878"), Ok(local));
-    assert_eq!(parse_bridge_target("localhost:9878"), Ok(local));
-    assert!(parse_bridge_target("192.168.1.5:9878").is_err(), "this computer only");
-    assert!(parse_bridge_target("example.com:9878").is_err());
-}
-
-#[test]
-fn the_control_file_round_trips() {
-    let c = ControlFile { port: 9878, token: TOKEN.into(), pid: 42, version: "0.2.1".into() };
-    assert_eq!(ControlFile::parse(&c.to_json().to_string()), Ok(c));
+fn settings_and_endpoint_round_trip() {
+    let file = ControlFile { port: 9878, token: TOKEN.into(), pid: 1234, version: "0.3.0".into() };
+    let json = file.to_json();
+    assert_eq!(json["transport"], "streamable-http");
+    assert_eq!(json["endpoint"], "http://127.0.0.1:9878/mcp");
+    assert_eq!(ControlFile::parse(&json.to_string()), Ok(file));
     assert!(ControlFile::parse("{}").is_err());
-    assert!(ControlFile::parse("nonsense").is_err());
+    assert!(ControlFile::parse(r#"{"port":0,"token":"x"}"#).is_err());
+    assert!(parse_port("9878").is_ok());
+    assert!(parse_port("0").is_err());
+    assert!(parse_port("65536").is_err());
+    assert!(parse_bridge_target("192.168.1.1:9878").is_err());
 }
 
 #[test]
-fn the_token_comes_from_the_environment_then_the_control_file() {
-    let dir = std::env::temp_dir().join(format!("anicraft-control-token-{}", std::process::id()));
+fn token_discovery_uses_environment_then_file() {
+    let dir = std::env::temp_dir().join(format!("anicraft-mcp-file-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join(CONTROL_FILE);
     std::fs::write(&file, ControlFile { port: 9878, token: "from-file".into(), pid: 1, version: String::new() }.to_json().to_string()).unwrap();
-    assert_eq!(find_token(Some("from-env".into()), Some(&file)), Ok("from-env".into()), "the environment wins");
+    assert_eq!(find_token(Some("from-env".into()), Some(&file)), Ok("from-env".into()));
     assert_eq!(find_token(None, Some(&file)), Ok("from-file".into()));
-    let missing = find_token(None, Some(&dir.join("gone.json"))).unwrap_err();
-    assert!(missing.contains("anicraft --control"), "{missing}");
     assert!(find_token(None, None).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
-fn a_missing_or_wrong_token_is_refused_and_the_connection_closed() {
+fn unauthorized_invalid_origin_and_remote_host_do_not_run_tools() {
     let app = App::start(Session::default());
-    let mut c = app.connect();
-    let r = send(&mut c, r#"{"id":1,"method":"tools.call","params":{"name":"anicraft_run","arguments":{"command":"draw.rect","params":{"x":0,"y":0,"w":5,"h":5}}}}"#);
-    assert_eq!(r["ok"], false);
-    assert!(r["error"].as_str().unwrap().starts_with("missing token"), "{r}");
-    assert!(closed(&mut c));
-    let mut c = app.connect();
-    let r = send(&mut c, &json!({"id": 2, "token": "nope", "method": "tools.call", "params": {"name": "anicraft_run", "arguments": {"command": "draw.rect", "params": {"x": 0, "y": 0, "w": 5, "h": 5}}}}).to_string());
-    assert!(r["error"].as_str().unwrap().starts_with("wrong token"), "{r}");
-    assert!(closed(&mut c));
-    assert!(app.session().visible_elements().is_empty(), "nothing ran");
+    let body = rpc("tools/call", 1, json!({"name":"anicraft_run", "arguments":{"command":"draw.rect","params":{"x":0,"y":0,"w":5,"h":5}}})).to_string();
+    let base = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n", app.port, body.len());
+    assert_eq!(app.raw(&format!("{base}\r\n{body}")).0, 401);
+    assert_eq!(app.raw(&format!("{base}Authorization: Bearer wrong\r\n\r\n{body}")).0, 401);
+    assert_eq!(app.raw(&format!("{base}Authorization: Bearer {TOKEN}\r\nOrigin: https://hostile.example\r\n\r\n{body}")).0, 403);
+    assert_eq!(app.raw(&format!("POST /mcp HTTP/1.1\r\nHost: hostile.example\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n{body}", body.len())).0, 403);
+    assert!(app.session().visible_elements().is_empty());
 }
 
 #[test]
-fn http_and_oversized_lines_are_refused_and_the_connection_closed() {
+fn supports_actual_mcp_handshake_notifications_and_tools() {
     let app = App::start(Session::default());
-    let mut c = app.connect();
-    let r = send(&mut c, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n");
-    assert_eq!((r["ok"].clone(), r["id"].clone()), (json!(false), Value::Null));
-    assert!(closed(&mut c));
-    let mut c = app.connect();
-    let big = format!(r#"{{"id":1,"token":"{TOKEN}","method":"hello","pad":"{}"}}"#, "x".repeat(MAX_LINE));
-    // The app stops reading at the limit and answers; the rest of the write may fail.
-    let _ = c.1.write_all(big.as_bytes());
-    let _ = c.1.write_all(b"\n");
-    let reply: Value = serde_json::from_str(&read_line(&mut c.0, MAX_LINE).unwrap().unwrap()).unwrap();
-    assert!(reply["error"].as_str().unwrap().contains("longer than 4 MiB"), "{reply}");
-    assert!(closed(&mut c));
+    let (status, init) = app.request(&rpc("initialize", 1, json!({"protocolVersion":MCP_VERSION, "capabilities":{}, "clientInfo":{"name":"VectorCraft","version":"1"}})));
+    assert_eq!(status, 200);
+    assert_eq!(init["result"]["protocolVersion"], MCP_VERSION);
+    let notification = json!({"jsonrpc":"2.0", "method":"notifications/initialized"});
+    assert_eq!(app.request(&notification), (202, Value::Null));
+    let list = app.request(&rpc("tools/list", 2, json!({})));
+    assert_eq!(list.0, 200);
+    assert_eq!(list.1["result"]["tools"], mcp::tools());
+    let capabilities = app.request(&rpc("tools/call", 3, json!({"name":"anicraft_bridge_capabilities", "arguments":{}})));
+    assert_eq!(capabilities.1["result"]["isError"], false, "{capabilities:?}");
+    let args = json!({"command":"draw.rect","params":{"x":10,"y":10,"w":50,"h":40,"fill":"#ff0000"}});
+    let edited = app.request(&rpc("tools/call", 4, json!({"name":"anicraft_run", "arguments":args})));
+    assert_eq!(edited.1["result"]["isError"], false, "{edited:?}");
+    let invalid = app.request(&rpc("tools/call", 5, json!({"name":"unknown"})));
+    assert_eq!(invalid.1["error"]["code"], -32602);
+    assert_eq!(app.request(&rpc("other/method", 6, json!({}))).1["error"]["code"], -32601);
+    assert_eq!(app.session().visible_elements().len(), 1);
 }
 
 #[test]
-fn a_call_through_the_port_matches_the_headless_server() {
+fn rejects_oversize_and_wrong_http_methods_without_executing() {
     let app = App::start(Session::default());
-    let mut c = app.connect();
-    let hello = send(&mut c, &json!({"id": 1, "token": TOKEN, "method": "hello"}).to_string());
-    assert_eq!(hello, json!({"id": 1, "ok": true, "result": {"app": "AniCraft", "version": env!("CARGO_PKG_VERSION"), "protocol": PROTOCOL}}));
-    let list = send(&mut c, &json!({"id": 2, "token": TOKEN, "method": "tools.list"}).to_string());
-    assert_eq!(list["result"], mcp::tools());
-    let args = json!({"command": "draw.rect", "params": {"x": 10, "y": 10, "w": 50, "h": 40, "fill": "#ff0000"}});
-    let live = send(&mut c, &json!({"id": 3, "token": TOKEN, "method": "tools.call", "params": {"name": "anicraft_run", "arguments": args}}).to_string());
-    assert_eq!(live["ok"], true, "{live}");
-    let mut headless = Session::default();
-    assert_eq!(live["result"], mcp::call_tool(&mut headless, "anicraft_run", &args).unwrap(), "the same dispatcher, the same answer");
-    // A protocol error in headless mode is an error reply here; the connection stays usable.
-    let bad = send(&mut c, &json!({"id": 4, "token": TOKEN, "method": "tools.call", "params": {"name": "nope"}}).to_string());
-    assert_eq!((bad["ok"].clone(), bad["error"].clone()), (json!(false), json!("unknown tool 'nope'")));
-    let unknown = send(&mut c, &json!({"id": 5, "token": TOKEN, "method": "frobnicate"}).to_string());
-    assert_eq!(unknown["ok"], false);
-    let doc = send(&mut c, &json!({"id": 6, "token": TOKEN, "method": "tools.call", "params": {"name": "anicraft_document"}}).to_string());
-    // `state` numbers saved states across every session in the process, so it differs.
-    let described = |r: &Value| {
-        let mut v: Value = serde_json::from_str(r["content"][0]["text"].as_str().unwrap()).unwrap();
-        v.as_object_mut().unwrap().remove("state");
-        v
+    let get = format!("GET /mcp HTTP/1.1\r\nHost: localhost:{}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n", app.port);
+    assert_eq!(app.raw(&get).0, 405);
+    let big = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: {}\r\n\r\n", app.port, MAX_BODY + 1);
+    assert_eq!(app.raw(&big).0, 413);
+    let line = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: 1\r\n\r\n[", app.port);
+    assert_eq!(app.raw(&line).1["error"]["code"], -32600);
+    assert!(app.session().visible_elements().is_empty());
+}
+
+#[test]
+fn chunked_http_and_protocol_negotiation() {
+    let app = App::start(Session::default());
+    let msg = rpc("initialize", 9, json!({"protocolVersion":"2099-01-01"})).to_string();
+    let request = format!("POST /mcp HTTP/1.1\r\nHost: localhost:{}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n{:X}\r\n{msg}\r\n0\r\n\r\n", app.port, msg.len());
+    let (_, init) = app.raw(&request);
+    assert_eq!(init["result"]["protocolVersion"], MCP_VERSION);
+    let old = rpc("initialize", 10, json!({"protocolVersion":"2025-06-18"}));
+    assert_eq!(app.request(&old).1["result"]["protocolVersion"], "2025-06-18");
+    let wrong_version = format!("POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: 3000-01-01\r\nContent-Length: 2\r\n\r\n{{}}", app.port);
+    assert_eq!(app.raw(&wrong_version).0, 400);
+}
+
+#[test]
+fn calls_stay_inside_declared_automation_roots() {
+    let r = crate::tests::Roots3::new("mcp-http");
+    let app = App::start(Session::default());
+    let execute = |roots: Option<Value>, path: String| {
+        let mut params = json!({"name":"anicraft_run","arguments":{"command":"file.save_as","params":{"path":path,"confirm":true}}});
+        if let Some(roots) = roots { params["_meta"] = json!({"anicraft/roots":roots}); }
+        app.request(&rpc("tools/call", 1, params)).1
     };
-    assert_eq!(described(&doc["result"]), described(&mcp::call_tool(&mut headless, "anicraft_document", &json!({})).unwrap()));
-    let s = app.session();
-    assert_eq!(s.visible_elements().len(), 1);
-    assert!(s.doc == headless.doc);
+    let saved = r.path(&["out", "ok.anicraft"]);
+    let no_roots = execute(None, saved.clone());
+    assert_eq!(no_roots["result"]["isError"], true);
+    let roots = json!({"read":[r.path(&["work"])], "write":r.path(&["out"])});
+    assert_eq!(execute(Some(roots.clone()), saved)["result"]["isError"], false);
+    assert_eq!(execute(Some(roots), r.path(&["secret", "no.anicraft"]))["result"]["isError"], true);
+    assert_eq!(execute(Some(json!({"read":["relative"]})), r.path(&["out", "bad.anicraft"]))["error"]["code"], -32602);
+    let _ = app.session();
 }
 
 #[test]
-fn a_call_that_waited_past_its_deadline_does_not_run() {
-    let (reply, answer) = channel();
-    let r = Request { roots: Arc::new(Roots::none()), name: "anicraft_run".into(), arguments: json!({"command": "draw.rect", "params": {"x": 0, "y": 0, "w": 5, "h": 5}}), deadline: Instant::now(), reply };
-    assert!(r.expired() && r.changes_document());
-    let mut s = Session::default();
-    r.run(&mut s);
-    assert_eq!(answer.recv().unwrap(), Err(BUSY.to_string()));
-    assert!(s.visible_elements().is_empty());
-}
-
-fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
-}
-
-#[test]
-fn the_bridge_starts_without_the_app_and_says_how_to_start_it() {
-    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, free_port()));
-    let dir = std::env::temp_dir().join(format!("anicraft-bridge-none-{}", std::process::id()));
-    let mut b = Bridge::with_token_file(addr, Some(dir.join(CONTROL_FILE)));
-    // The handshake and the tool list need no app.
-    let init = mcp::handle(&mut b, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#).unwrap();
-    assert!(init["result"]["instructions"].as_str().unwrap().contains("open"));
-    let list = mcp::handle(&mut b, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
-    assert_eq!(list["result"]["tools"], mcp::tools());
-    let r = mcp::handle(&mut b, r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"anicraft_document"}}"#).unwrap();
-    assert_eq!(r["result"]["isError"], true);
-    assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("anicraft --control"), "{r}");
-    // A token file but no app listening: the same advice.
+fn the_optional_cli_client_also_uses_standard_http() {
+    let dir = std::env::temp_dir().join(format!("anicraft-optional-mcp-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(CONTROL_FILE), ControlFile { port: addr.port(), token: TOKEN.into(), pid: 1, version: String::new() }.to_json().to_string()).unwrap();
-    assert!(matches!(b.call_tool("anicraft_document", &json!({})), Err(BridgeError::NotRunning(_))));
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn the_bridge_drives_the_app_and_says_when_it_has_gone() {
-    let dir = std::env::temp_dir().join(format!("anicraft-bridge-live-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let file = dir.join(CONTROL_FILE);
+    let file = dir.join("control.json");
     let app = App::start(Session::default());
     std::fs::write(&file, ControlFile { port: app.port, token: TOKEN.into(), pid: 1, version: String::new() }.to_json().to_string()).unwrap();
     let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, app.port));
-    let mut b = Bridge::with_token_file(addr, Some(file.clone()));
-    let r = b.call("anicraft_run", &json!({"command": "draw.rect", "params": {"x": 0, "y": 0, "w": 9, "h": 9}})).unwrap();
-    assert_eq!(r["isError"], false, "{r}");
-    assert_eq!(b.call("anicraft_document", &json!({})).unwrap()["isError"], false);
-    assert_eq!(app.session().visible_elements().len(), 1, "the edit landed in the app's session");
-    // The app's frame loop is gone: the call fails (as an error the assistant reads), never
-    // silently.
-    let r = b.call("anicraft_run", &json!({"command": "draw.rect", "params": {"x": 0, "y": 0, "w": 9, "h": 9}}));
-    assert!(r.as_ref().map_or(true, |v| v["isError"] == true), "{r:?}");
-    let _ = std::fs::remove_dir_all(&dir);
+    let mut cli = Bridge::with_token_file(addr, Some(file.clone()));
+    assert_eq!(cli.call("anicraft_run", &json!({"command":"draw.rect", "params":{"x":0,"y":0,"w":9,"h":9}})).unwrap()["isError"], false);
+    assert_eq!(cli.call("anicraft_document", &json!({})).unwrap()["isError"], false);
+    assert_eq!(app.session().visible_elements().len(), 1);
+    assert!(cli.call_tool("anicraft_document", &json!({})).is_err());
+    let _ = std::fs::remove_dir_all(dir);
 }
 
-/// The window applies the roots a call carries, and a call without them touches no file: a
-/// client that speaks the control protocol itself gets no more than the bridge does.
 #[test]
-fn calls_through_the_port_stay_inside_the_roots_they_carry() {
-    let r = crate::tests::Roots3::new("port");
-    let app = App::start(Session::default());
-    let mut c = app.connect();
-    let mut call = |roots: Value, command: &str, path: String| {
-        let line = json!({"id": 1, "token": TOKEN, "method": "tools.call", "params": {"name": "anicraft_run", "roots": roots, "arguments": {"command": command, "params": {"path": path, "confirm": true}}}});
-        send(&mut c, &line.to_string())
-    };
-    let roots = json!({"read": [r.path(&["work"])], "write": r.path(&["out"])});
-    let said = |v: &Value| v["result"]["content"][0]["text"].as_str().unwrap_or_default().to_string();
-    let none = call(Value::Null, "file.save_as", r.path(&["out", "a.anicraft"]));
-    assert!(none["result"]["isError"] == true && said(&none).contains("no automation write root"), "{none}");
-    assert_eq!(call(roots.clone(), "file.save_as", r.path(&["out", "a.anicraft"]))["result"]["isError"], false);
-    let outside = call(roots.clone(), "file.save_as", r.path(&["secret", "a.anicraft"]));
-    assert!(outside["result"]["isError"] == true && said(&outside).contains("automation write root"), "{outside}");
-    assert!(call(roots, "file.open", r.path(&["secret", "s.json"]))["result"]["isError"] == true);
-    // Roots that are not absolute folders that exist are refused as a whole.
-    for bad in [json!({"read": ["work"], "write": r.path(&["out"])}), json!({"read": r.path(&["work"])}), json!({"write": r.path(&["nowhere"])}), json!("x")] {
-        assert_eq!(call(bad.clone(), "file.save_as", r.path(&["out", "b.anicraft"]))["ok"], false, "{bad}");
-    }
-    assert!(!std::path::Path::new(&r.path(&["secret", "a.anicraft"])).exists() && !std::path::Path::new(&r.path(&["out", "b.anicraft"])).exists());
+fn timeout_does_not_allow_late_document_edit() {
+    let (reply, rx) = channel();
+    let req = Request { roots: Arc::new(Roots::none()), name:"anicraft_run".into(),
+        arguments:json!({"command":"draw.rect","params":{"x":1,"y":1,"w":10,"h":10}}), deadline:Instant::now(), reply };
+    let mut session = Session::default();
+    req.run(&mut session);
+    assert_eq!(rx.recv().unwrap(), Err(BUSY.to_string()));
+    assert!(session.visible_elements().is_empty());
 }
 
-/// The bridge sends its roots with every call, and won't hand commands to an AniCraft from
-/// before roots (protocol 1), which would run them anywhere.
 #[test]
-fn the_bridge_carries_its_roots_and_refuses_an_older_app() {
-    let r = crate::tests::Roots3::new("bridge");
-    let file = r.dir.join(CONTROL_FILE);
-    let app = App::start(Session::default());
-    std::fs::write(&file, ControlFile { port: app.port, token: TOKEN.into(), pid: 1, version: String::new() }.to_json().to_string()).unwrap();
-    let addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, app.port));
-    let run = |b: &mut Bridge, path: String| b.call("anicraft_run", &json!({"command": "file.save_as", "params": {"path": path}})).unwrap();
-    let mut b = Bridge::with_token_file(addr, Some(file.clone())).with_roots(&r.roots).unwrap();
-    assert_eq!(run(&mut b, r.path(&["out", "a.anicraft"]))["isError"], false);
-    let refused = run(&mut b, r.path(&["secret", "a.anicraft"]));
-    assert!(refused["isError"] == true && refused["content"][0]["text"].as_str().unwrap().contains("automation write root"), "{refused}");
-    // A bridge given no roots can still edit, but touches no file.
-    let mut bare = Bridge::with_token_file(addr, Some(file.clone()));
-    assert_eq!(run(&mut bare, r.path(&["out", "b.anicraft"]))["isError"], true);
-    assert_eq!(bare.call("anicraft_run", &json!({"command": "draw.rect", "params": {"x": 0, "y": 0, "w": 9, "h": 9}})).unwrap()["isError"], false);
-    drop(app);
-
-    // An app that answers `hello` with protocol 1, and would run anything it is sent.
-    let old = TcpListener::bind("127.0.0.1:0").unwrap();
-    let old_addr = old.local_addr().unwrap();
-    let served = std::thread::spawn(move || {
-        let (stream, _) = old.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        let mut out = stream;
-        let mut seen = Vec::new();
-        while let Ok(Some(line)) = read_line(&mut reader, MAX_LINE) {
-            let v: Value = serde_json::from_str(&line).unwrap();
-            seen.push(v["method"].as_str().unwrap_or_default().to_string());
-            writeln!(out, "{}", json!({"id": v["id"], "ok": true, "result": {"app": "AniCraft", "version": "0.2.0", "protocol": 1}})).unwrap();
-        }
-        seen
-    });
-    let mut b = Bridge::with_token_file(old_addr, Some(file)).with_roots(&r.roots).unwrap();
-    let e = b.call_tool("anicraft_run", &json!({"command": "file.save_as", "params": {"path": r.path(&["secret", "c.anicraft"])}})).unwrap_err();
-    assert!(matches!(&e, BridgeError::NotRunning(m) if m.contains("older version")), "{e:?}");
-    drop(b);
-    assert_eq!(served.join().unwrap(), ["hello"], "the command was never sent");
-}
-
-/// A window that closes frees its port: the same run can open another window (ADR 0092) and
-/// listen on it again.
-#[test]
-fn dropping_the_server_frees_the_port() {
-    let server = listen(0, TOKEN.into(), Arc::new(|| {})).unwrap();
+fn dropping_server_frees_port_and_silent_connections_time_out() {
+    let server = listen_with(0, TOKEN.into(), Arc::new(|| {}), Duration::from_millis(100)).unwrap();
     let port = server.port;
-    assert!(TcpListener::bind(("127.0.0.1", port)).is_err(), "the port is taken while the server lives");
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let mut expired_reply = Vec::new();
+    s.read_to_end(&mut expired_reply).unwrap();
+    assert!(String::from_utf8_lossy(&expired_reply).starts_with("HTTP/1.1 400"), "idle clients must be closed");
     drop(server);
-    // (Up to a minute: the listening thread ends when it next runs, late on a busy machine.)
-    let freed = (0..6000).any(|_| {
+    let freed = (0..600).any(|_| {
         std::thread::sleep(Duration::from_millis(10));
         TcpListener::bind(("127.0.0.1", port)).is_ok()
     });
-    assert!(freed, "port {port} is still taken after the server was dropped");
-}
-
-/// A program that connects and says nothing is let go, so it can't hold a connection's place;
-/// one that has sent the token may then be quiet for as long as it likes.
-#[test]
-fn a_silent_connection_is_closed_and_a_known_one_may_idle() {
-    let server = listen_with(0, TOKEN.into(), Arc::new(|| {}), Duration::from_millis(150)).unwrap();
-    let connect = || {
-        let s = TcpStream::connect(("127.0.0.1", server.port)).unwrap();
-        s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        (BufReader::new(s.try_clone().unwrap()), s)
-    };
-    let mut silent = connect();
-    let mut known = connect();
-    let hello = format!(r#"{{"id":1,"token":"{TOKEN}","method":"hello"}}"#);
-    assert_eq!(send(&mut known, &hello)["ok"], true);
-    assert!(closed(&mut silent), "nothing sent: the app hangs up");
-    std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(send(&mut known, &hello)["ok"], true, "a client that sent the token is not timed out");
+    assert!(freed);
 }

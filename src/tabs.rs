@@ -82,9 +82,14 @@ doc_view! { app;
     raw_ends: Vec<anicraft_engine::geom::Vec2> = Vec::new(),
     width_sel: Option<(ElementId, usize)> = None,
     bone_sel: Option<anicraft_engine::doc::BoneId> = None,
+    bone_multi: Vec<anicraft_engine::doc::BoneId> = Vec::new(),
+    angle_link_sel: Option<(LayerId, u64)> = None,
+    joint_sel: Option<(LayerId, ElementId)> = None,
     warp_pin: Option<(ElementId, anicraft_engine::doc::warp::PinId)> = None,
     motion_anchors: Vec<usize> = Vec::new(),
     xf: crate::xform::State = Default::default(),
+    native_selected: Vec<u64> = Vec::new(),
+    native_pick: Option<(u64, u64, usize)> = None,
     envelope_open: bool = false,
     me_prop: anicraft_engine::doc::Property = anicraft_engine::doc::Property::X,
     me_key: Option<u32> = None,
@@ -224,6 +229,40 @@ fn name_of(untitled: u32, s: &Session) -> String {
 fn session(app: &App, i: usize) -> Option<&Session> {
     let slot = app.tabs.slots.get(i)?;
     Some(slot.parked.as_ref().map_or(&app.s, |p| &p.s))
+}
+
+/// The Python API addresses a particular tab, not whichever tab is showing.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn session_by_id(app: &App, id: u64) -> Option<&Session> {
+    session(app, app.tabs.index_of(id)?)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn api_ready(app: &App) -> bool {
+    app.tabs.closing.is_none() && !app.file_dialog_open() && busy(app).is_none()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn api_infos(app: &App) -> Vec<TabInfo> {
+    if app.start.is_some() && gives_way(app) { Vec::new() } else { infos(app) }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn api_replaced_active(app: &mut App) {
+    let id = app.tabs.next_id;
+    app.tabs.next_id += 1;
+    if let Some(slot) = app.tabs.slots.get_mut(app.tabs.active) {
+        slot.id = id;
+        slot.placeholder = false;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn api_close_clean(app: &mut App, id: u64) -> bool {
+    if !api_ready(app) { return false; }
+    if app.tabs.active_id() == id { settle(app); }
+    if session_by_id(app, id).is_none_or(Session::is_dirty) { return false; }
+    close_now(app, id)
 }
 
 /// What tab `i` shows.
@@ -419,7 +458,7 @@ fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// The tab that already has the file `id` would open.
-fn already_open(app: &App, id: &str, params: &Value) -> Option<usize> {
+pub(crate) fn already_open(app: &App, id: &str, params: &Value) -> Option<usize> {
     // A restored copy is new work, whatever file it came from.
     if params.get("unsaved") == Some(&json!(true)) {
         return None;
@@ -466,7 +505,11 @@ pub fn open(app: &mut App, id: &str, params: Value) -> Option<Value> {
     }
     if gives_way(app) {
         let v = app.perform_here(id, params)?;
+        // The tab now represents a different document; stale script handles must not alias it.
+        let id = app.tabs.next_id;
+        app.tabs.next_id += 1;
         if let Some(slot) = app.tabs.slots.get_mut(app.tabs.active) {
+            slot.id = id;
             slot.placeholder = false;
         }
         arrived(app);
@@ -550,7 +593,10 @@ fn close_now(app: &mut App, id: u64) -> bool {
     app.s.replace_document(Document::default(), None);
     let mut fresh = DocView::fresh(app);
     fresh.swap(app);
+    let new_id = app.tabs.next_id;
+    app.tabs.next_id += 1;
     if let Some(slot) = app.tabs.slots.get_mut(i) {
+        slot.id = new_id;
         slot.untitled = 1;
         slot.placeholder = true;
     }

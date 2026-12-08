@@ -519,8 +519,10 @@ impl<'a> Layout<'a> {
     /// plays its own on a loop from when the instance appeared, as the stage shows it.
     #[allow(clippy::too_many_arguments)]
     fn instance(&mut self, layer: &Layer, k: &Keyframe, el: &crate::Element, st: Stretch, gain: f32, depth: usize) {
-        let ElementKind::Symbol { symbol, loop_mode, first_frame, .. } = &el.kind else { return };
+        let ElementKind::Symbol { symbol, loop_mode, first_frame, playback, .. } = &el.kind else { return };
         let Some(sym) = self.doc.symbol(*symbol) else { return };
+        // Puppet phases are static authored states: nested frame and stream sounds do not run.
+        if sym.kind == SymbolKind::MovieClip && playback.puppet_phase.is_some() { return; }
         let tl = &sym.timeline;
         let len = u64::from(tl.frame_count().max(1));
         let first = u64::from(*first_frame);

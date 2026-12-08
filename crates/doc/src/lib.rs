@@ -9,8 +9,18 @@ pub use anicraft_actions as actions;
 
 pub mod aids;
 pub mod references;
+pub mod native_nurbs;
+pub mod usd_hydra;
+pub mod native_motion;
+pub mod native_routing;
+mod native_render;
+mod native_bake;
+pub use native_bake::NativeBake;
+pub use usd_hydra::{UsdHydra, UsdHydraSpec};
+pub use native_render::with_native_display_scale;
 pub mod parenting;
 pub mod armature;
+pub mod layer_rig;
 pub mod spring;
 pub mod skin;
 pub mod weights;
@@ -50,9 +60,12 @@ pub use color_effect::{ADVANCED_ADD, ADVANCED_MUL, ColorEffect, ColorStyle, Colo
 pub use hints::{HINT_TOLERANCE, HintSide, MAX_SHAPE_HINTS, ShapeHint, hint_index, hint_letter, nearest_outline, placed_on, shapes_centre};
 pub use library::{FolderId, LibraryEntry, LibraryFolder, LibraryItem, LibraryTree, NameError};
 pub use references::LinkedSymbol;
+pub use native_nurbs::{NativeNurbsObject, NativeOwner, NativePlacement, NativeRepresentation, NativeComponent, NativeBlend, NativeSampling, MAX_CURVE_FILE_BYTES, MAX_NATIVE_OBJECTS};
+pub use native_motion::{NativeAnchor, NativeChannel, NativeTarget, NativeTrack};
+pub use native_routing::{NativeRouting, NativeRoute, NativeRouteMode, NativeRouteSpace, NativeRouteSnapshot, MAX_NATIVE_ROUTES};
 pub use references::{FileReference, References, SceneSource, Sequence, SequenceClip, RetimeKey};
 pub use motion_blur::{ExposurePoint, MotionBlur, SamplingMode, SubpixelFilter, MAX_GRID_SUBPIXEL, MAX_EXPOSURE_POINTS, MAX_MOTION_SAMPLES, MAX_SUBPIXEL, MAX_SHUTTER_FRAMES};
-pub use layer_fx::{LayerFx, MAX_LAYER_FX, MAX_FX_PARAMS, COMPOSECRAFT_FX_PACKAGE, validate_layer_fx};
+pub use layer_fx::{LayerFx, MAX_LAYER_FX, MAX_FX_PARAMS, COMPOSECRAFT_FX_PACKAGE, COMPOSECRAFT_CONTEXT_PARAM, validate_composecraft_context, validate_layer_fx};
 pub use motion::{KeyRef, MotionTween, OnPath, PROPERTIES, Pin, PinError, Property, PropertyKey, Props, Track, filter_properties, motion_path, own_value};
 pub use sound::{EnvelopePoint, FrameSound, Sound, SoundEffect, SoundFormat, SoundId, SoundSync};
 pub use width::{MAX_WIDTH_FACTOR, MAX_WIDTH_POINTS, ProfilePreset, WidthPoint, WidthProfile};
@@ -65,6 +78,7 @@ pub use aids::{Aids, GUIDE_REACH, Grid, Guide, GuideAxis, MAX_GUIDES};
 pub use nine_slice::symbol_box;
 pub use rich_text::{BaselineShift, CharStyle, MAX_TEXT_RUNS, MAX_URL, ParagraphStyle, StyleSummary, TextFill, TextRun, safe_url};
 pub use armature::{Armature, Bone, BoneId, JointAngle, Limits, Pose};
+pub use layer_rig::LayerRig;
 pub use eval::{DisplayItem, DisplayList, Group, MAX_EVAL_ELEMENTS, MAX_SYMBOL_DEPTH, evaluate, evaluate_guided, evaluate_layer_elements, evaluate_shown, evaluate_player, evaluate_scene, evaluate_scene_camera, evaluate_scene_fractional, evaluate_scene_camera_fractional, evaluate_timeline, evaluate_timeline_at, guide_walk, instance_start};
 pub use actions::{Action, ButtonEvent, EventHandler, FrameScript, Language, PluginScript, SourceScript};
 
@@ -633,11 +647,15 @@ pub struct MovieClipTiming {
     pub before_first: Option<ClipTimeRange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_last: Option<ClipTimeRange>,
+    /// Puppet mode: do not advance this instance's timeline; show this authored phase
+    /// (0-based), independently of other instances of the same MovieClip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub puppet_phase: Option<u32>,
 }
 
 impl Default for MovieClipTiming {
     fn default() -> Self {
-        Self { in_time: 0.0, out_time: None, playing_speed: 1.0, before_first: None, after_last: None }
+        Self { in_time: 0.0, out_time: None, playing_speed: 1.0, before_first: None, after_last: None, puppet_phase: None }
     }
 }
 
@@ -650,6 +668,7 @@ impl MovieClipTiming {
             && self.playing_speed.is_finite() && self.playing_speed.abs() <= 64.0
             && self.before_first.as_ref().is_none_or(ClipTimeRange::valid)
             && self.after_last.as_ref().is_none_or(ClipTimeRange::valid)
+            && self.puppet_phase.is_none_or(|phase| phase <= 1_000_000)
     }
 
     /// `elapsed` is the host timeline's time relative to the instance's first frame.
@@ -657,6 +676,7 @@ impl MovieClipTiming {
     pub fn sample(&self, elapsed: f32, length: u32) -> Option<f32> {
         let source_end = length.max(1) as f32;
         if !elapsed.is_finite() || !self.valid() { return None; }
+        if let Some(phase) = self.puppet_phase { return Some(phase.min(length.saturating_sub(1)) as f32); }
         let start = self.in_time;
         let end = self.out_time.unwrap_or(source_end).max(start + 0.001);
         let raw = start + (elapsed * self.playing_speed).rem_euclid(end - start);
@@ -681,6 +701,18 @@ mod movieclip_time_tests {
         assert_eq!(clip.sample(1.0, 12), Some(4.0));
         assert_eq!(clip.sample(2.0, 12), Some(2.0));
         assert_eq!(MovieClipTiming::default().sample(13.0, 12), Some(1.0));
+    }
+
+    #[test]
+    fn puppet_phase_does_not_advance_and_is_instance_specific() {
+        let puppet = MovieClipTiming { puppet_phase: Some(3), ..Default::default() };
+        assert_eq!(puppet.sample(0.0, 7), Some(3.0));
+        assert_eq!(puppet.sample(129.5, 7), Some(3.0));
+        assert_eq!(puppet.sample(-30.0, 7), Some(3.0));
+        assert_eq!(puppet.sample(11.0, 2), Some(1.0));
+        assert_eq!(MovieClipTiming::default().puppet_phase, None);
+        let restored: MovieClipTiming = serde_json::from_str(&serde_json::to_string(&puppet).unwrap()).unwrap();
+        assert_eq!(restored, puppet);
     }
 
     #[test]
@@ -1429,6 +1461,9 @@ pub struct Keyframe {
     pub duration: u32,
     #[serde(default)]
     pub elements: Vec<Arc<Element>>,
+    /// References to document-owned native geometry active in this authored keyframe.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_ids: Vec<u64>,
     #[serde(default)]
     pub tween: Option<Tween>,
     /// A motion tween over this span (ADR 0016). A span has a classic or shape tween (`tween`)
@@ -1455,14 +1490,14 @@ pub struct Keyframe {
 impl PartialEq for Keyframe {
     fn eq(&self, o: &Keyframe) -> bool {
         // Every field is named, so a new one cannot be left out (as in `Shape::eq`).
-        let Keyframe { start, duration, elements, tween, motion, hints, label, sound, script, pose } = self;
-        *start == o.start && *duration == o.duration && *tween == o.tween && *motion == o.motion && *hints == o.hints && *label == o.label && *sound == o.sound && *script == o.script && *pose == o.pose && arcs_eq(elements, &o.elements)
+        let Keyframe { start, duration, elements, native_ids, tween, motion, hints, label, sound, script, pose } = self;
+        *start == o.start && *duration == o.duration && native_ids == &o.native_ids && *tween == o.tween && *motion == o.motion && *hints == o.hints && *label == o.label && *sound == o.sound && *script == o.script && *pose == o.pose && arcs_eq(elements, &o.elements)
     }
 }
 
 impl Keyframe {
     pub fn new(start: u32, duration: u32) -> Self {
-        Keyframe { start, duration: duration.max(1), elements: Vec::new(), tween: None, motion: None, hints: Vec::new(), label: String::new(), sound: None, script: None, pose: Pose::default() }
+        Keyframe { start, duration: duration.max(1), elements: Vec::new(), native_ids: Vec::new(), tween: None, motion: None, hints: Vec::new(), label: String::new(), sound: None, script: None, pose: Pose::default() }
     }
     /// Mutable access to the elements whose ids satisfy `pick`, cloning only those.
     pub fn elements_mut_where(&mut self, mut pick: impl FnMut(ElementId) -> bool) -> Vec<&mut Element> {
@@ -1586,9 +1621,13 @@ pub struct Layer {
     /// The layer's sounds are silent (in playback and every export).
     #[serde(default, skip_serializing_if = "is_false")]
     pub muted: bool,
-    /// An armature layer's bones (ADR 0043); `None` on every other kind of layer.
+    /// Legacy ADR-0043 Shape/Symbol armature; kept intact for existing documents.
+    /// Modern layer-wide skeletons are saved to `layer_rig` instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub armature: Option<Arc<Armature>>,
+    /// New layer-wide rig, separate from legacy Shape/Symbol armatures.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_rig: Option<Arc<LayerRig>>,
     /// How a mask layer's artwork reveals what it masks (ADR 0070): its fill area (Animate's
     /// masks), or its opacity or brightness (soft masks). Ignored on other kinds of layer.
     #[serde(default, skip_serializing_if = "MaskMode::is_coverage")]
@@ -1686,7 +1725,7 @@ pub const MAX_LAYER_HEIGHT: u8 = 3;
 impl PartialEq for Layer {
     fn eq(&self, o: &Layer) -> bool {
         // Every field is named, so a new one cannot be left out (as in `Shape::eq`).
-        let Layer { id, name, description, pre_visibility, post_visibility, motion_blur, fx_stack, kind, parent, visible, locked, outline, color, onion, height_rows, keyframes, depth, depth_keys, attached, volume, muted, armature, mask_mode, opacity, rig_parent, video } = self;
+        let Layer { id, name, description, pre_visibility, post_visibility, motion_blur, fx_stack, kind, parent, visible, locked, outline, color, onion, height_rows, keyframes, depth, depth_keys, attached, volume, muted, armature, layer_rig, mask_mode, opacity, rig_parent, video } = self;
         *id == o.id
             && *name == o.name
             && *description == o.description
@@ -1715,6 +1754,10 @@ impl PartialEq for Layer {
                 (Some(a), Some(b)) => arc_eq(a, b),
                 (a, b) => a.is_none() && b.is_none(),
             }
+            && match (layer_rig, &o.layer_rig) {
+                (Some(a), Some(b)) => arc_eq(a, b),
+                (a, b) => a.is_none() && b.is_none(),
+            }
             && arcs_eq(keyframes, &o.keyframes)
     }
 }
@@ -1727,6 +1770,20 @@ fn default_layer_color() -> Rgba {
 }
 
 impl Layer {
+    /// Read-only evaluation: modern LayerRig has priority, legacy data is kept
+    /// unchanged and evaluated with the original ADR-0043 mechanisms.
+    pub fn bone_data(&self) -> Option<&Armature> {
+        self.layer_rig.as_ref().map(|r| r.skeleton()).or(self.armature.as_deref())
+    }
+
+    /// Update the chosen subsystem without accidentally converting legacy bones.
+    pub fn set_bone_data(&mut self, data: Armature) {
+        if self.layer_rig.is_some() { self.layer_rig = Some(Arc::new(LayerRig(data))); }
+        else { self.armature = Some(Arc::new(data)); }
+    }
+
+    pub fn is_layer_rig(&self) -> bool { self.layer_rig.is_some() }
+
     pub fn new(id: LayerId, name: impl Into<String>) -> Self {
         Layer {
             id,
@@ -1751,6 +1808,7 @@ impl Layer {
             volume: 1.0,
             muted: false,
             armature: None,
+            layer_rig: None,
             mask_mode: MaskMode::Coverage,
             opacity: 1.0,
             rig_parent: None,
@@ -1916,6 +1974,12 @@ impl Timeline {
         d
     }
 
+    /// The modern LayerRig-only sublayer of a drawable layer, if one exists. The
+    /// source layer keeps all its artwork, and the child keeps only bones/poses.
+    pub fn bone_sublayer(&self, host: LayerId) -> Option<&Layer> {
+        self.layers.iter().find(|l| l.kind == LayerKind::Armature && l.parent == Some(host) && l.layer_rig.is_some()).map(|l| &**l)
+    }
+
     /// The parent a layer of `kind` gets when placed at `index`, from the layer directly above:
     /// under a folder it goes in the folder; under a mask (or a masked layer) a normal layer is
     /// masked, anything else sits beside the mask; otherwise it shares the above layer's parent.
@@ -1923,7 +1987,8 @@ impl Timeline {
         let above = self.layers.get(index.checked_sub(1)?)?;
         let slot = match above.kind {
             LayerKind::Folder | LayerKind::Mask | LayerKind::Guide => Some(above.id),
-            _ => above.parent,
+            // A sibling after a bone child inherits the artwork host's outer container.
+            _ => above.parent.and_then(|p| self.layer(p)).and_then(|p| if p.kind == LayerKind::Normal { p.parent } else { Some(p.id) }),
         };
         let p = self.layer(slot?)?;
         if matches!(p.kind, LayerKind::Mask | LayerKind::Guide) && kind != LayerKind::Normal {
@@ -2028,7 +2093,10 @@ impl Timeline {
         let above = i.checked_sub(1).and_then(|a| self.layers.get(a));
         match self.layer(p).filter(|_| self.index_of(p).is_some_and(|pi| pi < i)).map(|x| x.kind) {
             Some(LayerKind::Folder) => above.is_some_and(|a| a.id == p || self.is_inside(i - 1, p)) && self.depth_of_parent(p) + 1 < MAX_LAYER_DEPTH,
-            Some(LayerKind::Mask | LayerKind::Guide) => l.kind == LayerKind::Normal && above.is_some_and(|a| a.id == p || a.parent == Some(p)),
+            Some(LayerKind::Mask | LayerKind::Guide) => l.kind == LayerKind::Normal && above.is_some_and(|a| a.id == p || a.parent == Some(p) || (a.kind == LayerKind::Armature && self.is_inside(i - 1, p))),
+            // A layer skeleton is a real child row, not an independent drawing layer.
+            // It must immediately follow its host in the timeline stack.
+            Some(LayerKind::Normal) => l.kind == LayerKind::Armature && l.layer_rig.is_some() && above.is_some_and(|a| a.id == p) && self.depth_of_parent(p) + 1 < MAX_LAYER_DEPTH,
             _ => false,
         }
     }
@@ -2071,6 +2139,9 @@ pub struct Symbol {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_grid_kept: Option<ScaleGrid>,
     pub timeline: Timeline,
+    /// A USD-backed rectangular image. Normal symbol transforms, filters and rigging apply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usd: Option<UsdHydra>,
 }
 
 /// The four 9-slice guides of a symbol (ADR 0055), in the symbol's own space: two vertical
@@ -2209,6 +2280,13 @@ pub struct Document {
     pub stage: Stage,
     pub scenes: Vec<Arc<Scene>>,
     pub library: Vec<Arc<Symbol>>,
+    /// Authored native NURBS objects owned by symbol definitions or free timeline layers.
+    /// These require no extra Layer and do not change existing Bezier Shapes.
+    #[serde(default, skip_serializing_if = "native_objects_are_empty")]
+    pub native_objects: Arc<Vec<NativeNurbsObject>>,
+    /// Project geometry routing to independent composition layer effects.
+    #[serde(default, skip_serializing_if = "NativeRouting::is_empty")]
+    pub native_routing: NativeRouting,
     /// Resolved artwork for external symbol instances (session-only; never saved).
     #[serde(skip)]
     pub resolved_symbols: Vec<Arc<Symbol>>,
@@ -2257,6 +2335,8 @@ pub struct Document {
     pub next_id: u64,
 }
 
+fn native_objects_are_empty(objects: &Arc<Vec<NativeNurbsObject>>) -> bool { objects.is_empty() }
+
 fn references_is_empty(refs: &References) -> bool { refs.symbol_libraries.is_empty() && refs.scenes.is_empty() && refs.linked_symbols.is_empty() && refs.scene_visibility.is_empty() && refs.scene_motion_blur.is_empty() }
 
 fn sequence_is_empty(sequence: &Sequence) -> bool { sequence.name.is_empty() && sequence.clips.is_empty() }
@@ -2280,6 +2360,10 @@ struct DocumentFile {
     timeline: Option<Timeline>,
     #[serde(default)]
     library: Vec<Arc<Symbol>>,
+    #[serde(default)]
+    native_objects: Arc<Vec<NativeNurbsObject>>,
+    #[serde(default)]
+    native_routing: NativeRouting,
     #[serde(default)]
     references: References,
     #[serde(default)]
@@ -2314,7 +2398,7 @@ impl From<DocumentFile> for Document {
         if let Some(tl) = f.timeline {
             scenes.insert(0, Arc::new(Scene { name: "Scene 1".into(), description: String::new(), duration_frames: 0, timeline: tl, guides: Vec::new() }));
         }
-        Document { stage: f.stage, scenes, library: f.library, resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), references: f.references, sequence: f.sequence, bitmaps: f.bitmaps, sounds: f.sounds, library_tree: f.library_tree, document_class: f.document_class, user_metadata: f.user_metadata, publish: f.publish, aids: f.aids, swatches: f.swatches, eases: f.eases, data: f.data, next_id: f.next_id }
+        Document { stage: f.stage, scenes, library: f.library, native_objects: f.native_objects, native_routing: f.native_routing, resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), references: f.references, sequence: f.sequence, bitmaps: f.bitmaps, sounds: f.sounds, library_tree: f.library_tree, document_class: f.document_class, user_metadata: f.user_metadata, publish: f.publish, aids: f.aids, swatches: f.swatches, eases: f.eases, data: f.data, next_id: f.next_id }
     }
 }
 
@@ -2348,14 +2432,14 @@ static NO_TIMELINE: Timeline = Timeline { layers: Vec::new() };
 impl PartialEq for Document {
     fn eq(&self, o: &Document) -> bool {
         // Every field is named, so a new one cannot be left out (as in `Shape::eq`).
-        let Document { stage, scenes, library, resolved_symbols: _, resolved_bitmaps: _, references, sequence, user_metadata, bitmaps, sounds, library_tree, document_class, publish, swatches, aids, eases, data, next_id } = self;
-        *stage == o.stage && *references == o.references && *sequence == o.sequence && *user_metadata == o.user_metadata && *next_id == o.next_id && *document_class == o.document_class && arcs_eq(scenes, &o.scenes) && arcs_eq(library, &o.library) && arcs_eq(bitmaps, &o.bitmaps) && arcs_eq(sounds, &o.sounds) && arc_eq(library_tree, &o.library_tree) && arc_eq(publish, &o.publish) && arc_eq(aids, &o.aids) && arc_eq(swatches, &o.swatches) && arc_eq(eases, &o.eases) && arc_eq(data, &o.data)
+        let Document { stage, scenes, library, native_objects, native_routing, resolved_symbols: _, resolved_bitmaps: _, references, sequence, user_metadata, bitmaps, sounds, library_tree, document_class, publish, swatches, aids, eases, data, next_id } = self;
+        *stage == o.stage && arc_eq(native_objects, &o.native_objects) && *native_routing == o.native_routing && *references == o.references && *sequence == o.sequence && *user_metadata == o.user_metadata && *next_id == o.next_id && *document_class == o.document_class && arcs_eq(scenes, &o.scenes) && arcs_eq(library, &o.library) && arcs_eq(bitmaps, &o.bitmaps) && arcs_eq(sounds, &o.sounds) && arc_eq(library_tree, &o.library_tree) && arc_eq(publish, &o.publish) && arc_eq(aids, &o.aids) && arc_eq(swatches, &o.swatches) && arc_eq(eases, &o.eases) && arc_eq(data, &o.data)
     }
 }
 
 impl Default for Document {
     fn default() -> Self {
-        let mut d = Document { stage: Stage::default(), scenes: vec![Arc::new(Scene::new("Scene 1"))], library: Vec::new(), resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), references: References::default(), sequence: Sequence::default(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Arc::default(), document_class: String::new(), user_metadata: serde_json::Value::Null, publish: Arc::default(), aids: Arc::default(), swatches: default_swatches(), eases: Arc::default(), data: Arc::default(), next_id: 1 };
+        let mut d = Document { stage: Stage::default(), scenes: vec![Arc::new(Scene::new("Scene 1"))], library: Vec::new(), native_objects: Arc::default(), native_routing: NativeRouting::default(), resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), references: References::default(), sequence: Sequence::default(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Arc::default(), document_class: String::new(), user_metadata: serde_json::Value::Null, publish: Arc::default(), aids: Arc::default(), swatches: default_swatches(), eases: Arc::default(), data: Arc::default(), next_id: 1 };
         let id = LayerId(d.alloc_id());
         d.timeline_mut(0).layers.push(Arc::new(Layer::new(id, "Layer 1")));
         d
@@ -2371,6 +2455,9 @@ impl Document {
     }
     pub fn bitmap(&self, id: BitmapId) -> Option<&Bitmap> {
         self.bitmaps.iter().chain(self.resolved_bitmaps.iter()).find(|b| b.id == id).map(|b| &**b)
+            .or_else(|| self.library.iter().chain(self.resolved_symbols.iter())
+                .filter_map(|sym|sym.usd.as_ref().and_then(|hydra|hydra.embedded_image.as_ref()))
+                .find(|bitmap|bitmap.id==id))
     }
     pub fn sound(&self, id: SoundId) -> Option<&Sound> {
         self.sounds.iter().find(|s| s.id == id).map(|s| &**s)
@@ -2453,7 +2540,7 @@ impl Document {
         let mut max_id = 0u64;
         let scan = |l: &Layer, max_id: &mut u64| {
             *max_id = (*max_id).max(l.id.0).max(l.video.as_ref().map_or(0, |v| v.id.0));
-            for b in l.armature.iter().flat_map(|a| &a.bones) {
+            for b in l.armature.iter().flat_map(|a| &a.bones).chain(l.layer_rig.iter().flat_map(|r| &r.0.bones)) {
                 // A shape armature's joint nodes take ids from the same counter (ADR 0071).
                 *max_id = (*max_id).max(b.id.0).max(b.child.0).max(b.parent.0);
             }
@@ -2508,8 +2595,39 @@ impl Document {
         if publish != *self.publish {
             self.publish = Arc::new(publish);
         }
+        // Migrate R136–R138 USD caches from visible Library bitmaps into their owning USD
+        // symbols. Old orphaned render results are removed, but images used by ordinary
+        // Shapes remain normal Library assets.
+        let legacy_usd_bitmaps: std::collections::HashMap<BitmapId,Bitmap> = self.bitmaps.iter()
+            .filter(|b|b.name=="USD render").map(|b|(b.id,(**b).clone())).collect();
+        for sym in &mut self.library {
+            if sym.usd.as_ref().is_some_and(|u|u.embedded_image.is_none()) {
+                let old_id=sym.timeline.layers.first().and_then(|l|l.keyframes.first())
+                    .and_then(|k|k.elements.first()).and_then(|e|match &e.kind {
+                        ElementKind::Shape(shape)=>match &shape.fill {Some(Paint::Bitmap{bitmap,..})=>Some(*bitmap),_=>None},
+                        _=>None,
+                    });
+                if let Some(image)=old_id.and_then(|id|legacy_usd_bitmaps.get(&id)) {
+                    if let Some(hydra)=&mut Arc::make_mut(sym).usd {hydra.embedded_image=Some(image.clone());}
+                }
+            }
+        }
+        let mut normal_bitmap_uses=std::collections::HashSet::new();
+        for scene in &self.scenes {
+            crate::library::visit_refs(&scene.timeline,|item|if let crate::library::LibraryItem::Bitmap(id)=item {normal_bitmap_uses.insert(id);});
+        }
+        for sym in self.library.iter().filter(|sym|sym.usd.is_none()) {
+            crate::library::visit_refs(&sym.timeline,|item|if let crate::library::LibraryItem::Bitmap(id)=item {normal_bitmap_uses.insert(id);});
+        }
+        self.bitmaps.retain(|b| b.name!="USD render" || normal_bitmap_uses.contains(&b.id));
         for sym in &mut self.library {
             max_id = max_id.max(sym.id.0);
+            if let Some(image)=sym.usd.as_ref().and_then(|u|u.embedded_image.as_ref()) {max_id=max_id.max(image.id.0);}
+            if let Some(hydra)=&mut Arc::make_mut(sym).usd {
+                hydra.view_keys.sort_by_key(|key|key.at);
+                hydra.view_keys.dedup_by_key(|key|key.at);
+                hydra.view_keys.truncate(10000);
+            }
             if sym.linkage.as_ref().is_some_and(|l| l.check().is_err()) {
                 Arc::make_mut(sym).linkage = None;
             }
@@ -2538,6 +2656,9 @@ impl Document {
                 sanitize_groups(l, 0, &mut max_id);
             }
             tl.repair_masks();
+        }
+        for object in self.native_objects.iter() {
+            max_id = max_id.max(object.id);
         }
         for b in &self.bitmaps {
             max_id = max_id.max(b.id.0);
@@ -2611,6 +2732,7 @@ fn sanitize_groups(layer: &mut Arc<Layer>, depth: usize, max_id: &mut u64) {
                     if bad_kind {
                         g.kind = LayerKind::Normal;
                         g.armature = None;
+                        g.layer_rig = None;
                     }
                     if bad_frames {
                         // The frame a group shows (its first), as its only one.
@@ -2681,10 +2803,26 @@ fn sanitize_armature(layer: &mut Arc<Layer>) {
     let is_armature = layer.kind == LayerKind::Armature;
     // (A pose on another layer's keyframe, pasted from an armature, is kept and plays no part.)
     if !is_armature {
-        if layer.armature.is_some() {
-            Arc::make_mut(layer).armature = None;
+        if layer.armature.is_some() || layer.layer_rig.is_some() {
+            let changed = Arc::make_mut(layer);
+            changed.armature = None;
+            changed.layer_rig = None;
         }
         return;
+    }
+    // Older versions (R109-R119) saved layer-wide bones in `armature`.
+    // Migrate only bones explicitly tagged layer_joint. Older Shape/Symbol
+    // armatures retain the original field and format without conversion.
+    if layer.layer_rig.is_none() && layer.armature.as_deref().is_some_and(|a| a.is_layer_rig() && a.bones.iter().all(|b| b.layer_joint)) {
+        let layer = Arc::make_mut(layer);
+        if let Some(old) = layer.armature.take() {
+            layer.layer_rig = Some(Arc::new(LayerRig((*old).clone())));
+        }
+    }
+    if let Some(a) = &layer.layer_rig {
+        let mut fixed = (**a).clone();
+        fixed.0.sanitize();
+        if *a.as_ref() != fixed { Arc::make_mut(layer).layer_rig = Some(Arc::new(fixed)); }
     }
     if let Some(a) = &layer.armature {
         let mut fixed = (**a).clone();
@@ -2913,7 +3051,7 @@ mod tests {
             let mut d = Document::default();
             Arc::make_mut(&mut d.timeline_mut(0).layers[0]).keyframes = keys.into_iter().map(Arc::new).collect();
             let timeline = d.timeline(0).clone();
-            d.library.push(Arc::new(Symbol { id: SymbolId(100), name: "boundary".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline }));
+            d.library.push(Arc::new(Symbol { usd: None, id: SymbolId(100), name: "boundary".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline }));
             d.sanitize();
             for timeline in [d.timeline(0), &d.library[0].timeline] {
                 let actual: Vec<_> = timeline.layers[0].keyframes.iter().map(|k| (k.start, k.duration)).collect();

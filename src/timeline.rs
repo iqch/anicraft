@@ -429,6 +429,31 @@ fn transport(app: &mut App, ui: &mut egui::Ui) {
     if icon_button(ui, tr!("Loop playback"), Some(looping), Icon::Loop).clicked() {
         app.looping = !app.looping;
     }
+    // A compact Timeline control. RenderMode in Preferences controls *edits*, not playback.
+    let current = app.prefs.playback_display;
+    let label = match current {
+        crate::prefs::PlaybackDisplayMode::Realtime => tr!("RT"),
+        crate::prefs::PlaybackDisplayMode::EveryFrame => tr!("All"),
+        crate::prefs::PlaybackDisplayMode::OutlineFallback => tr!("Lines"),
+    };
+    let mut selected = current;
+    let combo = egui::ComboBox::from_id_salt("timeline.playback_display")
+        .width(56.0)
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            for (mode, name, hint) in crate::prefs::PlaybackDisplayMode::ALL {
+                ui.selectable_value(&mut selected, mode, crate::i18n::t(name))
+                    .on_hover_text(crate::i18n::t(hint));
+            }
+        });
+    combo.response.set_name(tr!("Playback drawing"));
+    if selected != current {
+        app.prefs.playback_display = selected;
+        app.play_acc = 0.0;
+        if app.playing { app.start_sound(); }
+        app.save_prefs();
+        ui.ctx().request_repaint();
+    }
     volume(app, ui);
     crate::onion::buttons(app, ui);
     // Add Camera, as Animate has it on the timeline: on while the scene has a camera; a click
@@ -824,6 +849,8 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
         // Layers are indented under the folders and masks that hold them. Folders carry a
         // disclosure chevron and a folder glyph; masks a stencil; masked layers its inside.
         let is_folder = layer.kind == LayerKind::Folder;
+        let is_skeleton_host = layer.kind == LayerKind::Normal && tl_now.bone_sublayer(layer.id).is_some();
+        let has_children = is_folder || is_skeleton_host;
         let masked = layer.parent.is_some_and(|p| tl_now.layer(p).is_some_and(|m| m.kind == LayerKind::Mask));
         let guided = layer.parent.is_some_and(|p| tl_now.layer(p).is_some_and(|m| m.kind == LayerKind::Guide));
         let hidden = !layer.visible || tl_now.hidden_by_folder(i);
@@ -844,7 +871,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
             LayerKind::Armature => (x0 + 7.0, x0 + 20.0, Icon::Bone),
             LayerKind::Normal => (x0 + 7.0, x0 + 20.0, Icon::Layer),
         };
-        if is_folder {
+        if has_children {
             icons::paint(&painter, Rect::from_center_size(chevron.center(), vec2(12.0, 12.0)), if open { Icon::ChevronDown } else { Icon::ChevronRight }, T.text_dim);
         }
         type_icon(icon_x, icon);
@@ -858,10 +885,12 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
         // The camera has no artwork to outline or onion-skin: its row has the eye (camera on or
         // off) and lock. A folder has no frames to onion-skin.
         let is_camera = layer.kind == LayerKind::Camera;
-        let supports_fx = matches!(layer.kind, LayerKind::Normal | LayerKind::Armature | LayerKind::Folder);
+        let supports_fx = matches!(layer.kind, LayerKind::Normal | LayerKind::Folder);
+        let rig_t_pose = layer.kind == LayerKind::Armature && layer.is_layer_rig();
+        let t_pose_t = rig_t_pose.then(|| toggle(3.0));
         let motion_t = supports_fx.then(|| toggle(3.0));
         let fx_t = supports_fx.then(|| toggle(4.0));
-        let next = if supports_fx { 5.0 } else { 3.0 };
+        let next = if supports_fx { 5.0 } else if rig_t_pose { 4.0 } else { 3.0 };
         let onion_t = (!is_camera && !is_folder).then(|| toggle(next));
         // Optional controls follow one another without overlapping.
         let next = next + f32::from(u8::from(onion_t.is_some()));
@@ -869,7 +898,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
         let next = next + f32::from(u8::from(speaker.is_some()));
         let attach_t = (tl_now.camera_layer().is_some() && app.s.editing.is_empty() && crate::layer_depth::has_depth(layer.kind)).then(|| toggle(next));
         let hover = ui.input(|inp| inp.pointer.hover_pos());
-        for r in [eye, lock, outl].into_iter().take(if is_camera { 2 } else { 3 }).chain(motion_t).chain(fx_t).chain(onion_t).chain(speaker).chain(attach_t) {
+        for r in [eye, lock, outl].into_iter().take(if is_camera { 2 } else { 3 }).chain(motion_t).chain(fx_t).chain(t_pose_t).chain(onion_t).chain(speaker).chain(attach_t) {
             if hover.is_some_and(|h| r.contains(h)) {
                 painter.rect_filled(r, T.rc(), T.hover);
             }
@@ -888,6 +917,9 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
         }
         if let Some(rect) = fx_t {
             painter.text(rect.center(), Align2::CENTER_CENTER, "FX", font(Type::DataSmall), if layer.fx_stack.iter().any(|fx| fx.enabled) { T.accent_text } else { c_off });
+        }
+        if let Some(rect) = t_pose_t {
+            icons::paint(&painter, glyph(rect), Icon::Puppet, if layer.layer_rig.as_ref().is_some_and(|r| r.0.t_pose) { T.accent_text } else { c_off });
         }
         if let Some(sp) = speaker {
             icons::paint(&painter, glyph(sp), if layer.muted { Icon::SoundOff } else { Icon::Sound }, if layer.muted { T.accent_text } else { c_off });
@@ -917,7 +949,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
         }
         let name_end = match parent_col {
             Some(col) => col.left - 2.0,
-            None => attach_t.or(speaker).or(onion_t).or(fx_t).or(motion_t).unwrap_or(eye).left() - 4.0,
+            None => attach_t.or(speaker).or(onion_t).or(t_pose_t).or(fx_t).or(motion_t).unwrap_or(eye).left() - 4.0,
         };
         let name_rect = Rect::from_min_max(left.left_top(), pos2(name_end.max(left.left() + 8.0), left.bottom()));
         // The name stops before the row's toggles, with an ellipsis when it is longer than the
@@ -933,7 +965,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
         }
         if let Some(col) = parent_col {
             // The name gives way to the column: what is under it is painted over.
-            let until = attach_t.or(speaker).or(onion_t).or(fx_t).or(motion_t).unwrap_or(eye).left() - 1.0;
+            let until = attach_t.or(speaker).or(onion_t).or(t_pose_t).or(fx_t).or(motion_t).unwrap_or(eye).left() - 1.0;
             painter.rect_filled(Rect::from_min_max(pos2(col.left - 2.0, left.top()), pos2(until.max(col.right), left.bottom())), 0.0, if is_picked { T.accent_dim } else if r % 2 == 0 { T.panel } else { T.panel_alt });
             parent_dots.extend(crate::parenting::row(app, ui, &tl_now, layer, col, left.center().y, tg));
         }
@@ -957,7 +989,8 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
             LayerKind::Mask => tr!("{name} · mask layer", name = name),
             LayerKind::Guide => tr!("{name} · guide layer", name = name),
             LayerKind::Camera => tr!("{name} · camera layer", name = name),
-            LayerKind::Armature => tr!("{name} · armature layer", name = name),
+            LayerKind::Armature if layer.is_layer_rig() => tr!("{name} · layer rig", name = name),
+            LayerKind::Armature => tr!("{name} · legacy armature", name = name),
             LayerKind::Normal if masked => tr!("{name} · masked layer", name = name),
             LayerKind::Normal => tr!("{name} · layer", name = name),
         };
@@ -987,6 +1020,14 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
             let rr = if salt == "outline" { rr.on_hover_text(tr!("View as outlines in the layer's colour (on the stage only)")) } else { rr };
             if rr.clicked() {
                 app.run(id, json!({"layer": layer.id.0}));
+            }
+        }
+        if let Some(rect) = t_pose_t {
+            let enabled = layer.layer_rig.as_ref().is_some_and(|r| r.0.t_pose);
+            let rr = ui.interact(rect, ui.scope_id().with(("tpose", layer.id.0)), Sense::click());
+            a11y::control(ui, &rr, Role::CheckBox, &tr!("T-pose: {name}", name = name), Some(enabled));
+            if rr.on_hover_text(tr!("Edit the authored skeleton and geometry in rest pose; ignore animation until T-pose is turned off")).clicked() {
+                app.run("bone.t_pose", json!({"layer":layer.id.0,"enabled":!enabled}));
             }
         }
         if let Some(rect) = motion_t {
@@ -1081,7 +1122,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         // The folder chevron opens and closes the folder (on top of the name's click target).
-        if is_folder {
+        if has_children {
             let cr = ui.interact(chevron, ui.scope_id().with(("fold", layer.id.0)), Sense::click());
             a11y::control(ui, &cr, Role::DisclosureTriangle, &tr!("Open {name}", name = layer.name), Some(open));
             if cr.on_hover_text(if open { tr!("Close folder") } else { tr!("Open folder") }).clicked() && !app.tl_collapsed.remove(&layer.id) {
@@ -1156,7 +1197,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
                 crate::layer_props::open(app, Some(layer.id));
                 ui.close();
             }
-            if ui.button(tr!("Edit Layer FX…")).clicked() {
+            if supports_fx && ui.button(tr!("Edit Layer FX…")).clicked() {
                 app.run("layer.select", json!({"layer": layer.id.0}));
                 crate::fx_panel::open(app);
                 ui.close();
@@ -1231,7 +1272,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
             let next_adjacent = layer.keyframes.get(ki + 1).is_some_and(|n| n.start == k.end());
             let motion = k.motion.as_ref();
             let tweened = k.tween.is_some() && next_adjacent && motion.is_none();
-            let empty = k.elements.is_empty();
+            let empty = keyframe_blank(k);
             let fill = if motion.is_some() {
                 T.tween_motion
             } else if tweened {
@@ -1270,7 +1311,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
                 let end = pos2(x1 - cell_w * 0.5 - 4.0, kc.y);
                 cp.line_segment([kc + vec2(5.0, 0.0), end], Stroke::new(1.5, T.tween_line));
                 cp.add(egui::Shape::convex_polygon(vec![end + vec2(0.0, -3.5), end + vec2(5.0, 0.0), end + vec2(0.0, 3.5)], T.tween_line, Stroke::NONE));
-            } else if k.tween.is_some() && motion.is_none() && !next_adjacent && k.duration > 1 {
+            } else if k.tween.is_some() && motion.is_none() && !next_adjacent && k.duration > 1 && layer.kind != LayerKind::Armature {
                 // broken tween: dashed line
                 let mut x = kc.x + 6.0;
                 while x < x1 - 6.0 {
@@ -2020,10 +2061,14 @@ pub const MAX_SPAN_NODES: usize = 1_000;
 
 /// What a span is, as a screen reader hears it: "Frames 1–24: keyframe · motion tween · label
 /// “walk”". `next_adjacent`: the next keyframe starts where this one ends (a tween reaches it).
+fn keyframe_blank(k: &anicraft_engine::doc::Keyframe) -> bool {
+    k.elements.is_empty() && k.native_ids.is_empty() && k.pose.is_empty()
+}
+
 pub fn span_text(k: &anicraft_engine::doc::Keyframe, next_adjacent: bool) -> String {
     let (a, b) = (k.start + 1, k.end());
     let frames = if k.duration <= 1 { tr!("Frame {a}", a = a) } else { tr!("Frames {a}–{b}", a = a, b = b) };
-    let mut parts: Vec<String> = vec![if k.elements.is_empty() { tr!("blank keyframe").to_string() } else { tr!("keyframe").to_string() }];
+    let mut parts: Vec<String> = vec![if keyframe_blank(k) { tr!("blank keyframe").to_string() } else { tr!("keyframe").to_string() }];
     if k.motion.is_some() {
         parts.push(tr!("motion tween").to_string());
     } else if let Some(t) = &k.tween {
@@ -2833,5 +2878,20 @@ mod tests {
         assert_eq!(app.s.frame, 3);
         click(&ctx, &mut app, pos2(x(12), y), Modifiers::NONE);
         assert_eq!(app.s.frame, 7);
+    }
+}
+
+#[cfg(test)]
+mod rig_key_presentation_tests {
+    use super::*;
+
+    #[test]
+    fn a_pose_only_armature_key_is_not_reported_as_blank() {
+        let mut key = anicraft_engine::doc::Keyframe::new(0, 12);
+        key.pose.set(anicraft_engine::doc::armature::BoneId(23), 0.0);
+        assert!(!key.pose.is_empty());
+        assert!(!keyframe_blank(&key), "Timeline must paint the authored pose key with a filled marker");
+        let description = span_text(&key, false);
+        assert!(!description.contains("blank keyframe"), "pose keys must be real Timeline keys: {description}");
     }
 }

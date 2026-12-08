@@ -159,7 +159,7 @@ pub fn render_frame_with_background(doc: &Document, frame: u32, scale: f32, back
 /// Render once and report whether any display list used by the frame exhausted
 /// its evaluation budget. Temporal samples contribute to the same flag.
 pub fn render_frame_with_background_noting(doc: &Document, frame: u32, scale: f32, background: Option<Rgba>) -> Result<(Pixmap, bool), RenderError> {
-    let (scene, _) = doc.locate(frame);
+    let (scene, local) = doc.locate(frame);
     let mut view = View::stage(doc, scale);
     view.background = background;
     if doc.timeline(scene).layers.iter().any(|layer| layer.visible && layer.motion_blur.valid() && layer.motion_blur.enabled && layer.motion_blur.shutter > 0.0 && matches!(layer.kind, LayerKind::Normal | LayerKind::Armature | LayerKind::Folder)) {
@@ -173,7 +173,7 @@ pub fn render_frame_with_background_noting(doc: &Document, frame: u32, scale: f3
     let (pixels, _) = if fx_layers.is_empty() {
         render(&display, &view)?
     } else {
-        render_with_layer_fx(doc, scene, frame as i32, &display, &view, &fx_layers)?
+        render_with_layer_fx(doc, scene, FxClock::new(frame as i32, f64::from(local)), &display, &view, &fx_layers)?
     };
     Ok((pixels, left_out))
 }
@@ -727,7 +727,8 @@ fn composecraft_convert_premul(pixel: Premul, transfer: fn(f32) -> f32) -> Premu
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn render_composecraft_fx(pm: &mut Pixmap, doc: Option<&Document>, view: Option<&View>, script: &Value, frame: i32) -> Result<(), String> {
+fn render_composecraft_fx(pm: &mut Pixmap, doc: Option<&Document>, view: Option<&View>, script: &Value, clock: FxClock, fields: Option<&Value>, fx_instance: Option<u64>) -> Result<(), String> {
+    let context = composecraft_context(clock, doc, fields)?;
     let stage = match (doc, view) {
         (Some(document), Some(render_view)) => composecraft_stage_bounds(pm, document, render_view)?.map(|(x0, y0, x1, y1, inverse)| (x0, y0, x1, y1, Some((inverse, document.stage.width as f32, document.stage.height as f32)))),
         _ => Some((0, 0, pm.width, pm.height, None)),
@@ -737,9 +738,23 @@ fn render_composecraft_fx(pm: &mut Pixmap, doc: Option<&Document>, view: Option<
     let height = y1 - y0;
     let _trace = lifecycle_trace::span("fx.embedded.total");
     let input = composecraft_stage_input(pm, x0, y0, x1, y1, stage_mask, composecraft_runtime::srgb_premul_to_linear);
+    // Source geometry is an immutable, typed frame snapshot; the FX graph never owns it.
+    // Render with both channels when routes are enabled, otherwise preserve the old API.
+    let native_curves = match (doc, fx_instance) {
+        (Some(document), Some(instance)) => {
+            let target = document.timelines().flat_map(|timeline| timeline.layers.iter()).find(|layer| {
+                layer.fx_stack.iter().any(|fx| fx.instance_id == instance && fx.package == anicraft_doc::COMPOSECRAFT_FX_PACKAGE)
+            });
+            match target {
+                Some(layer) => document.fx_curve_files(layer.id, instance, (clock.scene_position + 1.0) as f32)?,
+                None => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    };
     let result = {
         let _trace = lifecycle_trace::span("fx.embedded.runtime");
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| composecraft_runtime::render_with_metadata(script, width, height, frame.saturating_add(1), &input)))
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| composecraft_runtime::render_with_native_curves_and_context(script, width, height, clock.render_frame.saturating_add(1), &context, &input, &native_curves)))
             .map_err(|_| "embedded composition renderer panicked".to_owned())??
     };
     if result.pixels.len() != input.len() { return Err(format!("output samples={} expected={}", result.pixels.len(), input.len())); }
@@ -760,21 +775,46 @@ fn render_composecraft_fx(pm: &mut Pixmap, doc: Option<&Document>, view: Option<
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) fn apply_layer_fx_to_pixmap(pm: &mut Pixmap, doc: Option<&Document>, fx_stack: &[LayerFx], stage_to_pixel: f32, frame: i32) -> Result<(), RenderError> {
-    apply_layer_fx_to_pixmap_in_view(pm, doc, fx_stack, stage_to_pixel, frame, None)
+/// Absolute frame for the legacy Reader/OFX path, plus the evaluated local
+/// scene position (zero-based, potentially fractional).
+#[derive(Clone, Copy)]
+pub(crate) struct FxClock {
+    render_frame: i32,
+    scene_position: f64,
+}
+impl FxClock {
+    pub(crate) fn new(render_frame: i32, scene_position: f64) -> Self {
+        Self { render_frame, scene_position }
+    }
 }
 
-pub(crate) fn apply_layer_fx_to_pixmap_in_view(pm: &mut Pixmap, doc: Option<&Document>, fx_stack: &[LayerFx], stage_to_pixel: f32, frame: i32, view: Option<&View>) -> Result<(), RenderError> {
+#[cfg(not(target_arch = "wasm32"))]
+fn composecraft_context(clock: FxClock, _doc: Option<&Document>, fields: Option<&Value>) -> Result<composecraft_runtime::ContextNode, String> {
+    let empty = serde_json::json!({});
+    let fields = fields.unwrap_or(&empty);
+    anicraft_doc::validate_composecraft_context(fields)?;
+    // Both Context coordinates use the one-based scene timeline.
+    let frame = (clock.scene_position.floor() as i32).saturating_add(1);
+    composecraft_runtime::ContextNode::from_json(frame, clock.scene_position + 1.0, fields)
+}
+
+#[cfg(test)]
+pub(crate) fn apply_layer_fx_to_pixmap(pm: &mut Pixmap, doc: Option<&Document>, fx_stack: &[LayerFx], stage_to_pixel: f32, frame: i32) -> Result<(), RenderError> {
+    apply_layer_fx_to_pixmap_in_view(pm, doc, fx_stack, stage_to_pixel, FxClock::new(frame, f64::from(frame)), None)
+}
+
+pub(crate) fn apply_layer_fx_to_pixmap_in_view(pm: &mut Pixmap, doc: Option<&Document>, fx_stack: &[LayerFx], stage_to_pixel: f32, clock: FxClock, view: Option<&View>) -> Result<(), RenderError> {
+    #[cfg(target_arch = "wasm32")]
+    let _ = (clock.render_frame, clock.scene_position);
     let scale = if stage_to_pixel.is_finite() && stage_to_pixel > 0.0 { stage_to_pixel } else { 1.0 };
     for fx in fx_stack.iter().filter(|fx| fx.enabled) {
         match fx.package.as_str() {
             anicraft_doc::COMPOSECRAFT_FX_PACKAGE => {
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    let context = format!("FX #{} frame={} input={}x{}", fx.instance_id, frame, pm.width, pm.height);
+                    let context = format!("FX #{} frame={} input={}x{}", fx.instance_id, clock.render_frame, pm.width, pm.height);
                     let result = fx.parameters.get("script").ok_or_else(|| "missing composition script".to_owned())
-                        .and_then(|script| render_composecraft_fx(pm, doc, view, script, frame));
+                        .and_then(|script| render_composecraft_fx(pm, doc, view, script, clock, fx.parameters.get(anicraft_doc::COMPOSECRAFT_CONTEXT_PARAM), Some(fx.instance_id)));
                     if let Err(message) = result {
                         let message = format!("{context}: {message}");
                         report_composecraft_error(message.clone());
@@ -821,12 +861,12 @@ pub(crate) fn apply_layer_fx_to_pixmap_in_view(pm: &mut Pixmap, doc: Option<&Doc
 /// Used by the CPU Stage and by GPU fallback; custom WGSL packages need the GPU path.
 /// The caller keeps preview bypass and onion/on-stage editing choices in control.
 pub fn render_stage_with_layer_fx(doc: &Document, frame: u32, display: &DisplayList, view: &View) -> Result<(Pixmap, RenderStats), RenderError> {
-    let (scene, _) = doc.locate(frame);
+    let (scene, local) = doc.locate(frame);
     let fx_layers = active_layer_fx(doc, scene);
     if fx_layers.is_empty() {
         render(display, view)
     } else {
-        render_with_layer_fx(doc, scene, frame as i32, display, view, &fx_layers)
+        render_with_layer_fx(doc, scene, FxClock::new(frame as i32, f64::from(local)), display, view, &fx_layers)
     }
 }
 
@@ -844,7 +884,7 @@ pub(crate) fn parent_folder(timeline: &anicraft_doc::Timeline, mut parent: Optio
 
 /// Render a folder's children into a single transparent surface before applying
 /// folder FX. Effects on each child execute first and keep their authored order.
-fn render_layer_fx_composite(doc: &Document, scene: usize, frame: i32, display: &DisplayList, view: &View, fx_layers: &[(LayerId, Vec<LayerFx>)]) -> Result<(Pixmap, RenderStats), RenderError> {
+fn render_layer_fx_composite(doc: &Document, scene: usize, clock: FxClock, display: &DisplayList, view: &View, fx_layers: &[(LayerId, Vec<LayerFx>)]) -> Result<(Pixmap, RenderStats), RenderError> {
     let mut out = Pixmap::new(view.width, view.height)?;
     if let Some(bg) = view.background { out.fill(bg); }
     let mut stats = RenderStats::default();
@@ -858,7 +898,7 @@ fn render_layer_fx_composite(doc: &Document, scene: usize, frame: i32, display: 
         let group = if layer.kind == LayerKind::Folder {
             let Some(mut surface) = folders.remove(&layer.id) else { continue; };
             if let Some(fx) = layer_map.get(&layer.id) {
-                apply_layer_fx_to_pixmap_in_view(&mut surface, Some(doc), fx, view.transform.mean_scale(), frame, Some(view))?;
+                apply_layer_fx_to_pixmap_in_view(&mut surface, Some(doc), fx, view.transform.mean_scale(), clock, Some(view))?;
             }
             surface
         } else if matches!(layer.kind, LayerKind::Normal | LayerKind::Armature) {
@@ -866,7 +906,7 @@ fn render_layer_fx_composite(doc: &Document, scene: usize, frame: i32, display: 
             if subset.items.is_empty() { continue; }
             let (mut surface, st) = render(&subset, &transparent)?;
             if let Some(fx) = layer_map.get(&layer.id) {
-                apply_layer_fx_to_pixmap_in_view(&mut surface, Some(doc), fx, view.transform.mean_scale(), frame, Some(view))?;
+                apply_layer_fx_to_pixmap_in_view(&mut surface, Some(doc), fx, view.transform.mean_scale(), clock, Some(view))?;
             }
             stats.items += st.items;
             stats.drawn += st.drawn;
@@ -888,21 +928,21 @@ fn render_layer_fx_composite(doc: &Document, scene: usize, frame: i32, display: 
     Ok((out, stats))
 }
 
-pub(crate) fn render_with_layer_fx(doc: &Document, scene: usize, frame: i32, display: &DisplayList, view: &View, fx_layers: &[(LayerId, Vec<LayerFx>)]) -> Result<(Pixmap, RenderStats), RenderError> {
+pub(crate) fn render_with_layer_fx(doc: &Document, scene: usize, clock: FxClock, display: &DisplayList, view: &View, fx_layers: &[(LayerId, Vec<LayerFx>)]) -> Result<(Pixmap, RenderStats), RenderError> {
     // One shared gutter encloses the entire hierarchy, including any folder
     // effects. Cropping happens AFTER the topmost folder has been filtered.
     let scale = view.transform.mean_scale();
     let reach: u32 = fx_layers.iter().fold(0u32, |acc, (_, fx)| acc.saturating_add(fx_reach(fx, scale))).min(4096);
     let (w, h) = (u64::from(view.width), u64::from(view.height));
     let pad = if (w + 2 * u64::from(reach)) * (h + 2 * u64::from(reach)) <= MAX_PIXELS { reach } else { 0 };
-    if pad == 0 { return render_layer_fx_composite(doc, scene, frame, display, view, fx_layers); }
+    if pad == 0 { return render_layer_fx_composite(doc, scene, clock, display, view, fx_layers); }
     let padded = View {
         transform: Affine::translate(pad as f32, pad as f32).mul(&view.transform),
         width: view.width + 2 * pad,
         height: view.height + 2 * pad,
         background: view.background,
     };
-    let (full, stats) = render_layer_fx_composite(doc, scene, frame, display, &padded, fx_layers)?;
+    let (full, stats) = render_layer_fx_composite(doc, scene, clock, display, &padded, fx_layers)?;
     let mut cropped = Pixmap::new(view.width, view.height)?;
     let source_width = padded.width as usize;
     let dest_width = view.width as usize;
@@ -2456,6 +2496,26 @@ mod layer_fx_cpu_tests {
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
+    fn composecraft_context_uses_local_scene_time_without_changing_reader_frame() {
+        let mut doc = Document::default();
+        doc.stage.fps = 25.0;
+        let a = FxClock::new(120, 2.25);
+        let b = FxClock::new(120, 2.75);
+        let fields = serde_json::json!({"amount": 0.5, "flag": true});
+        let first = composecraft_context(a, Some(&doc), Some(&fields)).unwrap();
+        let second = composecraft_context(b, Some(&doc), None).unwrap();
+        assert_eq!(first.frame(), 3);
+        assert_eq!(second.frame(), 3);
+        assert!((first.time() - 3.25).abs() < 1e-12);
+        assert!((second.time() - 3.75).abs() < 1e-12);
+        assert_eq!(first.get("amount"), Some(serde_json::json!(0.5)));
+        assert_eq!(second.get("amount"), None);
+        assert_eq!(a.render_frame, b.render_frame);
+        assert!(composecraft_context(a, Some(&doc), Some(&serde_json::json!({"time": 99}))).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
     fn composecraft_effect_is_clipped_to_stage_without_changing_the_pasteboard() {
         let mut doc = Document::default();
         doc.stage.width = 2;
@@ -2469,7 +2529,7 @@ mod layer_fx_cpu_tests {
         let fx = LayerFx { instance_id: 992, package: anicraft_doc::COMPOSECRAFT_FX_PACKAGE.into(), enabled: true, parameters: BTreeMap::from([("script".into(), script)]) };
         let mut image = Pixmap { width: 4, height: 2, data: vec![[0.2, 0.3, 0.4, 1.0]; 8] };
         let view = View { transform: Affine::translate(1.0, 0.0), width: 4, height: 2, background: None };
-        apply_layer_fx_to_pixmap_in_view(&mut image, Some(&doc), &[fx], 1.0, 1, Some(&view)).unwrap();
+        apply_layer_fx_to_pixmap_in_view(&mut image, Some(&doc), &[fx], 1.0, FxClock::new(1, 1.0), Some(&view)).unwrap();
         assert_eq!(image.data[0], [0.2, 0.3, 0.4, 1.0]);
         assert_eq!(image.data[3], [0.2, 0.3, 0.4, 1.0]);
         let middle = image.data[1];
@@ -2500,7 +2560,7 @@ mod layer_fx_cpu_tests {
         prepared.graph.connect(boundaries.reader, invert, 0).unwrap();
         prepared.graph.connect(invert, boundaries.writer, 0).unwrap();
         script["graph"] = serde_json::to_value(prepared.graph).unwrap();
-        render_composecraft_fx(&mut image, Some(&doc), Some(&view), &script, 1).unwrap();
+        render_composecraft_fx(&mut image, Some(&doc), Some(&view), &script, FxClock::new(1, 1.0), None, None).unwrap();
         assert_eq!(image.pixel(2, 1), Some([0.9, 0.1, 0.1, 1.0]));
         let inside = image.pixel(4, 2).unwrap();
         for (actual, expected) in inside[..3].iter().zip([0.49842659, 0.99558118, 0.99558118]) { assert!((*actual - expected).abs() < 1e-5); }
@@ -2522,7 +2582,7 @@ mod layer_fx_cpu_tests {
         }, "smaller source").unwrap();
         prepared.graph.connect(small, boundaries.writer, 0).unwrap();
         script["graph"] = serde_json::to_value(prepared.graph).unwrap();
-        render_composecraft_fx(&mut image, None, None, &script, 1).unwrap();
+        render_composecraft_fx(&mut image, None, None, &script, FxClock::new(1, 1.0), None, None).unwrap();
         assert_eq!((image.width, image.height), (4, 2));
         for y in 0..2usize {
             for x in 0..4usize {
@@ -2547,7 +2607,7 @@ mod layer_fx_cpu_tests {
         prepared.graph.connect(bounds.reader, crop, 0).unwrap();
         prepared.graph.connect(crop, bounds.writer, 0).unwrap();
         script["graph"] = serde_json::to_value(&prepared.graph).unwrap();
-        render_composecraft_fx(&mut image, None, None, &script, 1).unwrap();
+        render_composecraft_fx(&mut image, None, None, &script, FxClock::new(1, 1.0), None, None).unwrap();
         assert_eq!((image.width, image.height), (4, 3));
         for y in 0..3 {
             for x in 0..4 {
@@ -2568,7 +2628,7 @@ mod layer_fx_cpu_tests {
         prepared.graph.connect(invert, boundaries.writer, 0).unwrap();
         script["graph"] = serde_json::to_value(prepared.graph).unwrap();
         let mut image = Pixmap { width: 3, height: 1, data: vec![[0.2, 0.3, 0.4, 1.0], [0.1, 0.15, 0.2, 0.5], [0.0; 4]] };
-        render_composecraft_fx(&mut image, None, None, &script, 1).unwrap();
+        render_composecraft_fx(&mut image, None, None, &script, FxClock::new(1, 1.0), None, None).unwrap();
         let expected = [0.98530468, 0.96708974, 0.93915606, 1.0];
         for (actual, reference) in image.data[0].iter().zip(expected) { assert!((*actual - reference).abs() < 1e-5); }
         for (actual, reference) in image.data[1].iter().zip(expected.map(|channel| channel * 0.5)) { assert!((*actual - reference).abs() < 1e-5); }
@@ -2595,7 +2655,7 @@ mod layer_fx_cpu_tests {
         prepared.graph.connect(bounds.reader, crop, 0).unwrap();
         prepared.graph.connect(crop, bounds.writer, 0).unwrap();
         script["graph"] = serde_json::to_value(prepared.graph).unwrap();
-        render_composecraft_fx(&mut image, None, None, &script, 0).unwrap();
+        render_composecraft_fx(&mut image, None, None, &script, FxClock::new(0, 0.0), None, None).unwrap();
         for y in 0..height {
             for x in 0..width {
                 let index = (y * width + x) as usize;
@@ -2636,6 +2696,13 @@ mod layer_fx_cpu_tests {
         });
         let filtered = render_frame(&doc, 5, 1.0).expect("ComposeCraft identity graph");
         assert_eq!(filtered.to_rgba8(), base.to_rgba8(), "a newly assigned identity FX must preserve displayed pixels");
+        let fx = &mut doc.timeline_mut(0).layer_mut(LayerId(18)).expect("artwork layer").fx_stack[0];
+        fx.parameters.insert(anicraft_doc::COMPOSECRAFT_CONTEXT_PARAM.into(), serde_json::json!({"strength": 0.8, "shot": "S1"}));
+        let with_context = render_frame(&doc, 5, 1.0).expect("identity with context");
+        assert_eq!(with_context.to_rgba8(), base.to_rgba8());
+        let fx = &mut doc.timeline_mut(0).layer_mut(LayerId(18)).expect("artwork layer").fx_stack[0];
+        fx.parameters.insert(anicraft_doc::COMPOSECRAFT_CONTEXT_PARAM.into(), serde_json::json!({"frame": 3}));
+        assert!(matches!(render_frame(&doc, 5, 1.0), Err(RenderError::Composition(_))));
     }
 
     #[test]

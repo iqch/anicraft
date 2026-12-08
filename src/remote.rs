@@ -1,6 +1,6 @@
-//! Remote control (ADR 0104, `docs/control-protocol.md`): `anicraft --mcp-control <port>` opens a
-//! control port on this computer, and an assistant (through `anicraft-cli mcp --bridge`) edits
-//! the open document live. The port, its threads and the tools are `anicraft_cli::control`'s;
+//! Remote control (ADR 0104, `docs/control-protocol.md`): `anicraft --control <port>` opens a
+//! standard MCP Streamable HTTP endpoint inside the open GUI. VectorCraft connects directly
+//! with its native MCP client, without spawning a CLI. The socket and tools are in `anicraft_cli::control`;
 //! this module runs each call on the window's session at the start of a frame, writes the
 //! run's token to `control.json` in the settings folder, and removes it on exit.
 //!
@@ -12,7 +12,7 @@ use crate::app::{App, Drag};
 use crate::platform;
 use anicraft_cli::{control, mcp};
 use anicraft_engine::Session;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -31,7 +31,9 @@ pub struct Remote {
 pub fn start(app: &mut App, ctx: &egui::Context, port: u16) {
     // In the settings folder, which a portable install keeps beside the program (ADR 0094):
     // nothing is written outside it.
-    start_at(app, ctx, port, platform::config_dir().map(|d| d.join(control::CONTROL_FILE)));
+    let file = std::env::var_os(control::FILE_ENV).filter(|v| !v.is_empty()).map(PathBuf::from)
+        .or_else(|| platform::config_dir().map(|d| d.join(control::CONTROL_FILE)));
+    start_at(app, ctx, port, file);
 }
 
 /// [`start`], with where `control.json` goes.
@@ -56,7 +58,7 @@ fn start_at(app: &mut App, ctx: &egui::Context, port: u16, file: Option<PathBuf>
         platform::write_private_file(path, contents.to_json().to_string().as_bytes())
     });
     if let Some(Err(e)) = &written {
-        // The port works with ANICRAFT_CONTROL_TOKEN; without the file a bridge can't find it.
+        // The socket works with ANICRAFT_CONTROL_TOKEN; without the file an app cannot discover it.
         app.status_err(tr!("Remote control is on, but its token could not be saved ({reason}); set ANICRAFT_CONTROL_TOKEN for the assistant.", reason = e));
     }
     let file = if matches!(written, Some(Ok(()))) { file } else { None };
@@ -118,13 +120,25 @@ pub fn finish(app: &mut App) {
 struct Live<'a>(&'a mut App);
 
 impl mcp::Host for Live<'_> {
+    fn object_call(&mut self,operation:&str,params:&Value)->Result<Value,String> {
+        crate::object_service::call(self.0,operation,params).map_err(|e|e.to_string())
+    }
     fn session(&self) -> &Session {
         &self.0.s
     }
+    fn control_port(&self) -> Option<u16> { port(self.0) }
+    fn runtime_info(&self) -> Value {
+        #[cfg(feature = "python")]
+        { return json!({"enabled":true,"details":crate::python::info()}); }
+        #[cfg(not(feature = "python"))]
+        { serde_json::json!({"enabled":false}) }
+    }
     fn execute(&mut self, id: &str, params: &Value) -> Result<Value, String> {
+        if id=="object_api.set_properties" && params.get("document").is_some_and(|v|v.as_u64()!=Some(self.0.tabs.active_id())) {return Err("Wrong active document; use anicraft_object_edit for addressed edits".into());}
         let selected = self.0.s.selection.len();
         let revision = self.0.s.revision;
         let v = self.0.s.execute(id, params).map_err(|e| e.to_string())?;
+        if crate::tabs::opens_document(id) {crate::tabs::api_replaced_active(self.0);}
         // An edit to the document behind the start screen: show the document, so the person
         // sees it land (ADR 0059's start screen otherwise covers the workspace).
         if self.0.s.revision != revision {
@@ -143,7 +157,7 @@ mod tests {
     use std::path::PathBuf;
 
     /// The whole path an assistant's edit takes: the port opens and writes its token file, a
-    /// bridge finds the token there and runs a command, the frame loop makes the edit on the
+    /// MCP client finds the token there and runs a command, the frame loop makes the edit on the
     /// window's document, and closing removes the file and frees the port.
     #[test]
     fn an_edit_through_the_port_lands_in_the_window_and_closing_cleans_up() {
@@ -202,7 +216,7 @@ mod tests {
     }
 
     /// The CLI finds `control.json` with its own copy of the settings-folder rule (it can't use
-    /// the shell); they must agree, or the bridge looks in the wrong place.
+    /// the shell); they must agree, or optional CLI tooling looks in the wrong place.
     #[test]
     fn the_bridge_looks_for_the_token_in_the_settings_folder() {
         assert_eq!(anicraft_cli::control::settings_dir(), platform::config_dir());
@@ -210,7 +224,17 @@ mod tests {
     }
 }
 
-/// Legacy VectorCraft API menu; the authenticated MCP endpoint remains independent.
+/// One status indicator for the authenticated MCP endpoint, never a second server.
 pub(crate) fn button(app: &mut App, ui: &mut egui::Ui) {
-    crate::legacy_remote::button(app, ui);
+    let label = port(app).map_or_else(|| tr!("MCP off").to_owned(), |p| tr!("MCP :{port}", port=p));
+    ui.menu_button(label, |ui| {
+        if let Some(port) = port(app) {
+            ui.label(tr!("Authenticated MCP control · localhost"));
+            ui.label(format!("http://127.0.0.1:{port}/mcp"));
+            ui.label(tr!("Other Craft applications connect directly using MCP Streamable HTTP"));
+        } else {
+            ui.label(tr!("MCP control is off"));
+            ui.label(tr!("Set ANICRAFT_CONTROL_PORT or launch with --control PORT"));
+        }
+    });
 }

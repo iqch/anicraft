@@ -24,7 +24,7 @@ fn doc() -> Document {
             Arc::new(k)
         })
         .collect();
-    d.library.push(Arc::new(Symbol { id: sid, name: "Bar".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: vec![Arc::new(inner)] } }));
+    d.library.push(Arc::new(Symbol { usd: None,  id: sid, name: "Bar".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: vec![Arc::new(inner)] } }));
     let mut k = Keyframe::new(0, 40);
     k.elements.push(Arc::new(instance(50, sid, 100.0, 200.0)));
     Arc::make_mut(&mut d.timeline_mut(0).layers[0]).keyframes = vec![Arc::new(k)];

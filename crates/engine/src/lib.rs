@@ -23,6 +23,12 @@ pub mod cmds_erase;
 mod cmds_file;
 mod cmds_frames;
 mod cmds_group;
+mod cmds_native_nurbs;
+mod cmds_usd_hydra;
+mod cmds_native_nurbs_ext;
+mod native_namespace;
+mod cmds_puppet;
+mod cmds_native_routing;
 mod cmds_modify;
 #[cfg(test)]
 mod origin_tests;
@@ -32,6 +38,9 @@ mod cmds_motion;
 mod cmds_retime;
 mod cmds_hints;
 mod cmds_layer;
+mod cmds_object_api;
+pub mod object_api;
+pub mod fx_catalog;
 pub mod cmds_library;
 pub mod cmds_macro;
 pub mod cmds_paint;
@@ -170,6 +179,7 @@ pub fn commands() -> Vec<CommandSpec> {
     v.extend(cmds_recovery::specs());
     v.extend(cmds_timeline::specs());
     v.extend(cmds_layer::specs());
+    v.extend(cmds_object_api::specs());
     v.extend(cmds_camera::specs());
     v.extend(parenting::specs());
     v.extend(cmds_bone::specs());
@@ -185,9 +195,14 @@ pub fn commands() -> Vec<CommandSpec> {
     v.extend(onion::specs());
     v.extend(multi::specs());
     v.extend(cmds_draw::specs());
+    v.extend(cmds_usd_hydra::specs());
     v.extend(cmds_view::specs());
     v.extend(cmds_group::specs());
     v.extend(cmds_library::specs());
+    v.extend(cmds_native_nurbs::specs());
+    v.extend(cmds_native_nurbs_ext::specs());
+    v.extend(cmds_puppet::specs());
+    v.extend(cmds_native_routing::specs());
     v.extend(merge::specs());
     v.extend(cmds_modify::specs());
     v.extend(cmds_path::specs());
@@ -417,6 +432,8 @@ pub struct Session {
     pub selection: Selection,
     /// Bumped on every document change, undo and redo (UI invalidation).
     pub revision: u64,
+    /// Stable for this Session document; replaced by New/Open, never serialized.
+    pub object_document_id: u64,
     /// Identity of the current document content (equal ids ⇒ identical content).
     pub state: StateId,
     saved_state: Option<StateId>,
@@ -594,6 +611,7 @@ impl Session {
             layer,
             selection: Selection::default(),
             revision: 1,
+            object_document_id: state,
             state,
             saved_state: Some(state),
             path: None,
@@ -806,6 +824,33 @@ impl Session {
         self.history.budget_bytes = from.history.budget_bytes;
     }
 
+    /// Geometry on a skinned artwork layer is editable only in rest pose.
+    /// Check at the command boundary as well as on the stage, so Python and
+    /// automation cannot silently edit an animated deformation instead of its
+    /// authored source. Bone, timeline and layer commands remain independent.
+    fn guard_rest_geometry(&self, id: &str, params: &Value) -> Result<()> {
+        let geometry_command = id.starts_with("native.") || id.starts_with("draw.") ||
+            id.starts_with("raw.") || id.starts_with("element.") ||
+            id.starts_with("brush.") || id.starts_with("paint.") ||
+            matches!(id, "edit.delete" | "edit.duplicate" | "edit.paste" | "edit.cut" | "usd.create");
+        if !geometry_command { return Ok(()); }
+        let owner = params.get("native").and_then(Value::as_u64).and_then(|id| self.doc.native_object(id))
+            .and_then(|obj| match obj.owner { anicraft_doc::NativeOwner::Layer(id) => Some(id), anicraft_doc::NativeOwner::Symbol(_) => None });
+        let target = owner.or_else(|| params.get("layer").and_then(Value::as_u64).map(LayerId));
+        if target.is_none() && !self.editing.is_empty() { return Ok(()); }
+        let target = if id == "element.pick" {
+            params.get("x").and_then(Value::as_f64).zip(params.get("y").and_then(Value::as_f64))
+                .and_then(|(x,y)| self.hit_test(Vec2::new(x as f32,y as f32),3.0).map(|(layer,_)|layer)).or(target)
+        } else { target }.unwrap_or(self.layer);
+        let tl = self.timeline();
+        let Some(rig) = tl.bone_sublayer(target) else { return Ok(()); };
+        let locked = tl.layer(target).is_some_and(|l| l.locked || tl.locked_by_folder(target));
+        if locked || !rig.bone_data().is_some_and(|arm| arm.t_pose) {
+            return Err(EngineError::State("Geometry on a layer controlled by a skeleton is editable only in T-pose on an unlocked artwork layer".into()));
+        }
+        Ok(())
+    }
+
     /// Runs a command by id. Mutating commands are atomic: on error the document is restored.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
         let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.to_string()))?;
@@ -820,6 +865,7 @@ impl Session {
             return Err(EngineError::NeedsConfirmation(format!("{} {} (pass \"confirm\": true to proceed)", c.title, c.message)));
         }
         self.group_allows(&spec)?;
+        if spec.mutates || id == "element.pick" { self.guard_rest_geometry(id, params)?; }
         self.settle_cut(id, params);
         if !spec.mutates {
             let r = (spec.run)(self, params);
@@ -1216,7 +1262,10 @@ impl Session {
         // The timeline being edited: a symbol open in place picks in its own layers (ADR 0045).
         let tl = self.timeline();
         let dl = self.display_list();
-        let i = pick_index(&dl, p, slop, |_, it| tl.layer(it.layer).is_some_and(|layer| !layer.locked && !tl.locked_by_folder(layer.id)))?;
+        let i = pick_index(&dl, p, slop, |_, it| tl.layers.iter().position(|layer| layer.id == it.layer).is_some_and(|index| {
+            let layer = &tl.layers[index];
+            layer.visible && !tl.hidden_by_folder(index) && !layer.locked && !tl.locked_by_folder(layer.id)
+        }))?;
         dl.items.get(i).map(|it| (it.layer, it.element))
     }
 
@@ -1242,7 +1291,10 @@ impl Session {
         }
         let tl = self.timeline();
         let dl = anicraft_doc::evaluate_scene_camera(&self.doc, self.scene, self.frame);
-        let i = pick_index(&dl, p, slop, |_, it| tl.layer(it.layer).is_some_and(|layer| !layer.locked && !tl.locked_by_folder(layer.id)))?;
+        let i = pick_index(&dl, p, slop, |_, it| tl.layers.iter().position(|layer| layer.id == it.layer).is_some_and(|index| {
+            let layer = &tl.layers[index];
+            layer.visible && !tl.hidden_by_folder(index) && !layer.locked && !tl.locked_by_folder(layer.id)
+        }))?;
         dl.items.get(i).map(|it| (it.layer, it.element))
     }
 

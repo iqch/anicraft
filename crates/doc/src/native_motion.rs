@@ -1,0 +1,963 @@
+//! Frame-scoped native NURBS properties and bone-anchor evaluation.
+//!
+//! Keys reuse AniCraft's `PropertyKey` and `Easing`; no evaluated geometry is written to
+//! a document. Native curve/anchor IDs are the stable IDs from the CN.007 authoring file.
+use crate::{armature, motion::PropertyKey, Document, NativeNurbsObject, Timeline};
+use craft_nurbs::{CurveFile, NodeId, geom::Point};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
+
+const MAX_TRACKS: usize = 4096;
+const MAX_ANCHORS: usize = 256;
+const MAX_TRACK_KEYS: usize = 10_000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeChannel {
+    Opacity, X, Y, Visible,
+    TransformA, TransformB, TransformC, TransformD,
+    CurveOpacity, CurveVisible, Red, Green, Blue, Alpha,
+    ControlX, ControlY, ControlWeight, ControlRed, ControlGreen, ControlBlue, ControlAlpha,
+    DebrisBlend, DebrisScale, DebrisOffset,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeTarget {
+    Object,
+    Curve(u64),
+    /// Stable curve plus authored control index; topology changes with keyed controls must be resolved explicitly.
+    Control { curve: u64, index: u32 },
+    Debris(u64),
+}
+
+/// Frame 1 is the first authored frame in the owner's timeline (no seconds/FPS conversion).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeTrack {
+    pub target: NativeTarget,
+    pub channel: NativeChannel,
+    pub keys: Vec<PropertyKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeAnchor {
+    /// Stable authoring ID, not a per-frame generated control point.
+    pub id: u64,
+    pub curve: u64,
+    pub bone: armature::BoneId,
+    /// Local position of the main attachment anchor, *not* a binding of each CV.
+    pub position: [f64; 2],
+    /// A smooth, finite influence radius over authored controls around this anchor.
+    pub radius: f64,
+}
+
+impl NativeTrack {
+    pub fn validate(&self, geometry: &CurveFile) -> Result<(), String> {
+        if self.keys.is_empty() || self.keys.len() > MAX_TRACK_KEYS || self.keys[0].frame == 0 {
+            return Err("native track requires 1..=10000 keys, starting from frame >= 1".into());
+        }
+        if !self.keys.windows(2).all(|p| p[0].frame < p[1].frame) || !self.keys.iter().all(|k| k.value.is_finite()) {
+            return Err("native track keys must be strictly ordered and finite".into());
+        }
+        let valid_target = match self.target {
+            NativeTarget::Object => matches!(self.channel, NativeChannel::Opacity | NativeChannel::X | NativeChannel::Y | NativeChannel::Visible | NativeChannel::TransformA | NativeChannel::TransformB | NativeChannel::TransformC | NativeChannel::TransformD),
+            NativeTarget::Curve(id) => geometry.curve(NodeId(id)).is_some() && matches!(self.channel, NativeChannel::CurveOpacity | NativeChannel::CurveVisible | NativeChannel::Red | NativeChannel::Green | NativeChannel::Blue | NativeChannel::Alpha),
+            NativeTarget::Control { curve, index } => geometry.curve(NodeId(curve)).is_some_and(|r| (index as usize) < r.path.controls().len()) && matches!(self.channel, NativeChannel::ControlX | NativeChannel::ControlY | NativeChannel::ControlWeight | NativeChannel::ControlRed | NativeChannel::ControlGreen | NativeChannel::ControlBlue | NativeChannel::ControlAlpha),
+            NativeTarget::Debris(id) => geometry.debris.iter().any(|d| d.id.0 == id) && matches!(self.channel, NativeChannel::DebrisBlend | NativeChannel::DebrisScale | NativeChannel::DebrisOffset),
+        };
+        if !valid_target { return Err("native track refers to a missing or incompatible curve/Debris field".into()); }
+        for key in &self.keys {
+            let value = key.value;
+            let allowed = match self.channel {
+                NativeChannel::Opacity | NativeChannel::CurveOpacity | NativeChannel::Red | NativeChannel::Green | NativeChannel::Blue | NativeChannel::Alpha | NativeChannel::ControlRed | NativeChannel::ControlGreen | NativeChannel::ControlBlue | NativeChannel::ControlAlpha => (0.0..=1.0).contains(&value),
+                NativeChannel::Visible | NativeChannel::CurveVisible => value == 0.0 || value == 1.0,
+                NativeChannel::X | NativeChannel::Y | NativeChannel::ControlX | NativeChannel::ControlY | NativeChannel::DebrisOffset => value.abs() <= 1_000_000.0,
+                NativeChannel::TransformA | NativeChannel::TransformB | NativeChannel::TransformC | NativeChannel::TransformD => value.abs() <= 1_000_000.0,
+                NativeChannel::ControlWeight => (0.0001..=100_000.0).contains(&value),
+                NativeChannel::DebrisScale => (0.0..=1_000_000.0).contains(&value),
+                NativeChannel::DebrisBlend => (-1_000_000.0..=1_000_000.0).contains(&value),
+            };
+            if !allowed { return Err("native keyframe value is out of range".into()); }
+        }
+        Ok(())
+    }
+
+    /// Uses the same eased PropertyKey segments as the existing AniCraft motion editor.
+    pub fn at(&self, time: f32) -> Option<f32> {
+        let first = self.keys.first()?;
+        if !time.is_finite() || time < first.frame as f32 { return None; }
+        if time == first.frame as f32 { return Some(first.value); }
+        let last = self.keys.last()?;
+        if time >= last.frame as f32 { return Some(last.value); }
+        let right = self.keys.partition_point(|k| (k.frame as f32) <= time);
+        let left = self.keys.get(right.checked_sub(1)?)?;
+        let next = self.keys.get(right)?;
+        if matches!(self.channel, NativeChannel::Visible | NativeChannel::CurveVisible) { return Some(left.value); }
+        let width = (next.frame - left.frame).max(1) as f32;
+        let t = left.ease.apply(((time - left.frame as f32) / width).clamp(0.0, 1.0));
+        Some(left.value + (next.value - left.value) * t)
+    }
+}
+
+impl NativeNurbsObject {
+    pub fn validate_dynamic(&self, geometry: &CurveFile) -> Result<(), String> {
+        if self.tracks.len() > MAX_TRACKS || self.anchors.len() > MAX_ANCHORS || self.instance_overrides.len() > 1024 {
+            return Err("too many native tracks/anchors/instance overrides".into());
+        }
+        let validate_tracks = |tracks: &[NativeTrack]| -> Result<(), String> {
+            let mut channels = HashSet::new();
+            for track in tracks {
+                track.validate(geometry)?;
+                if !channels.insert((track.target, track.channel)) { return Err("duplicate native property track".into()); }
+            }
+            Ok(())
+        };
+        validate_tracks(&self.tracks)?;
+        for (instance, overrides) in &self.instance_overrides {
+            if *instance == 0 || overrides.len() > MAX_TRACKS { return Err("invalid native instance overrides".into()); }
+            validate_tracks(overrides)?;
+        }
+        let mut seen = HashSet::new();
+        for anchor in &self.anchors {
+            if anchor.id == 0 || anchor.bone.0 == 0 || !seen.insert(anchor.id) || geometry.curve(NodeId(anchor.curve)).is_none() ||
+                !anchor.position.iter().all(|v| v.is_finite() && v.abs() < 1_000_000.0) ||
+                !anchor.radius.is_finite() || !(0.01..=1_000_000.0).contains(&anchor.radius) {
+                return Err("invalid native bone anchor".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate authoring properties, then the particular symbol-instance override, without
+    /// duplicating the symbol's authored CurveFile or changing its stable IDs.
+    pub fn sampled(&self, time: f32, instance: Option<u64>) -> Result<(Self, CurveFile), String> {
+        let mut object = self.clone();
+        if !time.is_finite() || time < 1.0 { return Err("native frame must be finite and >= 1".into()); }
+        let mut file = self.typed_curve_file_at(time.floor() as u32)?;
+        self.validate_dynamic(&file)?;
+        for track in self.tracks.iter().chain(instance.and_then(|id| self.instance_overrides.get(&id)).into_iter().flatten()) {
+            let Some(value) = track.at(time) else { continue };
+            match track.target {
+                NativeTarget::Object => match track.channel {
+                    NativeChannel::Opacity => object.opacity = value,
+                    NativeChannel::Visible => object.visible = value >= 0.5,
+                    NativeChannel::X => object.transform.m[4] = value,
+                    NativeChannel::Y => object.transform.m[5] = value,
+                    NativeChannel::TransformA => object.transform.m[0] = value,
+                    NativeChannel::TransformB => object.transform.m[1] = value,
+                    NativeChannel::TransformC => object.transform.m[2] = value,
+                    NativeChannel::TransformD => object.transform.m[3] = value,
+                    _ => return Err("invalid object native property".into()),
+                },
+                NativeTarget::Curve(id) => {
+                    let curve = file.curves.iter_mut().find(|c| c.id == NodeId(id)).ok_or("missing native animated curve")?;
+                    match track.channel {
+                        NativeChannel::CurveOpacity => curve.curve.opacity = value,
+                        NativeChannel::CurveVisible => curve.curve.visible = value >= 0.5,
+                        NativeChannel::Red | NativeChannel::Green | NativeChannel::Blue | NativeChannel::Alpha => {
+                            let channel = match track.channel { NativeChannel::Red => 0, NativeChannel::Green => 1, NativeChannel::Blue => 2, _ => 3 };
+                            let controls: Vec<_> = curve.curve.path.controls().iter().copied().enumerate().collect();
+                            for (i, mut control) in controls {
+                                control.color[channel] = f64::from(value);
+                                curve.curve.path = curve.curve.path.set_control(i, control).map_err(|e| e.to_string())?;
+                            }
+                        },
+                        _ => return Err("invalid animated curve property".into()),
+                    }
+                }
+                NativeTarget::Control { curve, index } => {
+                    let rec = file.curves.iter_mut().find(|r| r.id == NodeId(curve)).ok_or("missing native animated curve")?;
+                    let mut control = *rec.curve.path.controls().get(index as usize).ok_or("missing animated control")?;
+                    match track.channel {
+                        NativeChannel::ControlX => control.position.x = f64::from(value),
+                        NativeChannel::ControlY => control.position.y = f64::from(value),
+                        NativeChannel::ControlWeight => control.weight = f64::from(value),
+                        NativeChannel::ControlRed => control.color[0] = f64::from(value),
+                        NativeChannel::ControlGreen => control.color[1] = f64::from(value),
+                        NativeChannel::ControlBlue => control.color[2] = f64::from(value),
+                        NativeChannel::ControlAlpha => control.color[3] = f64::from(value),
+                        _ => return Err("invalid animated control property".into()),
+                    }
+                    rec.curve.path = rec.curve.path.set_control(index as usize, control).map_err(|e| e.to_string())?;
+                }
+                NativeTarget::Debris(id) => {
+                    let binding = file.debris.iter_mut().find(|b| b.id == NodeId(id)).ok_or("missing native animated Debris")?;
+                    match track.channel {
+                        NativeChannel::DebrisBlend => binding.blend = f64::from(value),
+                        NativeChannel::DebrisScale => binding.scale = f64::from(value),
+                        NativeChannel::DebrisOffset => binding.offset = f64::from(value),
+                        _ => return Err("invalid animated Debris property".into()),
+                    }
+                }
+            }
+        }
+        file.validate().map_err(|e| e.to_string())?;
+        if !object.transform.is_finite() { return Err("non-finite sampled native transform".into()); }
+        Ok((object, file))
+    }
+}
+
+/// The site belonging to a NURBS control must remain inside that control's
+/// actual nonzero basis-function support. Searching the entire drawn contour
+/// can incorrectly attach a CV to a visually close but unrelated branch.
+/// Each nonzero knot span is searched independently, including cyclic spans
+/// around the seam and both neighboring pieces of a shared corner control.
+fn closest_point_on_owned_span(piece: &craft_nurbs::NurbsCurve, start: f64, end: f64, authored: anicraft_geom::Vec2, curve: &craft_nurbs::model::Curve, object: &NativeNurbsObject) -> Result<(f32, anicraft_geom::Vec2), String> {
+    let at = |u: f64| -> Result<anicraft_geom::Vec2, String> {
+        let point = piece.evaluate(u).map_err(|error| format!("NURBS binding evaluation failed: {error}"))?;
+        let local = curve.xf * point;
+        let stage = object.transform.apply(anicraft_geom::Vec2::new(local.x as f32, local.y as f32));
+        if !stage.is_finite() { return Err("non-finite NURBS binding site".into()); }
+        Ok(stage)
+    };
+    let mut best_at = at(start)?;
+    let mut best_distance = (best_at - authored).dot(best_at - authored);
+    let mut best_index = 0;
+    const STEPS: usize = 12;
+    for i in 1..=STEPS {
+        let u = start + (end - start) * i as f64 / STEPS as f64;
+        let candidate = at(u)?;
+        let delta = candidate - authored;
+        let distance = delta.dot(delta);
+        if distance < best_distance { best_distance = distance; best_at = candidate; best_index = i; }
+    }
+    // Refine the best local interval and return an evaluated point, not the
+    // straight-chord projection of a tessellated polyline segment.
+    let mut lo = start + (end - start) * best_index.saturating_sub(1) as f64 / STEPS as f64;
+    let mut hi = start + (end - start) * (best_index + 1).min(STEPS) as f64 / STEPS as f64;
+    const RATIO: f64 = 0.618_033_988_749_894_9;
+    for _ in 0..16 {
+        let a = hi - (hi - lo) * RATIO;
+        let b = lo + (hi - lo) * RATIO;
+        let da = at(a)? - authored;
+        let db = at(b)? - authored;
+        if da.dot(da) <= db.dot(db) { hi = b; } else { lo = a; }
+    }
+    let refined = at((lo + hi) * 0.5)?;
+    let delta = refined - authored;
+    let distance = delta.dot(delta);
+    if distance < best_distance { Ok((distance, refined)) } else { Ok((best_distance, best_at)) }
+}
+
+/// For each authored CV, select a point on the portions of the actual NURBS
+/// boundary controlled by that CV. In joined paths a corner contributes to
+/// two adjacent spline pieces; in periodic paths the support can wrap across
+/// the seam. The piece-to-public-control permutation is serialized as
+/// `control_start`; reading it avoids guessing ownership from coincident CVs.
+pub fn owned_spline_attachments(curve: &craft_nurbs::model::Curve, object: &NativeNurbsObject) -> Result<Vec<anicraft_geom::Vec2>, String> {
+    let path = &curve.path;
+    let count = path.controls().len();
+    if count == 0 { return Ok(Vec::new()); }
+    let metadata = serde_json::to_value(path).map_err(|error| format!("NURBS binding topology read failed: {error}"))?;
+    let control_start = metadata.get("control_start").and_then(serde_json::Value::as_u64).unwrap_or(0) as usize;
+    if control_start >= count { return Err("invalid NURBS control order for bone binding".into()); }
+    let controls: Vec<anicraft_geom::Vec2> = path.controls().iter().map(|cp| {
+        let local = curve.xf * cp.position;
+        object.transform.apply(anicraft_geom::Vec2::new(local.x as f32, local.y as f32))
+    }).collect();
+    if controls.iter().any(|p| !p.is_finite()) { return Err("non-finite authored NURBS controls".into()); }
+    let mut best: Vec<Option<(f32, anicraft_geom::Vec2)>> = vec![None; count];
+    let mut offset = 0usize;
+    for piece in path.pieces() {
+        let n = piece.controls().len();
+        let degree = piece.degree();
+        let knots = piece.knots();
+        let span_end = n + if piece.is_periodic() { degree } else { 0 };
+        // Visit each knot span once and only its p+1 owning basis controls.
+        // Iterating all (control, span) pairs would be quadratic for a large
+        // authored NURBS and could stall animation and weight previews.
+        for k in degree..span_end {
+            let start = knots[k].max(0.0);
+            let end = knots[k + 1].min(1.0);
+            if end - start <= f64::EPSILON { continue; }
+            for basis in k - degree..=k {
+                let local_index = basis % n;
+                let raw_index = (offset + local_index) % count;
+                let control_index = (raw_index + control_start) % count;
+                let (distance, site) = closest_point_on_owned_span(piece, start, end, controls[control_index], curve, object)?;
+                if best[control_index].is_none_or(|(old, _)| distance < old) { best[control_index] = Some((distance, site)); }
+            }
+        }
+        offset += n - 1;
+    }
+    best.into_iter().enumerate().map(|(index, match_)| {
+        match_.map(|(_, site)| site).ok_or_else(|| format!("NURBS control {index} has no owning spline span"))
+    }).collect()
+}
+
+/// Authoritative on-curve bind site per control. Geodesic weights, deformed CVs,
+/// and their weight-preview markers use the same mapping. The authored CVs
+/// themselves remain unchanged in the stored document.
+pub fn layer_curve_geodesic_sites_and_bindings(curve: &craft_nurbs::model::Curve, object: &NativeNurbsObject, segments: &[(armature::BoneId, anicraft_geom::Vec2, anicraft_geom::Vec2)]) -> Result<(Vec<anicraft_geom::Vec2>, Vec<crate::skin::Binding>), String> {
+    layer_curve_geodesic_sites_and_bindings_with_attraction(curve, object, segments, &[])
+}
+
+pub fn layer_curve_geodesic_sites_and_bindings_with_attraction(curve: &craft_nurbs::model::Curve, object: &NativeNurbsObject, segments: &[(armature::BoneId, anicraft_geom::Vec2, anicraft_geom::Vec2)], radii: &[(armature::BoneId, f32, f32)]) -> Result<(Vec<anicraft_geom::Vec2>, Vec<crate::skin::Binding>), String> {
+    let captures: Vec<crate::skin::Capture> = radii.iter().map(|&(bone, head, tail)| crate::skin::Capture::from_legacy(bone, head, tail)).collect();
+    layer_curve_geodesic_sites_and_bindings_with_capture(curve, object, segments, &captures)
+}
+
+pub fn layer_curve_geodesic_sites_and_bindings_with_capture(curve: &craft_nurbs::model::Curve, object: &NativeNurbsObject, segments: &[(armature::BoneId, anicraft_geom::Vec2, anicraft_geom::Vec2)], captures: &[crate::skin::Capture]) -> Result<(Vec<anicraft_geom::Vec2>, Vec<crate::skin::Binding>), String> {
+    layer_curve_sites_and_bindings_with_capture(curve, object, segments, captures, armature::SkinningMethod::Geodesic, armature::HARMONIC_DEFAULT_ITERATIONS, armature::HARMONIC_DEFAULT_OPEN_WIDTH)
+}
+
+/// A single authoritative binding implementation for evaluated NURBS and the
+/// asynchronous T-pose diagnostic, including the envelope of open curves.
+pub fn layer_curve_sites_and_bindings_with_capture(curve: &craft_nurbs::model::Curve, object: &NativeNurbsObject, segments: &[(armature::BoneId, anicraft_geom::Vec2, anicraft_geom::Vec2)], captures: &[crate::skin::Capture], method: armature::SkinningMethod, iterations: u16, open_width: f32) -> Result<(Vec<anicraft_geom::Vec2>, Vec<crate::skin::Binding>), String> {
+    let sites = owned_spline_attachments(curve, object)?;
+    if sites.is_empty() { return Ok((sites, Vec::new())); }
+    let closed = curve.path.is_periodic();
+    let samples = curve.path.sample_by_length(curve.xf, object.sampling.options())
+        .map_err(|error| format!("native geodesic curve sampling failed: {error}"))?;
+    let stride = (samples.len() / 2_048).max(1);
+    let mut boundary: Vec<anicraft_geom::Vec2> = samples.iter().enumerate().filter(|(i, _)| i % stride == 0 || *i + 1 == samples.len()).map(|(_, sample)| {
+        let local = curve.xf * sample.point;
+        object.transform.apply(anicraft_geom::Vec2::new(local.x as f32, local.y as f32))
+    }).collect();
+    boundary.dedup_by(|a, b| a.distance(*b) < 1e-5);
+    if !closed || boundary.len() < 3 {
+        let bindings = if method == armature::SkinningMethod::Harmonic {
+            crate::skin::open_curve_binding_domain(&boundary, open_width)
+                .and_then(|domain| crate::skin::surface_harmonic_with_capture(&sites, &[domain], anicraft_geom::FillRule::NonZero, segments, captures, iterations))
+                .unwrap_or_else(|| crate::skin::geodesic_polyline_bindings_with_capture(&sites, segments, false, captures))
+        } else { crate::skin::geodesic_polyline_bindings_with_capture(&sites, segments, closed, captures) };
+        return Ok((sites, bindings));
+    }
+    let contour = anicraft_geom::Polyline { points: std::mem::take(&mut boundary), closed: true };
+    let bindings = if method == armature::SkinningMethod::Harmonic {
+        crate::skin::surface_harmonic_with_capture(&sites, &[contour], anicraft_geom::FillRule::NonZero, segments, captures, iterations)
+    } else { crate::skin::surface_geodesic_with_capture(&sites, &[contour], anicraft_geom::FillRule::NonZero, segments, captures) }
+        .unwrap_or_else(|| crate::skin::geodesic_polyline_bindings_with_capture(&sites, segments, true, captures));
+    Ok((sites, bindings))
+}
+
+/// Compatibility API for the deformation path: same weights/ordering as the
+/// attachment visualization; the original CV positions are still deformed.
+pub fn layer_curve_geodesic_bindings(curve: &craft_nurbs::model::Curve, object: &NativeNurbsObject, segments: &[(armature::BoneId, anicraft_geom::Vec2, anicraft_geom::Vec2)]) -> Result<Vec<crate::skin::Binding>, String> {
+    layer_curve_geodesic_bindings_with_attraction(curve, object, segments, &[])
+}
+
+pub fn layer_curve_geodesic_bindings_with_attraction(curve: &craft_nurbs::model::Curve, object: &NativeNurbsObject, segments: &[(armature::BoneId, anicraft_geom::Vec2, anicraft_geom::Vec2)], radii: &[(armature::BoneId, f32, f32)]) -> Result<Vec<crate::skin::Binding>, String> {
+    layer_curve_geodesic_sites_and_bindings_with_attraction(curve, object, segments, radii).map(|(_, bindings)| bindings)
+}
+
+pub fn layer_curve_geodesic_bindings_with_capture(curve: &craft_nurbs::model::Curve, object: &NativeNurbsObject, segments: &[(armature::BoneId, anicraft_geom::Vec2, anicraft_geom::Vec2)], captures: &[crate::skin::Capture]) -> Result<Vec<crate::skin::Binding>, String> {
+    layer_curve_geodesic_sites_and_bindings_with_capture(curve, object, segments, captures).map(|(_, bindings)| bindings)
+}
+
+// Rig-only topology: this is a derived path, never an edit to the authored CurveFile.
+// Insert rational NURBS knots (not interpolated polygon points), so the T-pose,
+// colors, weights, corners, seams and every pasted child keep their exact source.
+// Bone weights are evaluated at the *new* control sites in world/stage coordinates.
+// The two budgets keep the geodesic solve and knot insertion tractable even for
+// very long curves; large curves receive the best resolution within that budget.
+const MAX_RIG_SPAN_PX: f64 = 12.0;
+const MAX_RIG_EXTRA_CONTROLS: usize = 512;
+const MAX_RIG_CONTROLS: usize = 1_024;
+
+/// Choose insertion parameters from equal **cumulative contour lengths**, not
+/// from each adaptive tessellation sample. A max-segment-length sampler also
+/// splits at source knot boundaries, corners, and curvature hot spots: inserting
+/// at all of those samples over-refines their neighbourhoods and can exhaust
+/// the work budget before reaching the remainder of the contour.
+///
+/// The samples are monotonically ordered by parameter; length_px is measured
+/// in stage units. Interpolation only inverts the sampled arclength map to
+/// recover knot parameters. Knot insertion itself preserves the exact NURBS.
+fn uniform_rig_parameters(samples: &[craft_nurbs::CurveSample], budget: usize) -> Vec<f64> {
+    let length = samples.last().map_or(0.0, |s| s.length_px);
+    if samples.len() < 2 || !length.is_finite() || length <= MAX_RIG_SPAN_PX || budget == 0 { return Vec::new(); }
+    // Keep the insert count bounded *before* processing the contour. Even when
+    // saturated, the allocation stays uniform across its entire length.
+    let count = ((length / MAX_RIG_SPAN_PX).ceil() as usize).saturating_sub(1).min(budget);
+    if count == 0 { return Vec::new(); }
+    let spacing = length / (count + 1) as f64;
+    let mut parameters = Vec::with_capacity(count);
+    for i in 1..=count {
+        let distance = spacing * i as f64;
+        let upper = samples.partition_point(|sample| sample.length_px < distance).clamp(1, samples.len() - 1);
+        let lower = upper - 1;
+        let before = &samples[lower];
+        let after = &samples[upper];
+        let d = after.length_px - before.length_px;
+        let fraction = if d > 0.0 { ((distance - before.length_px) / d).clamp(0.0, 1.0) } else { 0.0 };
+        let u = before.u + (after.u - before.u) * fraction;
+        // A zero-length span or a full-multiplicity corner can map targets to
+        // identical parameters. Never spend the same knot twice.
+        if u.is_finite() && u > 1e-9 && u < 1.0 - 1e-9 && parameters.last().is_none_or(|prev| u - *prev > 1e-10) {
+            parameters.push(u);
+        }
+    }
+    parameters
+}
+
+/// A private, frame-scoped bind/render mesh for the *base* curve. The authored
+/// curve, stable CV indices (used by property keys), Debris records and pasted
+/// subtrees are never changed. Call before geodesic weight evaluation.
+pub fn layer_curve_bind_geometry(curve: &craft_nurbs::model::Curve, object: &NativeNurbsObject) -> Result<craft_nurbs::model::Curve, String> {
+    let source = &curve.path;
+    let capacity = MAX_RIG_CONTROLS.saturating_sub(source.controls().len()).min(MAX_RIG_EXTRA_CONTROLS);
+    if capacity < 4 { return Ok(curve.clone()); }
+    // Sampling on the BASE contour, not the composed/pasted silhouette: those
+    // subcurves are not independent bind targets and must not consume its budget.
+    let base = source.clone().with_pastes(Vec::new()).map_err(|e| e.to_string())?;
+    let m = object.transform.m;
+    let world = craft_nurbs::geom::Affine::new([m[0] as f64, m[1] as f64, m[2] as f64, m[3] as f64, m[4] as f64, m[5] as f64]);
+    let metric = world * curve.xf;
+    // The coarse pass cheaply estimates the length for an adaptive sampling
+    // resolution. Fine sampling is only an arclength lookup; its samples are
+    // NOT themselves insertion requests.
+    let coarse = match base.sample_by_length(metric, craft_nurbs::SamplingOptions { max_segment_length_px: 64.0, max_deviation_px: 4.0 }) {
+        Ok(value) => value,
+        Err(_) => return Ok(curve.clone()),
+    };
+    let approximate_length = coarse.last().map_or(0.0, |sample| sample.length_px);
+    if !approximate_length.is_finite() || approximate_length <= MAX_RIG_SPAN_PX { return Ok(curve.clone()); }
+    let lookup_step = (approximate_length / 4_096.0).max(4.0);
+    let samples = match base.sample_by_length(metric, craft_nurbs::SamplingOptions { max_segment_length_px: lookup_step, max_deviation_px: 0.75 }) {
+        Ok(value) => value,
+        Err(_) => coarse, // Keep a global arclength map even if fine sampling overflows.
+    };
+    // Reserve up to three controls for degree elevation when the source is a
+    // line or a quadratic. Crucially, do not fill all capacity by inserting
+    // every adaptive sampler breakpoint from the start of the curve.
+    let parameters = uniform_rig_parameters(&samples, capacity.saturating_sub(3));
+    if parameters.is_empty() { return Ok(curve.clone()); }
+    let mut refined = base;
+    let max_count = source.controls().len() + capacity;
+    // Visit the middle of the length domain, then its quarters, eighths, etc.
+    // If degree elevation on many corner pieces unexpectedly uses the budget,
+    // even an early stop still covers the whole silhouette rather than only
+    // the beginning. Exact knot insertion is independent of visit order.
+    let mut intervals = std::collections::VecDeque::new();
+    intervals.push_back((0usize, parameters.len()));
+    while let Some((start, end)) = intervals.pop_front() {
+        if start >= end { continue; }
+        let mid = start + (end - start) / 2;
+        let u = parameters[mid];
+        intervals.push_back((start, mid));
+        intervals.push_back((mid + 1, end));
+        match refined.insert_vertex(u) {
+            Ok(next) if next.controls().len() <= max_count => refined = next,
+            Ok(_) | Err(craft_nurbs::NurbsError::Size) => break,
+            Err(craft_nurbs::NurbsError::Multiplicity | craft_nurbs::NurbsError::Parameter) => continue,
+            Err(_) => return Ok(curve.clone()),
+        }
+    }
+    if refined.controls().len() == source.controls().len() { return Ok(curve.clone()); }
+    let Ok(refined) = refined.with_pastes(source.pastes().to_vec()) else { return Ok(curve.clone()); };
+    let mut result = curve.clone();
+    result.path = refined;
+    Ok(result)
+}
+
+/// The preview and the renderer must use the same root topology. When Debris
+/// uses the root as a phase source, saved anchors have authored CV indices;
+/// preserving them takes precedence over optional skin refinement.
+pub fn layer_root_bind_geometry(file: &CurveFile, object: &NativeNurbsObject) -> Result<craft_nurbs::model::Curve, String> {
+    let root = file.curve(file.root).ok_or("missing native root curve")?;
+    if file.debris.iter().any(|binding| binding.phases.iter().any(|phase| phase.source == file.root)) {
+        return Ok(root.clone());
+    }
+    layer_curve_bind_geometry(root, object)
+}
+
+/// A layer-wide rig affects only the base (root) NURBS of each CurveFile on
+/// the artwork layer. Curves used as Debris sources are authored templates: they
+/// must retain their original CVs and must not receive independent bone weights.
+/// Debris instances are materialized after the deformed base has been evaluated.
+/// No per-object Bone binding or Shape proxy is stored.
+fn apply_layer_skeleton(file: &mut CurveFile, object: &NativeNurbsObject, document: &Document, timeline: &Timeline, frame: u32) -> Result<(), String> {
+    let crate::NativeOwner::Layer(layer_id) = object.owner else { return Ok(()) };
+    if timeline.layer(layer_id).is_none() { return Ok(()) }
+    let Some(bones) = timeline.bone_sublayer(layer_id) else { return Ok(()) };
+    let Some(arm) = bones.bone_data() else { return Ok(()) };
+    // In T-pose the live editor must display authored NURBS immediately;
+    // only the off-thread diagnostics recalculate rest-space bindings.
+    if arm.t_pose { return Ok(()); }
+    let segments = armature::layer_segments(arm);
+    let captures = armature::layer_captures(arm);
+    if segments.is_empty() { return Ok(()) }
+    // Shape instances, Native NURBS and FX exports must all use the same
+    // scene-evaluated pose, including keyed motion, springs and clip effectors.
+    let sampled = bones.displayed_frame(frame).unwrap_or(frame);
+    let base_pose = crate::spring::sprung_pose(bones, sampled, document.stage.fps)
+        .unwrap_or_else(|| armature::pose_at(bones, sampled).unwrap_or_default());
+    let pose = if arm.joint_effectors.is_empty() { base_pose }
+        else { crate::eval::scene_effectored_pose(document, timeline, arm, &base_pose, layer_id, frame) };
+    let placed = armature::place(arm, &[], &pose);
+    let matrices: std::collections::HashMap<armature::BoneId, anicraft_geom::Affine> = arm.bones.iter().filter(|b| b.layer_joint)
+        .filter_map(|b| placed.get(&b.child).copied().map(|m| (b.id, m))).collect();
+    let circles = armature::pushup_circles(arm, &[], &pose);
+    let active_pushups = circles.iter().any(|b| b.pushup_enabled && (b.pushup_center != b.head || (b.pushup_radius - b.pushup_base).abs() > 1e-6));
+    if matrices.values().all(|m| *m == anicraft_geom::Affine::IDENTITY) && !active_pushups { return Ok(()) }
+    let inv_object = object.transform.inverse().ok_or("non-invertible native object in layer rig")?;
+    // Only the root curve is the layer-rig target. Additional CurveRecords are
+    // source geometry (e.g. hidden Debris phases), not separate skin members.
+    let root = file.root;
+    let refined_root = layer_root_bind_geometry(file, object)?;
+    for rec in file.curves.iter_mut().filter(|record| record.id == root) {
+        // The evaluated CurveFile is transient: enhance only the root's skin
+        // geometry before computing weights; authored CV indices are untouched.
+        rec.curve = refined_root.clone();
+        let inv_curve = rec.curve.xf.inverse();
+        if !inv_curve.as_coeffs().iter().all(|v| v.is_finite()) { return Err("non-invertible native curve in layer rig".into()); }
+        let (_, bindings) = layer_curve_sites_and_bindings_with_capture(&rec.curve, object, &segments, &captures, arm.skinning_method, arm.harmonic_iterations, arm.harmonic_open_width)?;
+        // Apply all positions to the bare rational base and reattach the exact
+        // saved pastes only after the final pose. A partial CV update must not
+        // revalidate/relocate nested pasted anchors hundreds of times.
+        let pasted = rec.curve.path.pastes().to_vec();
+        if !pasted.is_empty() { rec.curve.path = rec.curve.path.clone().with_pastes(Vec::new()).map_err(|e| e.to_string())?; }
+        // Evaluate every original control in stage space, then refine the transient
+        // contour as one object. A point-by-point edit would hide neighbourhood
+        // information from the rest-relative Delta Mush pass.
+        let rest: Vec<anicraft_geom::Vec2> = rec.curve.path.controls().iter().map(|cp| {
+            let control = rec.curve.xf * cp.position;
+            object.transform.apply(anicraft_geom::Vec2::new(control.x as f32, control.y as f32))
+        }).collect();
+        let bound: Vec<bool> = bindings.iter().map(|binding| !binding.bones.is_empty()).collect();
+        let posed: Vec<anicraft_geom::Vec2> = rest.iter().enumerate().map(|(index, &point)| {
+            let mut offset = anicraft_geom::Vec2::ZERO;
+            if let Some(binding) = bindings.get(index) {
+                for &crate::skin::Influence(bone, weight) in &binding.bones {
+                    if let Some(matrix) = matrices.get(&bone) { offset = offset + (matrix.apply(point) - point) * weight; }
+                }
+            }
+            let moved = point + offset;
+            moved + armature::pushup_displacement(&circles, moved)
+        }).collect();
+        let smoothed = crate::skin::delta_mush_contour(&rest, &posed, &bound, rec.curve.path.is_periodic());
+        for (index, moved) in smoothed.into_iter().enumerate() {
+            if moved == rest[index] { continue; }
+            let mut cp = rec.curve.path.controls()[index].clone();
+            let moved_local = inv_object.apply(moved);
+            cp.position = inv_curve * Point::new(f64::from(moved_local.x), f64::from(moved_local.y));
+            rec.curve.path = rec.curve.path.set_control(index, cp).map_err(|e| e.to_string())?;
+        }
+        if !pasted.is_empty() { rec.curve.path = rec.curve.path.clone().with_pastes(pasted).map_err(|e| e.to_string())?; }
+    }
+    file.validate().map_err(|e| e.to_string())
+}
+
+/// Resolve only named main anchors against the existing armature pose; all other CVs are
+/// influenced geometrically by nearby anchor displacements, never directly bone-bound.
+/// Debris is resolved *after* deformation from the resulting transient base curves.
+pub(crate) fn apply_bone_anchors(file: &mut CurveFile, object: &NativeNurbsObject, document: &Document, timeline: &Timeline, frame: u32) -> Result<(), String> {
+    apply_layer_skeleton(file, object, document, timeline, frame)?;
+    if object.anchors.is_empty() { return Ok(()); }
+    let mut shifts = BTreeMap::<u64, Vec<([f64; 2], [f64; 2], f64)>>::new();
+    for layer in &timeline.layers {
+        let Some(arm) = layer.bone_data() else { continue };
+        if !object.anchors.iter().any(|a| arm.bone(a.bone).is_some()) { continue; }
+        let Some((_, elements)) = crate::eval::evaluate_tweened(layer, frame, None) else { continue; };
+        let rest_elements = elements.into_owned();
+        let rest = armature::bones_at(arm, &rest_elements, &armature::Pose::default());
+        let pose = armature::pose_at(layer, layer.displayed_frame(frame).unwrap_or(frame)).unwrap_or_default();
+        let mut posed_elements = rest_elements.clone();
+        armature::apply(arm, &mut posed_elements, &pose);
+        let shown = armature::bones_at(arm, &posed_elements, &pose);
+        for a in &object.anchors {
+            let Some(p) = rest.iter().find(|b| b.id == a.bone) else { continue; };
+            let Some(q) = shown.iter().find(|b| b.id == a.bone) else { continue; };
+            // Tail motion is in layer coordinates. Reverse the object's local transform.
+            let delta = q.tail - p.tail;
+            let inverse = object.transform.inverse().ok_or("non-invertible native object transform for bone anchor")?;
+            let local = inverse.apply_vector(delta);
+            if !local.x.is_finite() || !local.y.is_finite() { return Err("non-finite native bone displacement".into()); }
+            shifts.entry(a.curve).or_default().push((a.position, [f64::from(local.x), f64::from(local.y)], a.radius));
+        }
+    }
+    for curve in &mut file.curves {
+        let Some(anchors) = shifts.get(&curve.id.0) else { continue; };
+        // A curve may have its own authored affine transform. Project the bone displacement
+        // into the path's control frame; do not bend CVs in the wrong coordinate space.
+        let inverse_curve = curve.curve.xf.inverse();
+        if !inverse_curve.as_coeffs().iter().all(|v| v.is_finite()) { return Err("non-invertible native curve transform for bone anchors".into()); }
+        let native_origin = inverse_curve * Point::new(0.0, 0.0);
+        let controls = curve.curve.path.controls().to_vec();
+        for (index, mut cp) in controls.into_iter().enumerate() {
+            let mut dx = 0.0;
+            let mut dy = 0.0;
+            let mut total = 0.0;
+            for (position, offset, radius) in anchors {
+                let d = (cp.position.x - position[0]).hypot(cp.position.y - position[1]);
+                if d < *radius {
+                    let k = (1.0 - d / radius).powi(2);
+                    let path_offset = inverse_curve * Point::new(offset[0], offset[1]);
+                    dx += (path_offset.x - native_origin.x) * k;
+                    dy += (path_offset.y - native_origin.y) * k;
+                    total += k;
+                }
+            }
+            if total > 0.0 {
+                let scale = 1.0 / total.max(1.0);
+                cp.position = Point::new(cp.position.x + dx * scale, cp.position.y + dy * scale);
+                curve.curve.path = curve.curve.path.set_control(index, cp).map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    file.validate().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use anicraft_geom::Affine;
+    use crate::{NativeOwner, NativePlacement, NativeRepresentation, LayerId};
+    use craft_nurbs::{ControlPoint, NurbsPath, model::{Curve, Appearance, StrokeStyle}, color::{Color, Paint}};
+    fn authored() -> NativeNurbsObject {
+        let mut a = ControlPoint::new(Point::new(8.0, 10.0), 1.0);
+        a.color = [0.9, 0.15, 0.4, 0.0];
+        let b = ControlPoint::new(Point::new(20.0, 12.0), 2.0);
+        let curve = Curve { path: NurbsPath::from_controls(vec![a, b]).expect("path"), xf: craft_nurbs::geom::Affine::IDENTITY,
+            appearance: Appearance { fill: Paint::None, stroke: StrokeStyle::new(Paint::solid(Color::WHITE), 2.0) }, colored: None, opacity: 1.0, visible: true };
+        NativeNurbsObject { id: 17, owner: NativeOwner::Layer(LayerId(19)), keyed: false, visible: true,
+            transform: Affine::IDENTITY, opacity: 1.0, sampling: crate::NativeSampling::default(), placement: NativePlacement::AboveTimeline, stack_position: None,
+            curve_file: serde_json::to_value(CurveFile::new(curve)).expect("json"), frame_curve_files: BTreeMap::new(), tracks: Vec::new(),
+            instance_overrides: BTreeMap::new(), anchors: Vec::new(), representation: NativeRepresentation::ColoredNurbs, components: Vec::new(), inactive_colored: BTreeMap::new() }
+    }
+    #[test]
+    fn rig_knot_targets_are_even_in_arclength_not_parameter() {
+        // The source is parametrized very unevenly; the lookup also has extra
+        // curvature samples in the first small portion of its length.
+        let samples = [
+            craft_nurbs::CurveSample { u: 0.0, point: Point::new(0.0, 0.0), length_px: 0.0 },
+            craft_nurbs::CurveSample { u: 0.01, point: Point::new(1.0, 0.0), length_px: 1.0 },
+            craft_nurbs::CurveSample { u: 0.02, point: Point::new(2.0, 0.0), length_px: 2.0 },
+            craft_nurbs::CurveSample { u: 0.2, point: Point::new(20.0, 0.0), length_px: 20.0 },
+            craft_nurbs::CurveSample { u: 1.0, point: Point::new(120.0, 0.0), length_px: 120.0 },
+        ];
+        let targets = uniform_rig_parameters(&samples, 3);
+        assert_eq!(targets.len(), 3);
+        // A saturated budget must cover all quarters of the contour instead
+        // of using all three slots in the first 20 stage units.
+        assert!(targets[0] > 0.2 && targets[0] < targets[1]);
+        assert!(targets[1] < targets[2] && targets[2] < 1.0);
+        let lengths: Vec<f64> = targets.iter().map(|u| 20.0 + (u - 0.2) * 125.0).collect();
+        assert!(lengths.windows(2).all(|pair| (pair[1] - pair[0] - 30.0).abs() < 1e-8));
+    }
+
+    #[test]
+    fn layer_rig_refinement_preserves_exact_shape_colors_and_authored_cv_indices() {
+        let mut object = authored();
+        let mut file = object.typed_curve_file().expect("native curve");
+        let mut a = ControlPoint::new(Point::new(0.0, 0.0), 1.0);
+        a.color = [0.9, 0.2, 0.7, 0.0]; // invisible RGB is still authored data
+        let mut b = ControlPoint::new(Point::new(240.0, 0.0), 1.0);
+        b.color = [0.1, 0.8, 0.4, 0.0];
+        file.curves[0].curve.path = NurbsPath::from_controls(vec![a, b]).expect("long line");
+        object.curve_file = serde_json::to_value(&file).expect("authored JSON");
+        let original = file.curves[0].curve.clone();
+        let refined = layer_curve_bind_geometry(&original, &object).expect("derived skin geometry");
+        assert!(refined.path.controls().len() >= 16, "a sparse 240px span needs additional bone controls");
+        assert!(refined.path.controls().len() <= MAX_RIG_CONTROLS);
+        // An inserted cubic control polygon on a straight segment should not
+        // still contain a sparse tail after saturating early adaptive samples.
+        let gaps: Vec<f64> = refined.path.controls().windows(2).map(|pair| pair[0].position.distance(pair[1].position)).collect();
+        assert!(gaps.iter().all(|gap| *gap < MAX_RIG_SPAN_PX * 1.75), "derived straight contour has an uneven control gap");
+        assert!(refined.path.controls().iter().all(|cp| cp.color[3] == 0.0));
+        for i in 0..=200 {
+            let u = i as f64 / 200.0;
+            let source = original.path.evaluate(u).expect("source point");
+            let result = refined.path.evaluate(u).expect("refined point");
+            assert!(source.distance(result) < 1e-7, "shape changed at parameter {u}");
+            let source_color = original.path.evaluate_color(u, false).expect("authored color");
+            let result_color = refined.path.evaluate_color(u, false).expect("refined color");
+            for c in 0..4 { assert!((source_color[c] - result_color[c]).abs() < 1e-7); }
+        }
+        assert_eq!(object.typed_curve_file().expect("authoring").curves[0].curve.path.controls(), &[a, b]);
+    }
+
+    #[test]
+    fn layer_rig_refinement_retains_pasted_children_and_periodic_corners() {
+        let object = authored();
+        let base = NurbsPath::from_controls(vec![
+            ControlPoint::new(Point::new(0.0, 0.0), 1.0),
+            ControlPoint::new(Point::new(280.0, 0.0), 1.0),
+        ]).expect("base");
+        let child = NurbsPath::from_controls(vec![
+            ControlPoint::new(Point::new(60.0, 0.0), 1.0),
+            ControlPoint::new(Point::new(100.0, 35.0), 1.0),
+            ControlPoint::new(Point::new(160.0, 0.0), 1.0),
+        ]).expect("pasted child");
+        let attached = base.paste_curve(child, "bump".into(), craft_nurbs::PasteMode::Normalized, 1.0).expect("attached path");
+        let mut curve = object.typed_curve_file().expect("source").curves[0].curve.clone();
+        curve.path = attached.clone();
+        let refined = layer_curve_bind_geometry(&curve, &object).expect("refined pasted path");
+        assert!(refined.path.controls().len() > curve.path.controls().len());
+        assert_eq!(refined.path.pastes(), curve.path.pastes(), "pasted subtree/anchors must remain authored");
+        for i in 0..=100 {
+            let u = i as f64 / 100.0;
+            assert!(refined.path.evaluate(u).unwrap().distance(attached.evaluate(u).unwrap()) < 1e-6);
+            assert!(refined.path.evaluate_composed(u).unwrap().distance(attached.evaluate_composed(u).unwrap()) < 1e-4);
+        }
+        let periodic = NurbsPath::with_topology(vec![
+            ControlPoint::new(Point::new(0.0, 0.0), 1.0),
+            ControlPoint::new(Point::new(150.0, 0.0), 1.0),
+            ControlPoint::new(Point::new(220.0, 60.0), 1.0),
+            ControlPoint::new(Point::new(150.0, 120.0), 1.0),
+            ControlPoint::new(Point::new(0.0, 120.0), 1.0),
+            ControlPoint::new(Point::new(-50.0, 60.0), 1.0),
+        ], vec![2, 4], true).expect("periodic corners");
+        curve.path = periodic.clone();
+        let refined = layer_curve_bind_geometry(&curve, &object).expect("periodic skin");
+        assert!(refined.path.is_periodic());
+        assert!(refined.path.controls().len() >= periodic.controls().len());
+        for i in 0..=100 {
+            let u = i as f64 / 100.0;
+            assert!(refined.path.evaluate(u).unwrap().distance(periodic.evaluate(u).unwrap()) < 1e-5, "periodic seam changed at {u}");
+        }
+    }
+
+    #[test]
+    fn attachment_never_jumps_to_a_nearby_unrelated_branch() {
+        let mut obj = authored();
+        let mut file = obj.typed_curve_file().expect("NURBS");
+        // Control 1 is close to the final branch, but the final branch
+        // is outside its basis support [U1, U5] = [0, 0.4]. A nearest
+        // projection on the entire curve would produce the wrong bind.
+        let controls = [(17.8, -5.0), (-65.2, -69.0), (-2.8, 59.1), (24.2, -85.6),
+            (-43.0, 54.4), (15.2, 69.9), (-47.1, 36.2), (-77.1, -80.2)];
+        file.curves[0].curve.path = NurbsPath::from_controls(controls.iter().map(|&(x, y)| ControlPoint::new(Point::new(x, y), 1.0)).collect()).expect("folded spline");
+        obj.curve_file = serde_json::to_value(&file).expect("JSON");
+        let path = &file.curves[0].curve.path;
+        let sites = owned_spline_attachments(&file.curves[0].curve, &obj).expect("owned sites");
+        let piece = &path.pieces()[0];
+        let authored_control = anicraft_geom::Vec2::new(-65.2, -69.0);
+        let support_hi = piece.knots()[1 + piece.degree() + 1];
+        let support_distance = (0..=250).map(|i| piece.evaluate(support_hi * i as f64 / 250.0).expect("evaluate"))
+            .map(|p| anicraft_geom::Vec2::new(p.x as f32, p.y as f32).distance(sites[1]))
+            .fold(f32::INFINITY, f32::min);
+        let unrelated_end_distance = (900..=1000).map(|i| piece.evaluate(i as f64 / 1000.0).expect("evaluate"))
+            .map(|p| anicraft_geom::Vec2::new(p.x as f32, p.y as f32).distance(authored_control))
+            .fold(f32::INFINITY, f32::min);
+        assert!(support_distance < 0.3, "site must remain on its own knot-support intervals");
+        assert!(sites[1].distance(authored_control) > unrelated_end_distance * 2.0,
+            "an unrelated nearby branch must not steal the control's attachment");
+    }
+
+    #[test]
+    fn shared_corner_control_attaches_to_an_adjacent_piece() {
+        let mut obj = authored();
+        let mut file = obj.typed_curve_file().expect("NURBS");
+        let controls = [(0.0, 0.0), (30.0, 60.0), (70.0, 0.0), (110.0, 60.0), (160.0, 0.0)];
+        file.curves[0].curve.path = NurbsPath::with_topology(controls.iter().map(|&(x,y)| ControlPoint::new(Point::new(x, y), 1.0)).collect(), vec![2], false).expect("two corner pieces");
+        obj.curve_file = serde_json::to_value(&file).expect("JSON");
+        let sites = owned_spline_attachments(&file.curves[0].curve, &obj).expect("corner attachment");
+        assert_eq!(sites.len(), controls.len());
+        assert!(sites[2].distance(anicraft_geom::Vec2::new(70.0, 0.0)) < 1e-4, "shared corner is on both adjacent pieces");
+    }
+
+    #[test]
+    fn rotated_periodic_corners_keep_their_public_control_ids() {
+        let mut obj = authored();
+        let mut file = obj.typed_curve_file().expect("NURBS");
+        let controls = [(0.0, 0.0), (50.0, 0.0), (80.0, 30.0), (65.0, 90.0),
+            (5.0, 80.0), (-30.0, 35.0)];
+        file.curves[0].curve.path = NurbsPath::with_topology(controls.iter().map(|&(x,y)| ControlPoint::new(Point::new(x,y), 1.0)).collect(), vec![2, 4], true).expect("periodic corners");
+        obj.curve_file = serde_json::to_value(&file).expect("JSON");
+        let sites = owned_spline_attachments(&file.curves[0].curve, &obj).expect("ordered attachments");
+        assert_eq!(sites.len(), controls.len());
+        for &index in &[2, 4] {
+            let (x, y) = controls[index];
+            assert!(sites[index].distance(anicraft_geom::Vec2::new(x as f32, y as f32)) < 0.01,
+                "a corner must retain its own public ID after cyclic reorder");
+        }
+    }
+
+    #[test]
+    fn periodic_control_support_wraps_across_parameter_seam() {
+        let mut obj = authored();
+        let mut file = obj.typed_curve_file().expect("NURBS");
+        let controls = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)];
+        file.curves[0].curve.path = NurbsPath::with_topology(controls.iter().map(|&(x,y)| ControlPoint::new(Point::new(x,y), 1.0)).collect(), Vec::new(), true).expect("periodic path");
+        obj.curve_file = serde_json::to_value(&file).expect("JSON");
+        let sites = owned_spline_attachments(&file.curves[0].curve, &obj).expect("periodic attachment");
+        assert_eq!(sites.len(), controls.len());
+        assert!(sites.iter().all(|p| p.is_finite()));
+    }
+
+    #[test]
+    fn nurbs_binding_and_preview_sites_are_the_same_real_curve_locations() {
+        let mut object = authored();
+        let mut file = object.typed_curve_file().expect("native source");
+        let controls = [(0.0, 0.0), (100.0, 0.0), (100.0, 100.0), (0.0, 100.0)];
+        file.curves[0].curve.path = NurbsPath::with_topology(controls.iter().map(|&(x,y)| ControlPoint::new(Point::new(x,y), 1.0)).collect(), Vec::new(), true).expect("periodic path");
+        object.curve_file = serde_json::to_value(&file).expect("source JSON");
+        let original_json = object.curve_file.clone();
+        let curve = &file.curves[0].curve;
+        let (sites, bindings) = layer_curve_geodesic_sites_and_bindings(curve, &object, &[]).expect("binding sites");
+        assert_eq!(sites.len(), controls.len());
+        assert_eq!(bindings.len(), controls.len());
+        let evaluated = curve.path.sample_by_length(curve.xf, object.sampling.options()).expect("sample curve");
+        let evaluated: Vec<_> = evaluated.iter().map(|s| anicraft_geom::Vec2::new(s.point.x as f32, s.point.y as f32)).collect();
+        for site in &sites {
+            let nearest = evaluated.windows(2).map(|segment| {
+                let axis = segment[1] - segment[0];
+                let t = ((*site - segment[0]).dot(axis) / axis.dot(axis).max(1e-12)).clamp(0.0, 1.0);
+                (segment[0] + axis * t).distance(*site)
+            }).fold(f32::INFINITY, f32::min);
+            assert!(nearest < 0.1, "binding site must lie on the evaluated curve");
+        }
+        assert!(sites.iter().zip(controls).any(|(site, &(x,y))| site.distance(anicraft_geom::Vec2::new(x as f32,y as f32)) > 1.0), "binding sites should not simply duplicate the control polygon");
+        assert_eq!(object.curve_file, original_json);
+        assert_eq!(layer_curve_geodesic_bindings(curve, &object, &[]).expect("deformation weights"), bindings);
+    }
+
+    #[test]
+    fn layer_rig_deforms_base_without_binding_hidden_debris_source() {
+        use craft_nurbs::{CurveRecord, DebrisBinding, DebrisDisplay, DebrisPhase};
+        let mut object = authored();
+        let mut file = object.typed_curve_file().expect("base curve");
+        // A sparse base makes the before/after CV count observable.
+        file.curves[0].curve.path = NurbsPath::from_controls(vec![
+            ControlPoint::new(Point::new(8.0, 10.0), 1.0),
+            ControlPoint::new(Point::new(180.0, 10.0), 1.0),
+        ]).expect("long rig base");
+        let root = file.curve(file.root).expect("root").clone();
+        let mut source = root.clone();
+        source.visible = false;
+        source.path = NurbsPath::from_controls(vec![
+            ControlPoint::new(Point::new(10.0, 25.0), 1.0),
+            ControlPoint::new(Point::new(24.0, 30.0), 1.0),
+        ]).expect("source path");
+        file.curves.push(CurveRecord { id: NodeId(2), name: "hidden Debris source".into(), curve: source.clone() });
+        file.debris.push(DebrisBinding { id: NodeId(3), name: "materialized Debris".into(), base: file.root,
+            phases: vec![DebrisPhase { key: 0.0, source: NodeId(2), reference: root.path.clone(),
+                bind_scale: 1.0, bind_offset: 0.0, bind_map: [0.0, 1.0], anchors: Vec::new(), signature: 0 }],
+            blend: 0.0, scale: 1.0, offset: 0.0, map: [0.0, 1.0], display: DebrisDisplay::Normal });
+        file.validate().expect("valid CurveFile with a hidden Debris source");
+        object.curve_file = serde_json::to_value(&file).expect("authored file");
+        let authored_json = object.curve_file.clone();
+        let before_base = file.curve(file.root).expect("base").path.controls().to_vec();
+        let before_source = file.curve(NodeId(2)).expect("source").path.controls().to_vec();
+        let mut bone = armature::Bone::new(armature::BoneId(77), crate::ElementId(81), crate::ElementId(82),
+            anicraft_geom::Vec2::new(0.0, 0.0), anicraft_geom::Vec2::new(60.0, 0.0), Affine::IDENTITY);
+        bone.layer_joint = true;
+        let mut rig = crate::Layer::new(LayerId(20), "Bones");
+        rig.kind = crate::LayerKind::Armature;
+        rig.parent = Some(LayerId(19));
+        rig.layer_rig = Some(std::sync::Arc::new(crate::LayerRig(armature::Armature {
+            bones: vec![bone], ..Default::default()
+        })));
+        rig.keyframe_mut(0).expect("rig key").pose.set(armature::BoneId(77), 0.65);
+        let timeline = Timeline { layers: vec![
+            std::sync::Arc::new(crate::Layer::new(LayerId(19), "Artwork")),
+            std::sync::Arc::new(rig),
+        ] };
+        apply_layer_skeleton(&mut file, &object, &timeline, 0).expect("evaluated frame");
+        assert!(file.curve(file.root).expect("deformed base").path.controls().len() > before_base.len(),
+            "a posed long NURBS must acquire transient render/bind controls");
+        assert!(file.curve(file.root).expect("deformed base").path.controls().iter()
+            .zip(before_base.iter()).any(|(now, old)| now.position != old.position),
+            "the root curve must receive the joint pose");
+        assert_eq!(file.curve(NodeId(2)).expect("source after rig").path.controls(), before_source.as_slice(),
+            "a Debris source must not receive any independent bone deformation");
+        assert_eq!(file.debris[0].phases[0].source, NodeId(2));
+        assert_eq!(object.curve_file, authored_json, "evaluation must not rewrite the authored source");
+    }
+
+    #[test]
+    fn debris_phase_using_root_as_source_retains_its_saved_cv_binding_indices() {
+        use craft_nurbs::{DebrisBinding, DebrisDisplay, DebrisPhase};
+        let object = authored();
+        let mut file = object.typed_curve_file().expect("root");
+        file.curves[0].curve.path = NurbsPath::from_controls(vec![
+            ControlPoint::new(Point::new(0.0, 0.0), 1.0),
+            ControlPoint::new(Point::new(240.0, 0.0), 1.0),
+        ]).expect("long root");
+        let source = file.curve(file.root).expect("source").clone();
+        let anchors = [0.0, 1.0].map(|u| craft_nurbs::nurbs::debris::DebrisAnchor { u, tangent: 0.0, normal: 0.0 }).to_vec();
+        file.debris.push(DebrisBinding { id: NodeId(3), name: "root-phase".into(), base: file.root,
+            phases: vec![DebrisPhase { key: 0.0, source: file.root, reference: source.path.clone(),
+                bind_scale: 1.0, bind_offset: 0.0, bind_map: [0.0, 1.0], anchors, signature: 0 }],
+            blend: 0.0, scale: 1.0, offset: 0.0, map: [0.0, 1.0], display: DebrisDisplay::Normal });
+        file.validate().expect("valid root-source Debris");
+        let mut bone = armature::Bone::new(armature::BoneId(77), crate::ElementId(81), crate::ElementId(82),
+            anicraft_geom::Vec2::new(0.0, 0.0), anicraft_geom::Vec2::new(60.0, 0.0), Affine::IDENTITY);
+        bone.layer_joint = true;
+        let mut rig = crate::Layer::new(LayerId(20), "Bones");
+        rig.kind = crate::LayerKind::Armature;
+        rig.parent = Some(LayerId(19));
+        rig.layer_rig = Some(std::sync::Arc::new(crate::LayerRig(armature::Armature { bones: vec![bone], ..Default::default() })));
+        rig.keyframe_mut(0).expect("rig pose").pose.set(armature::BoneId(77), 0.65);
+        let timeline = Timeline { layers: vec![
+            std::sync::Arc::new(crate::Layer::new(LayerId(19), "Artwork")), std::sync::Arc::new(rig),
+        ] };
+        apply_layer_skeleton(&mut file, &object, &timeline, 0).expect("deformed root with saved source anchors");
+        assert_eq!(file.curve(file.root).unwrap().path.controls().len(), source.path.controls().len());
+        assert_eq!(file.debris[0].phases[0].anchors.len(), source.path.controls().len());
+        file.validate().expect("Debris links survive layer rig");
+    }
+
+    fn key(frame: u32, value: f32) -> PropertyKey { PropertyKey { frame, value, ease: crate::Easing::Linear } }
+
+    #[test]
+    fn frame_channels_preserve_authoring_and_alpha_zero_rgb() {
+        let mut obj = authored();
+        let original = obj.curve_file.clone();
+        obj.tracks = vec![NativeTrack { target: NativeTarget::Object, channel: NativeChannel::X,
+            keys: vec![key(1, 0.0), key(11, 100.0)] },
+            NativeTrack { target: NativeTarget::Curve(1), channel: NativeChannel::Red,
+                keys: vec![key(1, 0.8), key(11, 0.5)] }];
+        let (at, file) = obj.sampled(6.0, None).expect("sample");
+        assert!((at.transform.m[4] - 50.0).abs() < 0.01);
+        let points = file.curve(NodeId(1)).expect("root").path.controls();
+        assert_eq!(points[0].color[3], 0.0);
+        assert!((points[0].color[0] - 0.65).abs() < 0.001);
+        assert_eq!(obj.curve_file, original);
+    }
+
+    #[test]
+    fn instance_override_does_not_duplicate_or_mutate_symbol_authoring() {
+        let mut obj = authored();
+        obj.tracks.push(NativeTrack { target: NativeTarget::Object, channel: NativeChannel::Opacity,
+            keys: vec![key(1, 0.8)] });
+        obj.instance_overrides.insert(77, vec![NativeTrack { target: NativeTarget::Object,
+            channel: NativeChannel::Opacity, keys: vec![key(1, 0.25)] }]);
+        let original = obj.curve_file.clone();
+        assert_eq!(obj.sampled(1.0, Some(77)).expect("instance").0.opacity, 0.25);
+        assert_eq!(obj.sampled(1.0, Some(78)).expect("other").0.opacity, 0.8);
+        assert_eq!(obj.curve_file, original);
+        let encoded = serde_json::to_string(&obj).expect("serialize");
+        let restored: NativeNurbsObject = serde_json::from_str(&encoded).expect("deserialize");
+        assert_eq!(restored, obj);
+    }
+
+    #[test]
+    fn frame_curve_files_are_held_independently_and_survive_serialization() {
+        let mut object = authored();
+        let base = object.typed_curve_file().expect("base CurveFile");
+        let original_name = base.curves[0].name.clone();
+        let mut frame_ten = base.clone();
+        frame_ten.curves[0].name = "frame ten".into();
+        object.frame_curve_files.insert(10, serde_json::to_value(&frame_ten).expect("frame ten JSON"));
+        assert_eq!(object.sampled(1.0, None).expect("first frame").1.curves[0].name, original_name);
+        assert_eq!(object.sampled(9.75, None).expect("before key").1.curves[0].name, original_name);
+        assert_eq!(object.sampled(10.0, None).expect("at key").1.curves[0].name, "frame ten");
+        let mut frame_twenty = frame_ten.clone();
+        frame_twenty.curves[0].name = "frame twenty".into();
+        object.frame_curve_files.insert(20, serde_json::to_value(&frame_twenty).expect("frame twenty JSON"));
+        assert_eq!(object.sampled(10.0, None).expect("unchanged first key").1.curves[0].name, "frame ten");
+        assert_eq!(object.sampled(25.0, None).expect("held second key").1.curves[0].name, "frame twenty");
+        assert_eq!(object.typed_curve_file().expect("unaltered source").curves[0].name, original_name);
+        let json = serde_json::to_string(&object).expect("serialize native object");
+        let reloaded: NativeNurbsObject = serde_json::from_str(&json).expect("deserialize native object");
+        assert_eq!(reloaded, object);
+        assert_eq!(reloaded.sampled(10.0, None).expect("reloaded first key").1.curves[0].name, "frame ten");
+        assert_eq!(reloaded.sampled(20.0, None).expect("reloaded second key").1.curves[0].name, "frame twenty");
+    }
+
+    #[test]
+    fn visibility_uses_stepped_keys_and_duplicate_channels_fail_validation() {
+        let mut obj = authored();
+        let track = NativeTrack { target: NativeTarget::Object, channel: NativeChannel::Visible,
+            keys: vec![key(1, 0.0), key(6, 1.0)] };
+        obj.tracks.push(track.clone());
+        assert!(!obj.sampled(5.9, None).expect("before key").0.visible);
+        assert!(obj.sampled(6.0, None).expect("at key").0.visible);
+        obj.tracks.push(track);
+        assert!(obj.typed_curve_file().is_err());
+    }
+}

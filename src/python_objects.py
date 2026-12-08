@@ -1,0 +1,798 @@
+# Loaded after the legacy bootstrap in the embedded interpreter. No external import path.
+from _anicraft import _object_api, _edit_menu
+import copy as _copy
+
+
+def _object_call(operation, **params):
+	return _json.loads(_object_api(operation, _json.dumps(params, allow_nan=False)))
+
+
+class _Snapshot:
+	def __init__(self, data):
+		self._data = data
+		return
+
+	@property
+	def name(self):
+		return self._data['name']
+
+	@property
+	def parameters(self):
+		return _copy.deepcopy(self._data.get('parameters'))
+
+	def get_parameters(self):
+		return self.parameters
+
+
+class _Binding:
+	"""One enumeration shares a revision token; unrelated edits invalidate it."""
+	def __init__(self, document, revision):
+		self.document = document
+		self.revision = revision
+		return
+
+	def read(self, scene, layer, keys=False, **address):
+		return _object_call('layer.details', document=self.document, revision=self.revision, scene=scene, layer=layer, keys=keys, **address)
+
+	def write(self, scene, layer, target, changes, **address):
+		result = _object_call('object.set_properties', document=self.document, revision=self.revision, scene=scene, layer=layer, target=target, changes=changes, **address)
+		self.revision = result['revision']
+		return
+
+
+class _Properties:
+	def get_parameters(self):
+		return self.parameters
+
+	def get_property(self, name):
+		return self.parameters[name]
+
+	def set_property(self, name, value):
+		self.set_properties(**{name:value})
+		return
+
+	def set_parameters(self, values):
+		self.set_properties(**values)
+		return
+
+
+def fx_catalog():
+	"""Return installed package schemas and discovery errors, without loading shaders."""
+	return _object_call('fx.catalog')
+
+
+class MotionBlur(_Properties):
+	def __init__(self, layer):
+		self._layer = layer
+		return
+
+	@property
+	def read_only(self):
+		return self._layer.read_only
+
+	@property
+	def parameters(self):
+		return self._layer.get_property('motion_blur')
+
+	@property
+	def enabled(self):
+		return self.parameters['enabled']
+
+	def set_properties(self, **changes):
+		if self.read_only:
+			raise PermissionError('Referenced motion blur is read-only')
+		params = self.parameters
+		unknown = changes.keys() - params.keys()
+		if unknown:
+			raise ValueError(f'Unknown motion blur properties: {sorted(unknown)}')
+		params.update(changes)
+		self._layer.set_property('motion_blur', params)
+		return
+
+
+class Effect(_Properties):
+	"""An assigned FX instance. Parameters are values, not an editable compositor graph."""
+	def __init__(self, layer, data):
+		self._layer = layer
+		self._id = data['instance_id']
+		self._package = data['package']
+		return
+
+	@property
+	def id(self):
+		return self._id
+
+	@property
+	def package(self):
+		return self._package
+
+	@property
+	def read_only(self):
+		return self._layer.read_only
+
+	def _entry(self):
+		for entry in self._layer.get_property('fx_stack'):
+			if entry['instance_id'] == self.id and entry['package'] == self.package:
+				return entry
+		raise ReferenceError('FX instance no longer exists')
+
+	@property
+	def schema(self):
+		return next((item for item in fx_catalog()['packages'] if item['package'] == self.package), None)
+
+	@property
+	def parameters(self):
+		entry = self._entry()
+		schema = self.schema
+		values = {p['name']:p['default'] for p in schema['parameters']} if schema is not None else {}
+		values.update(entry.get('parameters', {}))
+		if self.package == 'anicraft.composecraft.graph':
+			values = {'context':values.get('context', {})}
+		return _copy.deepcopy(values)
+
+	@property
+	def enabled(self):
+		return self._entry().get('enabled', True)
+
+	def configure(self, *, enabled=None, parameters=None):
+		if self.read_only:
+			raise PermissionError('Referenced FX are read-only')
+		self._entry()
+		changes = {}
+		if enabled is not None:
+			if type(enabled) is not bool:
+				raise TypeError('enabled must be bool')
+			changes['enabled'] = enabled
+		if parameters is not None:
+			if not isinstance(parameters, dict):
+				raise TypeError('parameters must be a dictionary')
+			changes['parameters'] = parameters
+		if changes:
+			self._layer._write('effect', changes, fx=self.id, package=self.package)
+		return
+
+	@property
+	def context(self):
+		if self.package != 'anicraft.composecraft.graph':
+			raise AttributeError('Context is available on ComposeCraft FX only')
+		return self.get_property('context')
+
+	def set_context(self, values):
+		if self.package != 'anicraft.composecraft.graph':
+			raise AttributeError('Context is available on ComposeCraft FX only')
+		self.set_property('context', values)
+		return
+
+	def update_context(self, **fields):
+		values = self.context
+		values.update(fields)
+		self.set_context(values)
+		return
+
+	def set_enabled(self, enabled):
+		self.configure(enabled=enabled)
+		return
+
+	def get_parameter(self, name):
+		return self.get_property(name)
+
+	def set_parameter(self, name, value):
+		self.set_property(name, value)
+		return
+
+	def set_properties(self, **changes):
+		self.configure(parameters=changes)
+		return
+
+
+class Layer(_Snapshot, _Properties):
+	def __init__(self, data, read_only=False, binding=None, scene=None):
+		super().__init__(data)
+		self._read_only = bool(read_only)
+		self._binding = binding
+		self._scene = scene
+		return
+
+	def _details(self, keys=False):
+		if self._binding is None:
+			return self._data
+		return self._binding.read(self._scene, self.id, keys)
+
+	@property
+	def parameters(self):
+		return _copy.deepcopy(self._details()['parameters'])
+
+	@property
+	def name(self):
+		return self.parameters['name']
+
+	@property
+	def id(self):
+		return self._data['parameters']['id']
+
+	@property
+	def kind(self):
+		return self._data['parameters']['kind']
+
+	@property
+	def children(self):
+		if self._binding is not None:
+			self._details()  # validate before walking the saved tree
+		return tuple(_layer(item, self.read_only, self._binding, self._scene) for item in self._data['children'])
+
+	@property
+	def read_only(self):
+		return self._read_only
+
+	def _write(self, target, changes, **address):
+		if self.read_only or self._binding is None:
+			raise PermissionError('Referenced or detached data are read-only')
+		self._binding.write(self._scene, self.id, target, changes, **address)
+		return
+
+	def set_properties(self, **changes):
+		self._write('layer', changes)
+		return
+
+	@property
+	def motion_blur(self):
+		return MotionBlur(self)
+
+	@property
+	def effects(self):
+		return tuple(Effect(self, entry) for entry in self.get_property('fx_stack'))
+
+	@property
+	def fx(self):
+		return self.effects
+
+	def get_effect(self, instance_id):
+		for effect in self.effects:
+			if effect.id == instance_id:
+				return effect
+		raise KeyError(instance_id)
+
+	@property
+	def keyframes(self):
+		return tuple(Keyframe(self, item) for item in self._details(True).get('keyframes', ()))
+
+	def get_keyframes(self):
+		return self.keyframes
+
+	def keyframe_at(self, frame):
+		if type(frame) is not int or frame < 0:
+			raise ValueError('Frame must be a nonnegative zero-based integer')
+		for key in self.keyframes:
+			if key.start <= frame < key.start + key.duration:
+				return key
+		return None
+
+	@property
+	def objects(self):
+		return tuple(obj for key in self.keyframes for obj in key.objects)
+
+	def get_objects(self):
+		return self.objects
+
+	def objects_at(self, frame):
+		key = self.keyframe_at(frame)
+		return () if key is None else key.objects
+
+	def iter_objects(self, recursive=True):
+		for key in self.keyframes:
+			yield from key.iter_objects(recursive=recursive)
+		return
+
+
+class LayerGroup(Layer):
+	def __iter__(self):
+		return iter(self.children)
+
+
+def _layer(data, read_only=False, binding=None, scene=None):
+	return (LayerGroup if data['group'] else Layer)(data, read_only, binding, scene)
+
+
+class Keyframe(_Properties):
+	def __init__(self, layer, data):
+		self._layer = layer
+		self._data = data
+		self._start = data['start']
+		return
+
+	def _current(self):
+		if self._layer._binding is None:
+			return self._data
+		return self._layer._binding.read(self._layer._scene, self._layer.id, start=self.start)
+
+	@property
+	def layer(self):
+		return self._layer
+
+	@property
+	def start(self):
+		return self._start
+
+	@property
+	def duration(self):
+		return self.parameters['duration']
+
+	@property
+	def read_only(self):
+		return self.layer.read_only
+
+	@property
+	def parameters(self):
+		data = self._current()
+		out = {k:v for k,v in data.items() if k != 'elements'}
+		for name in ('motion','sound','script'):
+			out.setdefault(name, None)
+		out.setdefault('hints', [])
+		return _copy.deepcopy(out)
+
+	@property
+	def objects(self):
+		return tuple(Object(self, {'id':item['id'], 'children':[]}, item) for item in self._current().get('elements', ()))
+
+	def get_objects(self):
+		return self.objects
+
+	def iter_objects(self, recursive=True):
+		for obj in self.objects:
+			yield obj
+			if recursive:
+				yield from obj.iter_objects()
+		return
+
+	def set_properties(self, **changes):
+		self.layer._write('keyframe', changes, start=self.start)
+		return
+
+
+def _kind(data):
+	value = data['kind']
+	if isinstance(value, str):
+		return value, {}
+	return next(iter(value.items()))
+
+
+def _rgba_hex(value):
+	if value is None:
+		return None
+	return '#' + ''.join(f'{max(0, min(255, int(float(value.get(k, 1.0))*255+0.5))):02x}' for k in ('r','g','b','a'))
+
+
+class Object(_Properties):
+	def __init__(self, keyframe, path, data):
+		self._keyframe = keyframe
+		self._path = _copy.deepcopy(path)
+		self._data = data
+		return
+
+	def _current(self):
+		if self.keyframe.layer._binding is None:
+			return self._data
+		layer = self.keyframe.layer
+		return layer._binding.read(layer._scene, layer.id, start=self.keyframe.start, path=self._path)
+
+	@property
+	def id(self):
+		return self._data['id']
+
+	@property
+	def keyframe(self):
+		return self._keyframe
+
+	@property
+	def read_only(self):
+		return self.keyframe.read_only
+
+	@property
+	def name(self):
+		return self.parameters['name']
+
+	@property
+	def kind(self):
+		return _kind(self._current())[0].lower()
+
+	@property
+	def parameters(self):
+		data = self._current()
+		kind, values = _kind(data)
+		out = {k:v for k,v in data.items() if k != 'kind'}
+		out['kind'] = kind.lower()
+		out['kind_data'] = {k:v for k,v in values.items() if k != 'members'}
+		out['alpha'] = data.get('color', {}).get('alpha', 1.0)
+		if kind == 'Shape':
+			fill = values.get('fill')
+			stroke = values.get('stroke')
+			out['fill_color'] = _rgba_hex(fill.get('Solid')) if isinstance(fill, dict) else None
+			out['stroke_color'] = _rgba_hex(stroke['color']) if stroke else None
+			out['stroke_width'] = stroke['width'] if stroke else None
+		elif kind == 'Symbol':
+			out.update({k:values.get(k) for k in ('symbol','loop_mode','first_frame','playback','pivot')})
+		elif kind == 'Text':
+			out['text'] = values['text']
+		return _copy.deepcopy(out)
+
+	@property
+	def children(self):
+		kind, values = _kind(self._current())
+		if kind != 'Group':
+			return ()
+		out = []
+		# Same back-to-front order as group_members; retain every authored key if present.
+		for layer in reversed(values['members']['layers']):
+			for key in layer['keyframes']:
+				for item in key['elements']:
+					path = _copy.deepcopy(self._path)
+					path['children'].append({'layer':layer['id'], 'start':key['start'], 'id':item['id']})
+					out.append(Object(self.keyframe, path, item))
+		return tuple(out)
+
+	def iter_objects(self, recursive=True):
+		for item in self.children:
+			yield item
+			if recursive:
+				yield from item.iter_objects()
+		return
+
+	def set_properties(self, **changes):
+		self.keyframe.layer._write('object', changes, start=self.keyframe.start, path=self._path)
+		return
+
+
+class Scene(_Snapshot, _Properties):
+	def __init__(self, data, reference=None, binding=None):
+		super().__init__(data)
+		self._reference = reference
+		self._binding = binding
+		return
+
+	@property
+	def parameters(self):
+		if self._binding is None:
+			return super().parameters
+		return _object_call('scene.details', document=self._binding.document, revision=self._binding.revision, scene=self.index)
+
+	@property
+	def name(self):
+		if not self.available:
+			return self._data['name']
+		return self.parameters['name']
+
+	def set_properties(self, **changes):
+		if self.read_only or self._binding is None:
+			raise PermissionError('Referenced or detached scenes are read-only')
+		self._binding.write(self.index, None, 'scene', changes)
+		return
+
+	def iter_layers(self, recursive=True):
+		def visit(items):
+			for layer in items:
+				yield layer
+				if recursive:
+					yield from visit(layer.children)
+			return
+		yield from visit(self.timeline)
+		return
+
+	@property
+	def index(self):
+		return self._data['index']
+
+	@property
+	def available(self):
+		return self._data['available']
+
+	@property
+	def read_only(self):
+		return self._data['read_only']
+
+	@property
+	def reference(self):
+		return self._reference
+
+	@property
+	def timeline(self):
+		if not self.available:
+			raise RuntimeError(self.reference.error if self.reference is not None else 'Scene is unavailable')
+		return tuple(_layer(item, self.read_only, self._binding, self.index) for item in self._data['timeline'])
+
+	def get_timeline(self):
+		return self.timeline
+
+
+class Reference(_Snapshot):
+	@property
+	def name(self):
+		return self.namespace
+
+	@property
+	def namespace(self):
+		return self._data['namespace']
+
+	@property
+	def kind(self):
+		return self._data['kind']
+
+	@property
+	def path(self):
+		return self._data['path']
+
+	@property
+	def enabled(self):
+		return self._data['enabled']
+
+	@property
+	def available(self):
+		return self._data['available']
+
+	@property
+	def error(self):
+		return self._data.get('error')
+
+	@property
+	def scenes(self):
+		return tuple(Scene(item, self) for item in self._data.get('scenes', ()))
+
+
+class Document:
+	def __init__(self, document_id):
+		self._id = int(document_id)
+		return
+
+	@property
+	def id(self):
+		return self._id
+
+	@property
+	def parameters(self):
+		return _object_call('document.info', document=self.id)
+
+	def get_parameters(self):
+		return self.parameters
+
+	@property
+	def name(self):
+		return self.parameters['name']
+
+	@property
+	def path(self):
+		return self.parameters['path']
+
+	@property
+	def dirty(self):
+		return self.parameters['dirty']
+
+	@property
+	def active(self):
+		return self.parameters['active']
+
+	@property
+	def scenes(self):
+		data = _object_call('document.contents', document=self.id)
+		refs = {(item['kind'], item['namespace']):Reference(item) for item in data['references']}
+		binding = _Binding(self.id, data['revision'])
+		return tuple(Scene(item, refs[(item['reference']['kind'], item['reference']['namespace'])], None) if item['reference'] is not None else Scene(item, binding=binding) for item in data['scenes'])
+
+	@property
+	def references(self):
+		return tuple(Reference(item) for item in _object_call('document.contents', document=self.id)['references'])
+
+	def save(self, path=None, *, overwrite=False):
+		return _object_call('document.save', document=self.id, path=None if path is None else _os.fsdecode(path), overwrite=bool(overwrite))['saved']
+
+	def save_as(self, path, *, overwrite=False):
+		return self.save(path, overwrite=overwrite)
+
+	def save_copy(self, path, *, overwrite=False):
+		return _object_call('document.save_copy', document=self.id, path=_os.fsdecode(path), overwrite=bool(overwrite))['saved']
+
+	def save_as_template(self, name, category='My Templates', *, overwrite=False):
+		return Template(_object_call('document.save_as_template', document=self.id, name=name, category=category, overwrite=bool(overwrite)))
+
+	def activate(self):
+		_object_call('document.activate', document=self.id)
+		return
+
+	def close(self):
+		# Deliberately does not discard dirty documents.
+		_object_call('document.close', document=self.id)
+		return
+
+	def __eq__(self, other):
+		return isinstance(other, Document) and self.id == other.id
+
+	def __hash__(self):
+		return hash(self.id)
+
+
+class Documents:
+	def __iter__(self):
+		return iter(tuple(Document(item['id']) for item in _object_call('documents')))
+
+	def __len__(self):
+		return len(_object_call('documents'))
+
+	def __getitem__(self, index):
+		return tuple(self)[index]
+
+	@property
+	def active(self):
+		id = _object_call('ui')['active_document']
+		return None if id is None else Document(id)
+
+	def get(self, document_id):
+		doc = Document(document_id)
+		doc.get_parameters()  # validate the live ID
+		return doc
+
+	def new(self, *, width=None, height=None, fps=None):
+		params = {k:v for k,v in (('width',width),('height',height),('fps',fps)) if v is not None}
+		return Document(_object_call('documents.new', **params)['id'])
+
+	def open(self, path):
+		return Document(_object_call('documents.open', path=_os.path.abspath(_os.fsdecode(path)))['id'])
+
+	def new_from_template(self, template):
+		if not isinstance(template, Template):
+			raise TypeError('Expected an anicraft.Template object')
+		params = {'template':template.id} if template.kind == 'builtin' else {'path':template.path}
+		return Document(_object_call('documents.new_from_template', **params)['id'])
+
+
+class Template(_Snapshot):
+	@property
+	def id(self):
+		return self._data['id']
+
+	@property
+	def kind(self):
+		return self._data['kind']
+
+	@property
+	def category(self):
+		return self._data['category']
+
+	@property
+	def path(self):
+		return self._data['path']
+
+	@property
+	def parameters(self):
+		return _copy.deepcopy(self._data)
+
+	def new_document(self):
+		return m.documents.new_from_template(self)
+
+
+class Templates:
+	def __iter__(self):
+		data = _object_call('templates')
+		return iter(tuple(Template(item) for item in data['builtin'] + data['user']))
+
+	def __len__(self):
+		data = _object_call('templates')
+		return len(data['builtin']) + len(data['user'])
+
+	def __getitem__(self, index):
+		return tuple(self)[index]
+
+	def get(self, template_id):
+		for template in self:
+			if template.id == template_id:
+				return template
+		raise KeyError(template_id)
+
+
+class Viewport:
+	@property
+	def parameters(self):
+		return _object_call('ui')['viewport']
+
+	def get_parameters(self):
+		return self.parameters
+
+	@property
+	def zoom(self):
+		return self.parameters['zoom']
+
+	@property
+	def pan(self):
+		return tuple(self.parameters['pan'])
+
+
+class Timeline:
+	@property
+	def parameters(self):
+		return _object_call('ui')['timeline']
+
+	def get_parameters(self):
+		return self.parameters
+
+	@property
+	def frame(self):
+		return self.parameters['frame']
+
+	@property
+	def frame_count(self):
+		return self.parameters['frame_count']
+
+
+class _MenuRegistry(Menu):
+	# The existing Menu class is preserved for handles returned by old add_menu().
+	def __init__(self):
+		self.path = []
+		return
+
+	def add_menu(self, path, **options):
+		parts = _path(path)
+		for count in range(1, len(parts)):
+			_register_menu(parts[:count], str(options.get('before', 'Help')))
+		return add_menu(parts, **options)
+
+	def add(self, path, callback, **options):
+		parts = _path(path)
+		if len(parts) < 2:
+			raise ValueError('A menu item needs a menu path and a label')
+		return self.add_menu(parts[:-1]).add_item(parts[-1], callback, **options)
+
+	def add_separator(self, path, label='__separator__'):
+		parts = _path(path)
+		self.add_menu(parts)
+		_add_item(parts, str(label), lambda: None, _json.dumps({'separator':True}))
+		return
+
+	def remove(self, path):
+		parts = _path(path)
+		if len(parts) < 2:
+			raise ValueError('Use remove_menu for a menu path')
+		return _edit_menu('remove_item', parts[:-1], parts[-1], False)
+
+	def remove_menu(self, path):
+		return _edit_menu('remove_menu', _path(path), '', False)
+
+	def set_enabled(self, path, enabled):
+		parts = _path(path)
+		if len(parts) < 2:
+			raise ValueError('A menu item needs a menu path and a label')
+		return _edit_menu('enabled', parts[:-1], parts[-1], bool(enabled))
+
+	def get_menus(self):
+		return tuple(get_menus())
+
+	def find(self, path):
+		return find_menu(path)
+
+
+class UI:
+	def __init__(self):
+		self.viewport = Viewport()
+		self.timeline = Timeline()
+		self.menu = _MenuRegistry()
+		return
+
+	@property
+	def active_document(self):
+		return m.documents.active
+
+	def activate_document(self, document):
+		if not isinstance(document, Document):
+			raise TypeError('Expected an anicraft.Document object')
+		document.activate()
+		return
+
+
+for _type in (Documents, Document, Templates, Template, Reference, Scene, Layer, LayerGroup, Keyframe, Object, UI, Viewport, Timeline, MotionBlur, Effect):
+	_type.__module__ = 'anicraft'
+	setattr(m, _type.__name__, _type)
+m.documents = Documents()
+m.templates = Templates()
+m.ui = UI()
+m.object_api_version = '1.0'
+
+m.lower_api_version = '1.0'
+
+m.fx_catalog = fx_catalog
+m.effects_api_version = "1.0"

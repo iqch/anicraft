@@ -95,3 +95,66 @@ fn grabbing_a_bone_along_its_length_moves_from_where_it_was_grabbed() {
     // The bone's end, by contrast, would have been pulled 75 px onto the pointer.
     assert!(armature::grab_point(&arm, &els, &pose, anicraft_doc::BoneId(999), press).is_none());
 }
+
+#[test]
+fn rig_geometry_requires_rest_pose_and_unlocked_artwork() {
+    let mut s = Session::new(anicraft_doc::Document::default());
+    let host = s.layer;
+    run(&mut s,"draw.path",json!({"d":"M0 0 L40 0 L40 20 Z","fill":"#335577","object":true}));
+    let output = run(&mut s,"bone.layer_chain",json!({"layer":host.0,"joints":[[0,0],[30,0],[60,20]]}));
+    let skeleton = LayerId(output["layer"].as_u64().unwrap());
+    let arm = s.timeline().layer(skeleton).and_then(|l| l.bone_data()).expect("child skeleton");
+    assert_eq!(arm.bones.len(),2);
+    assert!(s.timeline().layer(skeleton).is_some_and(|l| l.layer_rig.is_some() && l.armature.is_none()));
+    assert!(s.timeline().layer(skeleton).is_some_and(|l| !l.keyframes.is_empty() && l.keyframes[0].pose.0.len() >= 2));
+    run(&mut s,"layer.select",json!({"layer":host.0}));
+    assert!(s.execute("draw.path",&json!({"d":"M2 2 L20 2","fill":"#ff0000","object":true})).is_err());
+    run(&mut s,"bone.t_pose",json!({"layer":skeleton.0,"enabled":true}));
+    assert!(s.execute("draw.path",&json!({"d":"M2 2 L20 2","fill":"#ff0000","object":true})).is_ok());
+    run(&mut s,"layer.toggle_lock",json!({"layer":host.0}));
+    assert!(s.execute("draw.path",&json!({"d":"M3 3 L22 3","fill":"#ff0000","object":true})).is_err());
+}
+
+#[test]
+fn layer_skinning_switch_is_undoable_and_keeps_pose_and_joint_settings() {
+    let mut s = Session::new(anicraft_doc::Document::default());
+    let host = s.layer;
+    run(&mut s, "draw.path", json!({"d":"M0 0 L100 0 L100 80 Z", "fill":"#335577", "object":true}));
+    let created = run(&mut s, "bone.layer_chain", json!({"layer":host.0,"joints":[[0,0],[50,0],[100,0]]}));
+    let layer = LayerId(created["layer"].as_u64().unwrap());
+    let original = s.timeline().layer(layer).unwrap().clone();
+    let initial = original.bone_data().unwrap().clone();
+    assert_eq!(initial.skinning_method, armature::SkinningMethod::Geodesic);
+    let changed = run(&mut s, "bone.skinning", json!({"layer":layer.0,"method":"harmonic","iterations":96,"open_width":18.0}));
+    assert_eq!(changed["method"], "harmonic");
+    let current = s.timeline().layer(layer).unwrap();
+    let arm = current.bone_data().unwrap();
+    assert_eq!(arm.skinning_method, armature::SkinningMethod::Harmonic);
+    assert_eq!(arm.harmonic_iterations, 96);
+    assert_eq!(arm.harmonic_open_width, 18.0);
+    assert_eq!(arm.bones, initial.bones);
+    assert_eq!(arm.joint_styles, initial.joint_styles);
+    assert_eq!(current.keyframes, original.keyframes);
+    assert!(s.execute("bone.skinning", &json!({"layer":layer.0,"method":"unknown"})).is_err());
+    assert_eq!(s.timeline().layer(layer).unwrap().bone_data().unwrap().skinning_method, armature::SkinningMethod::Harmonic);
+    run(&mut s, "bone.skinning", json!({"layer":layer.0,"method":"geodesic"}));
+    assert_eq!(s.timeline().layer(layer).unwrap().bone_data().unwrap().skinning_method, armature::SkinningMethod::Geodesic);
+}
+
+#[test]
+fn rest_angle_is_not_editable_but_updates_from_tpose_joint_placement() {
+    let mut session = Session::new(anicraft_doc::Document::default());
+    let host = session.layer;
+    run(&mut session, "draw.path", json!({"d":"M0 0 L100 0 L100 50 Z","fill":"#225577","object":true}));
+    let created = run(&mut session, "bone.layer_chain", json!({"layer":host.0,"joints":[[0,0],[50,0],[100,50]]}));
+    let layer = LayerId(created["layer"].as_u64().unwrap());
+    run(&mut session, "bone.t_pose", json!({"layer":layer.0,"enabled":true}));
+    let arm = session.timeline().layer(layer).unwrap().bone_data().unwrap();
+    let ids: Vec<_> = arm.bones.iter().map(|b| b.id.0).collect();
+    let link = run(&mut session,"bone.angle_link_add",json!({"first":ids[0],"second":ids[1]}));
+    let before = link["rest_angle"].as_f64().unwrap();
+    assert!(session.execute("bone.angle_link_set", &json!({"id":link["id"],"rest_angle":180.0})).is_err());
+    run(&mut session,"bone.set_joint_rest",json!({"bone":ids[0],"end":false,"point":[0,35]}));
+    let after = session.timeline().layer(layer).unwrap().bone_data().unwrap().angle_links[0].rest_angle.to_degrees() as f64;
+    assert!((before - after).abs() > 1.0, "moving T-pose geometry recaptures the reference angle");
+}

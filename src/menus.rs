@@ -15,8 +15,16 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) {
     let top_names = top_names();
     let labels = top_labels();
     let keys = access_keys(&labels.iter().map(String::as_str).collect::<Vec<_>>());
-    app.menu_keys.before(&ctx);
-    let underline = app.menu_keys.show_keys;
+    // A real modal owns the input, including Alt/F10 and the menu bar. A
+    // non-modal tool window does not. Do not close popups inside the dialog.
+    let blocked = app.modal_open() || app.key_capture.is_some() || app.recovery.show || app.file_dialog_open();
+    if blocked {
+        app.menu_keys.suspend(&ctx);
+        ui.disable();
+    } else {
+        app.menu_keys.before(&ctx);
+    }
+    let underline = !blocked && app.menu_keys.show_keys;
     let mut tops = Vec::with_capacity(top_names.len());
     // Every title in the bar and where it is, for opening on hover (#455).
     let mut titles: Vec<(egui::Id, egui::Rect)> = Vec::with_capacity(top_names.len() + 1);
@@ -26,6 +34,7 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) {
         if platform::OS == Os::Mac {
             // The application menu, as every Mac app has (About, Settings, Quit).
             let r = ui.menu_button(text(Type::Body, "AniCraft").strong(), |ui| {
+                if blocked { return; }
                 ui.set_min_width(220.0);
                 if ui_item(ui, tr!("About AniCraft"), "", None) {
                     app.show_about = true;
@@ -39,6 +48,7 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
             });
+            if blocked { egui::Popup::close_id(&ctx, MenuKeys::popup(r.response.id)); }
             titles.push((r.response.id, r.response.rect));
         }
         // Windows and Linux: no name before the menus; the window title already shows it.
@@ -49,6 +59,7 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) {
             let displayed = label.clone();
             let title = if underline { egui::WidgetText::from(crate::theme::access_key_label(&displayed, key.map(|(i, _)| i))) } else { egui::WidgetText::from(displayed.as_str()) };
             let r = ui.menu_button(title, |ui| {
+                if blocked { return; }
                 ui.set_min_width(230.0);
                 // The menu's own area, which egui leaves anonymous: a menu named by its title.
                 ui.ctx().accesskit_node_builder(ui.layer_id().id.with("move"), |n| {
@@ -77,8 +88,17 @@ pub fn bar(app: &mut App, ui: &mut egui::Ui) {
             });
         }
     });
-    app.menu_keys.hover(&ctx, &titles);
-    app.menu_keys.after(&ctx, tops);
+    if blocked {
+        app.menu_keys.tops = tops;
+    } else {
+        app.menu_keys.hover(&ctx, &titles);
+        app.menu_keys.after(&ctx, tops);
+        // A menu command may itself have opened a modal during this pass.
+        if app.modal_open() || app.key_capture.is_some() || app.recovery.show || app.file_dialog_open() {
+            app.menu_keys.suspend(&ctx);
+            ctx.request_repaint();
+        }
+    }
 }
 
 /// The top menus' titles in the interface language.
@@ -301,6 +321,22 @@ impl MenuKeys {
         }
     }
 
+    /// Yield only the main menu's focus and popup state to a modal, without
+    /// restoring an obsolete focus or closing a colour picker in the dialog.
+    fn suspend(&mut self, ctx: &egui::Context) {
+        if !matches!(self.at(ctx), At::Elsewhere) {
+            ctx.memory_mut(|m| {
+                if let Some(f) = m.focused() {
+                    m.surrender_focus(f);
+                }
+            });
+        }
+        for top in &self.tops {
+            egui::Popup::close_id(ctx, Self::popup(*top));
+        }
+        *self = Self { tops: std::mem::take(&mut self.tops), ..Self::default() };
+    }
+
     /// The keyboard left the bar: a chosen item closed its menu (the keyboard goes back where it
     /// was), or a click went elsewhere (it stays there).
     fn settle(&mut self, ctx: &egui::Context, engaged: bool) {
@@ -471,7 +507,9 @@ fn enabled(app: &App, id: &str) -> bool {
     match id {
         "edit.undo" => app.s.can_undo(),
         "edit.redo" => app.s.can_redo(),
-        "edit.delete" | "edit.duplicate" | "modify.convert_to_symbol" | "modify.convert_to_bitmap" | "modify.break_apart" | "arrange.bring_to_front" | "arrange.send_to_back" => !app.s.selection.is_empty(),
+        "edit.delete" | "edit.duplicate" => !app.s.selection.is_empty() || !crate::native_tool::selected_ids(app).is_empty(),
+        "modify.convert_to_symbol" | "modify.convert_to_bitmap" | "modify.break_apart" => !app.s.selection.is_empty(),
+        "arrange.bring_to_front" | "arrange.send_to_back" | "arrange.bring_forward" | "arrange.send_backward" => !app.s.selection.is_empty() || !crate::native_tool::selected_ids(app).is_empty(),
         // Modify › Shape (ADR 0109): what the selection has for them.
         "modify.trace_bitmap" => crate::trace_dialog::has_bitmap(app),
         "modify.lines_to_fills" => selected_shape(app, |sh| sh.stroke.is_some()),
@@ -873,5 +911,27 @@ pub(crate) fn menu_contents(app: &mut App, ui: &mut egui::Ui, top: &str, cmds: &
             ui.label(text(Type::Caption, trn!("{n} command is scriptable with anicraft-cli", "{n} commands are scriptable with anicraft-cli", cmds.len())));
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod modal_menu_tests {
+    use super::*;
+
+    #[test]
+    fn modal_suspends_main_menu_but_not_a_dialog_popup() {
+        let ctx = egui::Context::default();
+        let top = egui::Id::unique("test_main_menu");
+        let dialog = egui::Id::unique("test_dialog_picker");
+        let mut keys = MenuKeys { tops: vec![top], ..MenuKeys::default() };
+        let _ = ctx.run_ui(egui::RawInput::default(), |_ui| {
+            egui::Popup::open_id(&ctx, MenuKeys::popup(top));
+            keys.suspend(&ctx);
+            assert!(!egui::Popup::is_id_open(&ctx, MenuKeys::popup(top)));
+            assert_eq!(keys.tops, vec![top]);
+            egui::Popup::open_id(&ctx, dialog);
+            keys.suspend(&ctx);
+            assert!(egui::Popup::is_id_open(&ctx, dialog));
+        });
     }
 }

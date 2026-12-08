@@ -11,6 +11,7 @@ mod bench_stroke;
 pub mod control;
 mod error;
 pub mod mcp;
+mod object_api;
 
 use std::ffi::OsString;
 use std::io::{BufRead, Write};

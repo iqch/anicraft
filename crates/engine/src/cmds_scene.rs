@@ -105,7 +105,7 @@ pub(crate) fn reid(s: &mut Session, tl: &Timeline) -> Timeline {
             }
         }
         let mut bone_ids = BTreeMap::<BoneId, BoneId>::new();
-        if let Some(armature) = &layer.armature {
+        if let Some(armature) = layer.bone_data() {
             // Shape-rig joints have element-sized IDs that do not necessarily
             // correspond to visible keyframe elements. They still need fresh IDs.
             for bone in &armature.bones {
@@ -118,7 +118,7 @@ pub(crate) fn reid(s: &mut Session, tl: &Timeline) -> Timeline {
             for skin in &armature.skins {
                 element_ids.entry(skin.shape).or_insert_with(|| ElementId(s.doc.alloc_id()));
             }
-            let mut armature = (**armature).clone();
+            let mut armature = armature.clone();
             for bone in &armature.bones {
                 bone_ids.insert(bone.id, BoneId(s.doc.alloc_id()));
             }
@@ -128,6 +128,9 @@ pub(crate) fn reid(s: &mut Session, tl: &Timeline) -> Timeline {
                 bone.child = element_ids.get(&bone.child).copied().unwrap_or(bone.child);
                 bone.shape = bone.shape.map(|shape| element_ids.get(&shape).copied().unwrap_or(shape));
             }
+            for joint in &mut armature.pinned_joints {
+                *joint = element_ids.get(joint).copied().unwrap_or(*joint);
+            }
             for skin in &mut armature.skins {
                 skin.shape = element_ids.get(&skin.shape).copied().unwrap_or(skin.shape);
                 for point in &mut skin.points {
@@ -136,7 +139,7 @@ pub(crate) fn reid(s: &mut Session, tl: &Timeline) -> Timeline {
                     }
                 }
             }
-            cloned.armature = Some(Arc::new(armature));
+            cloned.set_bone_data(armature);
         }
         let mut new_keys = Vec::with_capacity(layer.keyframes.len());
         for key in &layer.keyframes {
@@ -165,11 +168,75 @@ pub(crate) fn reid(s: &mut Session, tl: &Timeline) -> Timeline {
     Timeline { layers: result }
 }
 
+/// IDs of layers in a timeline, including the layers of nested Group elements.
+pub(crate) fn layer_ids_deep(tl: &Timeline, ids: &mut std::collections::HashSet<LayerId>) {
+    for layer in &tl.layers {
+        ids.insert(layer.id);
+        for key in &layer.keyframes {
+            for element in &key.elements {
+                if let anicraft_doc::ElementKind::Group { members } = &element.kind {
+                    layer_ids_deep(members, ids);
+                }
+            }
+        }
+    }
+}
+
+/// Copy authored native objects when `reid` duplicates scene/layer/group timelines.
+/// The source and target layers/elements preserve their order; only IDs are fresh.
+pub(crate) fn copy_native_for_reid(s: &mut Session, before: &Timeline, after: &mut Timeline) -> Result<()> {
+    fn collect(before: &Timeline, after: &Timeline, ids: &mut std::collections::HashMap<LayerId, LayerId>) {
+        for (old, new) in before.layers.iter().zip(&after.layers) {
+            ids.insert(old.id, new.id);
+            for (key_old, key_new) in old.keyframes.iter().zip(&new.keyframes) {
+                for (element_old, element_new) in key_old.elements.iter().zip(&key_new.elements) {
+                    if let (anicraft_doc::ElementKind::Group { members: a }, anicraft_doc::ElementKind::Group { members: b }) = (&element_old.kind, &element_new.kind) {
+                        collect(a, b, ids);
+                    }
+                }
+            }
+        }
+    }
+    let mut ids = std::collections::HashMap::new();
+    collect(before, after, &mut ids);
+    let copies: Vec<_> = s.doc.native_objects.iter().filter_map(|object| {
+        let anicraft_doc::NativeOwner::Layer(id) = object.owner else { return None };
+        ids.get(&id).copied().map(|new_id| (new_id, object.clone()))
+    }).collect();
+    if copies.len().saturating_add(s.doc.native_objects.len()) > anicraft_doc::MAX_NATIVE_OBJECTS {
+        return Err(EngineError::State("too many native objects to duplicate".into()));
+    }
+    let mut remap = std::collections::HashMap::new();
+    for (new_id, mut object) in copies {
+        let old_id = object.id;
+        object.id = s.doc.alloc_id();
+        object.owner = anicraft_doc::NativeOwner::Layer(new_id);
+        remap.insert(old_id, object.id);
+        Arc::make_mut(&mut s.doc.native_objects).push(object);
+    }
+    fn rebind(tl: &mut Timeline, remap: &std::collections::HashMap<u64, u64>) {
+        for layer in &mut tl.layers {
+            for key in &mut Arc::make_mut(layer).keyframes {
+                let key = Arc::make_mut(key);
+                for id in &mut key.native_ids { if let Some(new) = remap.get(id) { *id = *new; } }
+                for element in &mut key.elements {
+                    if let anicraft_doc::ElementKind::Group { members } = &mut Arc::make_mut(element).kind {
+                        rebind(members, remap);
+                    }
+                }
+            }
+        }
+    }
+    rebind(after, &remap);
+    Ok(())
+}
+
 fn duplicate_scene(s: &mut Session, p: &Value) -> Result<Value> {
     check_room(s)?;
     let i = target_scene(s, p)?;
     let Some(src) = s.doc.scenes.get(i).cloned() else { return Err(EngineError::State("no such scene".into())) };
-    let timeline = reid(s, &src.timeline);
+    let mut timeline = reid(s, &src.timeline);
+    copy_native_for_reid(s, &src.timeline, &mut timeline)?;
     let name = unused_name(s, &format!("{} copy", src.name));
     s.doc.scenes.insert(i + 1, Arc::new(Scene { name, description: src.description.clone(), duration_frames: src.duration_frames, timeline, guides: src.guides.clone() }));
     open_scene(s, i + 1);
@@ -208,7 +275,13 @@ fn delete_scene(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::State("a movie needs at least one scene".into()));
     }
     let i = target_scene(s, p)?;
+    let mut removed_layers = std::collections::HashSet::new();
+    layer_ids_deep(&s.doc.scenes[i].timeline, &mut removed_layers);
     s.doc.scenes.remove(i);
+    if s.doc.native_objects.iter().any(|o| matches!(o.owner, anicraft_doc::NativeOwner::Layer(id) if removed_layers.contains(&id))) {
+        Arc::make_mut(&mut s.doc.native_objects).retain(|o| !matches!(o.owner, anicraft_doc::NativeOwner::Layer(id) if removed_layers.contains(&id)));
+    }
+    s.doc.prune_native_routing();
     if i < s.scene {
         // The same scene is still open at its new index.
         s.scene -= 1;

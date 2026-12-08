@@ -1064,8 +1064,8 @@ pub fn filters(cmd: &str) -> (&'static str, &'static [&'static str]) {
         "file.export_svg" => (tr_noop!("SVG image"), &["svg"]),
         "file.export_lottie" => (tr_noop!("Lottie animation"), &["json"]),
         "file.export_html" => (tr_noop!("Web page"), &["html", "htm"]),
-        "file.import" => (tr_noop!("Drawing, image or sound"), &["svg", "png", "jpg", "jpeg", "bmp", "tif", "tiff", "exr", "wav", "wave", "ogg", "oga", "mp3"]),
-        "file.import_to_library" => (tr_noop!("Sound, image or drawing"), &["wav", "wave", "ogg", "oga", "mp3", "png", "jpg", "jpeg", "bmp", "tif", "tiff", "exr", "svg"]),
+        "file.import" => (tr_noop!("Drawing, USD, NURBS JSON, image or sound"), &["svg", "json", "usd", "usdz", "usda", "usdc", "png", "jpg", "jpeg", "bmp", "tif", "tiff", "exr", "wav", "wave", "ogg", "oga", "mp3"]),
+        "file.import_to_library" => (tr_noop!("Sound, image, drawing or USD"), &["wav", "wave", "ogg", "oga", "mp3", "png", "jpg", "jpeg", "bmp", "tif", "tiff", "exr", "svg", "usd", "usdz", "usda", "usdc"]),
         "file.export_audio" => (tr_noop!("WAV sound"), &["wav"]),
         "file.export_sprite_sheet" => (tr_noop!("PNG sprite sheet"), &["png"]),
         "file.export_video" => (tr_noop!("Video (WebM or MP4)"), &["webm", "mp4"]),
@@ -1105,7 +1105,21 @@ pub(crate) fn split_suggestion(default_name: &str) -> (Option<PathBuf>, String) 
 /// Keep the real picker lazy so even its construction is skipped in tests.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn native_file_dialog(pick: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
-    if cfg!(test) { None } else { pick() }
+    if cfg!(test) { return None; }
+    #[cfg(all(windows, feature = "python"))]
+    let _tools = crate::win_tool_windows::PickerGuard::new();
+    pick()
+}
+
+/// All synchronous pickers use the main native window on Windows. Other platforms
+/// keep their existing behavior (macOS async sheets have their own parent).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn file_picker() -> rfd::FileDialog {
+    let dialog = rfd::FileDialog::new();
+    #[cfg(all(windows, feature = "python"))]
+    return crate::win_tool_windows::parent_picker(dialog);
+    #[cfg(not(all(windows, feature = "python")))]
+    dialog
 }
 
 /// Shows the platform's own dialog (Windows common dialog, macOS panel, Linux XDG portal), with
@@ -1114,7 +1128,7 @@ pub fn native_file_dialog(pick: impl FnOnce() -> Option<PathBuf>) -> Option<Path
 pub fn file_dialog(cmd: &str, title: &str, default_name: &str) -> Option<PathBuf> {
     let (label, exts) = filters(cmd);
     native_file_dialog(|| {
-        let (label, d) = (crate::i18n::t(label), rfd::FileDialog::new().set_title(title));
+        let (label, d) = (crate::i18n::t(label), crate::platform::file_picker().set_title(title));
         match cmd {
             c if reads_file(c) => d.add_filter(label, exts).pick_file(),
             "file.export_png_sequence" | "file.export_svg_sequence" => d.pick_folder(),
@@ -1188,7 +1202,7 @@ pub fn start_file_dialog(cmd: &str, title: &str, default_name: &str, window: &ef
 #[cfg(all(not(target_arch = "wasm32"), not(target_os = "macos")))]
 pub fn save_dialog(title: &str, label: &str, ext: &str, dir: Option<&std::path::Path>, default_name: &str) -> Option<PathBuf> {
     native_file_dialog(|| {
-        let mut d = rfd::FileDialog::new().set_title(title).add_filter(label, &[ext]).set_file_name(default_name);
+        let mut d = crate::platform::file_picker().set_title(title).add_filter(label, &[ext]).set_file_name(default_name);
         if let Some(dir) = dir.filter(|d| d.is_dir()) {
             d = d.set_directory(dir);
         }
@@ -1444,6 +1458,12 @@ mod tests {
     /// fails after the choice.
     #[test]
     fn import_filters_include_supported_sound_aliases() {
+        assert!(filters("file.import").1.contains(&"json"), "Import to Stage must show Craft NURBS JSON files");
+        for cmd in ["file.import", "file.import_to_library"] {
+            for ext in ["usd", "usdz", "usda", "usdc"] {
+                assert!(filters(cmd).1.contains(&ext), "{cmd} must show .{ext} Hydra files");
+            }
+        }
         for cmd in ["file.import", "file.import_to_library"] {
             let (_, extensions) = filters(cmd);
             for ext in ["wav", "wave", "ogg", "oga", "vorbis", "mp3", "aif", "flac", "m4a"] {

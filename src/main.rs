@@ -1,7 +1,7 @@
 //! AniCraft desktop app.
 //!
 //! ```text
-//! anicraft [file.anicraft] [--control <port>] [--bridge-control <port>] [--screenshot out.png] [--renderer wgpu|gl] [--open <panel>]
+//! anicraft [file.anicraft] [--control <port>] [--screenshot out.png] [--renderer wgpu|gl] [--open <panel>]
 //!          [--theme dark|light|high-contrast] [--scale <percent>] [--lang <code>|auto|pseudo]
 //! anicraft --version
 //! ```
@@ -59,6 +59,8 @@ mod gpu_stage;
 mod gpu_fx;
 mod fx_panel;
 #[cfg(not(target_arch = "wasm32"))]
+mod usd_hydra;
+#[cfg(not(target_arch = "wasm32"))]
 mod composecraft_fx;
 mod fx_spline;
 #[cfg(not(target_arch = "wasm32"))]
@@ -71,7 +73,6 @@ mod launch_profile;
 mod library;
 mod menus;
 #[cfg(not(target_arch = "wasm32"))]
-mod legacy_remote;
 #[cfg(not(target_arch = "wasm32"))]
 mod freeze_diag;
 #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
@@ -80,6 +81,7 @@ mod python;
 mod updates;
 mod mixed;
 mod motion_editor;
+mod native_tool;
 mod movie_explorer;
 mod sequence_editor;
 mod references_editor;
@@ -109,6 +111,8 @@ mod profile_root;
 mod recent;
 #[cfg(not(target_arch = "wasm32"))]
 mod remote;
+#[cfg(not(target_arch = "wasm32"))]
+mod object_service;
 mod rich_edit;
 mod rulers;
 mod scale_grid;
@@ -133,6 +137,8 @@ mod trace_dialog;
 mod web;
 mod widthtool;
 mod windows;
+#[cfg(all(windows, feature = "python"))]
+mod win_tool_windows;
 mod xform;
 mod workspaces_window;
 
@@ -211,7 +217,7 @@ struct Nightly {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn run(attempt: startup::Attempt, file: Option<&Path>, shot: Option<PathBuf>, open: Option<String>, look: Look, bridge_control: Option<u16>, mcp_control: Option<u16>, nightly: Nightly) -> eframe::Result {
+fn run(attempt: startup::Attempt, file: Option<&Path>, shot: Option<PathBuf>, open: Option<String>, look: Look, mcp_control: Option<u16>, nightly: Nightly) -> eframe::Result {
     let options = attempt.options(eframe::NativeOptions {
         viewport: platform::viewport(egui::ViewportBuilder::default().with_title(platform::name()).with_inner_size([1600.0, 940.0]).with_min_inner_size([960.0, 600.0])),
         ..Default::default()
@@ -257,11 +263,6 @@ fn run(attempt: startup::Attempt, file: Option<&Path>, shot: Option<PathBuf>, op
             if file_given.is_some() {
                 a.tabs.keep_first();
             }
-            if let Some(port) = bridge_control {
-                if let Err(error) = a.legacy_remote.activate(port, cc.egui_ctx.clone()) {
-                    a.status_err(tr!("API Control could not start on 127.0.0.1:{port}: {error}", port = port, error = error));
-                }
-            }
             if let Some(s) = a.shot.as_mut() {
                 s.width = look.shot_width;
             }
@@ -306,8 +307,6 @@ struct Args {
     file: Option<PathBuf>,
     open: Option<String>,
     renderer: Option<String>,
-    /// `--bridge-control <port>`: explicitly enabled localhost JSON bridge.
-    bridge_control: Option<u16>,
     look: Look,
     /// `--control <port>`: the authenticated live control port (ADR 0104).
     mcp_control: Option<u16>,
@@ -324,13 +323,6 @@ enum Print {
     CheckTheme(PathBuf),
 }
 
-/// The local API listener never uses port 0 (an unspecified ephemeral port).
-#[cfg(not(target_arch = "wasm32"))]
-fn bridge_control_port(value: &str) -> Result<u16, String> {
-    value.parse::<u16>().ok().filter(|p| *p != 0)
-        .ok_or_else(|| format!("--bridge-control needs a port number from 1 to 65535, not `{value}`")) // i18n-exempt: English CLI argument error
-}
-
 /// Reads the arguments (without the program name). `Err` is the message for a bad one.
 #[cfg(not(target_arch = "wasm32"))]
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -344,15 +336,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             // i18n-exempt: a console message
             // i18n-exempt: a console message
             "--renderer" => out.renderer = Some(args.next().filter(|value| !value.starts_with('-')).ok_or("--renderer needs a renderer name")?),
-            "--bridge-control" => {
-                if out.bridge_control.is_some() { return Err("--bridge-control given twice".into()); } // i18n-exempt: English CLI argument error
-                let value = args.next().ok_or("--bridge-control needs a port number from 1 to 65535")?; // i18n-exempt: English CLI argument error
-                out.bridge_control = Some(bridge_control_port(&value)?);
-            },
-            other if other.starts_with("--bridge-control=") => {
-                if out.bridge_control.is_some() { return Err("--bridge-control given twice".into()); } // i18n-exempt: English CLI argument error
-                out.bridge_control = Some(bridge_control_port(&other["--bridge-control=".len()..])?);
-            },
+            "--bridge-control" => return Err("--bridge-control has been removed; use --control PORT and MCP Streamable HTTP at /mcp".into()),
+            other if other.starts_with("--bridge-control=") => return Err("--bridge-control has been removed; use --control PORT and MCP".into()),
             "--control" => {
                 if out.mcp_control.is_some() { return Err("--control given twice".into()); } // i18n-exempt: CLI argument error
                 out.mcp_control = Some(anicraft_cli::control::parse_port(&args.next().unwrap_or_default()).map_err(|e| format!("--control: {e}"))?); // i18n-exempt: CLI argument error
@@ -404,16 +389,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             other => out.file = Some(PathBuf::from(other)),
         }
     }
-    if out.bridge_control.is_some() && out.bridge_control == out.mcp_control {
-        return Err("--bridge-control and --control need different ports".into()); // i18n-exempt: English CLI argument error
-    }
     Ok(out)
 }
 
 /// `--help` (the console's text, in English).
 #[cfg(not(target_arch = "wasm32"))]
 // i18n-exempt: the --help console text
-const HELP: &str = "anicraft [file.anicraft|file.fla|file.xfl] [--version] [--screenshot out.png [--shot-width <px>]] [--renderer gl|wgpu|vulkan|dx12|metal] [--theme dark|light|high-contrast|<file>.json] [--check-theme <file>.json] [--scale <percent>] [--lang <code>|auto|pseudo] [--bridge-control <port>] [--control <port>] [--open palette|shortcuts|helpbone|lastscene|start|drop|droplibrary|select|selectzoom|about|files|confirm|transform|shapecommands|expandfill|softenfill|tracebitmap|docsettings|origins|pivot|layeropacity|points|merge|rawparts|rawedit|rawsub|rawpoints|rawsnap|rulers|editguides|editgrid|symboledit|groups|combine|nineslice|nineslicedit|brush|brushing|polystar|paintinside|drawingedit|shapeenvelope|brushlibrary|brushcurve|paintbrush|eraser|erasing|erasemerge|tiltbrush|eyedropper|pen|frames|span|bucket|tlzoom|tlwide|motion|motionspan|motionpath|motionpoints|motionedit|motionpins|motionpinsspan|hints|hintsend|camera|cameraview|bones|springbones|shapebones|shapeweights|mixedbones|layerdepth|layerdepthview|filters|strokes|prefs|licenses|zoom|recovery|plugins|actions|script|scriptproblems|testmovie|testmovieinside|testscript|textfields|testtext|htmltext|embedfield|richtext|softmask|pathtext|pathedit|button|testhits|exporthtml|publish|publishreport|publishanim|sound|envelope|ease|easepreset|plugineases|pluginexport|pluginexportwindow|library|librarymenu|libraryfolders|colour|layerprops|frameview|layercolour|timelinepolish|layerselect|dock|dockicons|floattabs|docknarrow|workspaces|animator|designer|gradient|gradientbucket|swatches|swatchpanel|video|videoimport|datachart|datatable]\n\
+const HELP: &str = "anicraft [file.anicraft|file.fla|file.xfl] [--version] [--screenshot out.png [--shot-width <px>]] [--renderer gl|wgpu|vulkan|dx12|metal] [--theme dark|light|high-contrast|<file>.json] [--check-theme <file>.json] [--scale <percent>] [--lang <code>|auto|pseudo] [--control <port>] [--open palette|shortcuts|helpbone|lastscene|start|drop|droplibrary|select|selectzoom|about|files|confirm|transform|shapecommands|expandfill|softenfill|tracebitmap|docsettings|origins|pivot|layeropacity|points|merge|rawparts|rawedit|rawsub|rawpoints|rawsnap|rulers|editguides|editgrid|symboledit|groups|combine|nineslice|nineslicedit|brush|brushing|polystar|paintinside|drawingedit|shapeenvelope|brushlibrary|brushcurve|paintbrush|eraser|erasing|erasemerge|tiltbrush|eyedropper|pen|frames|span|bucket|tlzoom|tlwide|motion|motionspan|motionpath|motionpoints|motionedit|motionpins|motionpinsspan|hints|hintsend|camera|cameraview|bones|springbones|shapebones|shapeweights|mixedbones|layerdepth|layerdepthview|filters|strokes|prefs|licenses|zoom|recovery|plugins|actions|script|scriptproblems|testmovie|testmovieinside|testscript|textfields|testtext|htmltext|embedfield|richtext|softmask|pathtext|pathedit|button|testhits|exporthtml|publish|publishreport|publishanim|sound|envelope|ease|easepreset|plugineases|pluginexport|pluginexportwindow|library|librarymenu|libraryfolders|colour|layerprops|frameview|layercolour|timelinepolish|layerselect|dock|dockicons|floattabs|docknarrow|workspaces|animator|designer|gradient|gradientbucket|swatches|swatchpanel|video|videoimport|datachart|datatable]\n\
      --renderer   the window's graphics (also ANICRAFT_RENDERER); default automatic, falling back to OpenGL\n\
      --theme      a built-in look, or a theme file of your own, for this run only\n\
      --check-theme  says whether a theme file would be used (exit 0) or why it is refused (exit 1)\n\
@@ -423,7 +405,6 @@ const HELP: &str = "anicraft [file.anicraft|file.fla|file.xfl] [--version] [--sc
      --theme      the interface palette for this run (not saved)\n\
      --scale      the interface scale for this run, 75 to 200 (not saved)\n\
      --lang       the interface language for this run (not saved); pseudo tests the layout\n\
-     --bridge-control  legacy localhost JSON API for VectorCraft Bridge (explicit opt-in)\n\
      --control    lets an assistant edit this window live through a port on this computer\n\
                   (also ANICRAFT_CONTROL_PORT; 9878 by convention; see docs/control-protocol.md)\n\
      Headless use: anicraft-cli --help";
@@ -599,16 +580,9 @@ fn main() -> eframe::Result {
         }
         None => {}
     }
-    let Args { shot, file, open, renderer, look, bridge_control, mcp_control, .. } = args;
-    // Both remote services are explicit stable-only services. The environment selects MCP only.
-    let bridge_control = if platform::stable_services_allowed() { bridge_control } else { None };
+    let Args { shot, file, open, renderer, look, mcp_control, .. } = args;
+    // The authenticated MCP port is AniCraft's only external integration endpoint.
     let mcp_control = if platform::stable_services_allowed() { control_port(mcp_control) } else { None };
-    // macOS hands documents over as Apple Events, the one that launched the app included: listen
-    // from before the event loop starts until it ends (ADR 0062).
-    if bridge_control.is_some() && bridge_control == mcp_control {
-        eprintln!("--bridge-control and --control (or ANICRAFT_CONTROL_PORT) need different ports"); // i18n-exempt: English CLI argument error
-        std::process::exit(1);
-    }
     let _documents = platform::listen_for_documents();
 
     // The window: the graphics asked for, then this platform's order down to OpenGL. A way that
@@ -648,7 +622,7 @@ fn main() -> eframe::Result {
             for (n, attempt) in attempts.iter().enumerate() {
                 startup::trying(attempt, n + 1, attempts.len());
                 let mut unwound = false;
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(*attempt, file.as_deref(), shot.clone(), open.clone(), look.clone(), bridge_control, mcp_control, nightly.clone())));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(*attempt, file.as_deref(), shot.clone(), open.clone(), look.clone(), mcp_control, nightly.clone())));
                 crate::freeze_diag::mark(crate::freeze_diag::Phase::EventLoopReturned);
                 why = match result {
                     Ok(Ok(())) => {
@@ -755,11 +729,8 @@ mod args_tests {
         assert_eq!(parse(&["--screenshot", "a.png", "--shot-width", "1200"]).look.shot_width, Some(1200));
         assert!(parse_args(["--shot-width".to_string(), "9".to_string()]).is_err());
         assert_eq!(parse(&["--version"]).print, Some(Print::Version));
-        assert_eq!(parse(&["--bridge-control", "7980"]).bridge_control, Some(7980));
-        assert_eq!(parse(&["--bridge-control=7980"]).bridge_control, Some(7980));
-        for params in [vec!["--bridge-control"], vec!["--bridge-control", "0"], vec!["--bridge-control=65536"], vec!["--bridge-control", "abc"], vec!["--bridge-control", "7980", "--bridge-control", "7979"]] {
-            assert!(parse_args(params.iter().map(|s| (*s).to_string())).is_err(), "{params:?}");
-        }
+        assert!(parse_args(["--bridge-control", "7980"].map(str::to_owned)).is_err());
+        assert!(parse_args(["--bridge-control=7980"].map(str::to_owned)).is_err());
         // A theme file of the user's (ADR 0117), for a run or only to check it.
         assert_eq!(parse(&["--theme", "themes/Plum.JSON"]).look.theme_file, Some(PathBuf::from("themes/Plum.JSON")));
         assert_eq!(parse(&["--theme", "light"]).look.theme, Some(theme::Palette::Light));
@@ -781,9 +752,6 @@ mod args_tests {
         for bad in [&["--control"][..], &["--control", "0"], &["--control", "99999"], &["--control", "port"]] {
             assert!(parse_args(bad.iter().map(|a| a.to_string())).is_err(), "{bad:?}");
         }
-        let both = parse(&["--bridge-control=7980", "--control=9878"]);
-        assert_eq!((both.bridge_control, both.mcp_control), (Some(7980), Some(9878)));
-        assert!(parse_args(["--bridge-control", "7980", "--control", "7980"].map(str::to_owned)).is_err());
         assert!(parse_args(["--control", "9878", "--control=9879"].map(str::to_owned)).is_err());
         // And the file opens: the session starts with it, not the sample.
         let dir = std::env::temp_dir().join(format!("anicraft-shell-args-{}", std::process::id()));

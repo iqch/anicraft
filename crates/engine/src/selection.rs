@@ -194,6 +194,7 @@ impl Session {
     pub fn selectable(&self, layer: LayerId) -> bool {
         let tl = self.timeline();
         let Some(i) = tl.layers.iter().position(|l| l.id == layer) else { return false };
+        if tl.bone_sublayer(layer).is_some_and(|rig| !rig.bone_data().is_some_and(|a| a.t_pose)) { return false; }
         tl.layers.get(i).is_some_and(|l| l.visible && !l.locked && l.kind != LayerKind::Folder) && !tl.locked_by_folder(layer) && !tl.hidden_by_folder(i)
     }
 

@@ -47,7 +47,7 @@ pub fn missing_at(app: &App, layer: LayerId, element: ElementId) -> bool {
 
 fn picked_file(dst: &mut String, app: &App) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(p) = crate::platform::native_file_dialog(|| rfd::FileDialog::new().add_filter("AniCraft", &["anicraft"]).pick_file()) {
+    if let Some(p) = crate::platform::native_file_dialog(|| crate::platform::file_picker().add_filter("AniCraft", &["anicraft"]).pick_file()) {
         let parent = app.s.path.as_ref().and_then(|p| p.parent());
         *dst = parent.and_then(|base| p.strip_prefix(base).ok()).unwrap_or(p.as_path()).display().to_string();
         return true;

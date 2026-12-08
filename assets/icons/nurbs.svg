@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 24 24">
+  <defs>
+    <style>
+      .cls-1{fill:none;stroke:currentColor;stroke-linecap:round;stroke-linejoin:round}
+      .cls-2{fill:none;stroke:currentColor;stroke-width:0.75;stroke-linecap:round;stroke-linejoin:round}
+      .cls-3{fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+      .cls-4{fill:none;stroke:currentColor;stroke-width:0.5;stroke-miterlimit:10}
+    </style>
+  </defs>
+  <title>spline.svg</title>
+  <g id="Layer_1" data-name="Layer 1">
+    <path d="M21 5 C21 6.105 20.105 7 19 7 C17.895 7 17 6.105 17 5 C17 3.895 17.895 3 19 3 C20.105 3 21 3.895 21 5 Z" class="cls-1"/>
+    <path d="M5.639 3.986 C5.639 4.829 4.956 5.513 4.113 5.513 C3.27 5.513 2.586 4.829 2.586 3.986 C2.586 3.143 3.27 2.46 4.113 2.46 C4.956 2.46 5.639 3.143 5.639 3.986 Z" class="cls-2"/>
+    <path d="M7 19 C7 20.105 6.105 21 5 21 C3.895 21 3 20.105 3 19 C3 17.895 3.895 17 5 17 C6.105 17 7 17.895 7 19 Z" class="cls-1"/>
+    <path d="M5 17 C5 10.373 10.373 5 17 5" class="cls-3"/>
+    <path d="M4.113 5.664 L3.919 17.478" class="cls-4"/>
+    <path d="M5.406 4.377 L17.12 4.317" class="cls-4"/>
+  </g>
+</svg>

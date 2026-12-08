@@ -756,6 +756,47 @@ fn put(e: &mut Element, d: &TextBlock) -> Result<(TextBlock, Option<String>)> {
     Ok((block, note))
 }
 
+/// Shared by the selection command and the addressed object API, including text layout.
+fn edit_element(e: &mut Element, p: &Value, new_text: Option<&str>, cp: &CharPatch, pp: &ParaPatch) -> Result<(TextBlock, Option<String>)> {
+    let ElementKind::Text(t) = &e.kind else { return Err(EngineError::State("Object is not text".into())); };
+    let text = new_text.map(str::to_owned).unwrap_or_else(|| t.text.clone());
+    // Fields may be empty (a script or the viewer fills them); static text may not.
+    if text.trim().is_empty() && t.field.is_none() {
+        return Err(EngineError::Param("'text' is empty (delete the text instead)".into()));
+    }
+    // The text changed: the runs follow; then new runs and paragraphs, if given.
+    let mut d = retext(t, &text);
+    let runs = runs_param(p, &d.char_style())?.unwrap_or_else(|| d.styled_runs());
+    let paras = paragraphs_param(p, &d.para_style())?.unwrap_or_else(|| d.paragraph_styles());
+    // Style keys apply to every character and paragraph.
+    let n = d.char_count();
+    let runs = if cp.is_empty() { runs } else { rt::restyle_runs(&runs, 0, n, |st| cp.apply(st)) };
+    let paras: Vec<ParagraphStyle> = paras
+        .into_iter()
+        .map(|mut q| {
+            pp.apply(&mut q);
+            q
+        })
+        .collect();
+    d.set_styles(runs, paras);
+    if t.field.is_some() {
+        d.box_width = width_param(p, Some(t.box_width))?.unwrap_or(t.box_width).max(1.0);
+    } else {
+        d.width = width_param(p, t.width)?;
+    }
+    put(e, &d)
+}
+
+pub(crate) fn edit_authored_text(e: &mut Element, p: &Value) -> Result<()> {
+    let new_text = opt_str(p, "text")?;
+    if new_text.is_some_and(|t| t.chars().count() > anicraft_text::MAX_CHARS) {
+        return Err(EngineError::Param(format!("text is limited to {} characters per block", anicraft_text::MAX_CHARS)));
+    }
+    let (cp, pp) = (CharPatch::parse(p)?, ParaPatch::parse(p)?);
+    edit_element(e, p, new_text, &cp, &pp)?;
+    Ok(())
+}
+
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let new_text = opt_str(p, "text")?.map(str::to_string);
     if new_text.as_ref().is_some_and(|t| t.chars().count() > anicraft_text::MAX_CHARS) {
@@ -766,33 +807,8 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let mut edited = 0;
     let mut last = None;
     for e in s.selected_elements_mut()? {
-        let ElementKind::Text(t) = &e.kind else { continue };
-        let text = new_text.clone().unwrap_or_else(|| t.text.clone());
-        // Fields may be empty (a script or the viewer fills them); static text may not.
-        if text.trim().is_empty() && t.field.is_none() {
-            return Err(EngineError::Param("'text' is empty (delete the text instead)".into()));
-        }
-        // The text changed: the runs follow; then new runs and paragraphs, if given.
-        let mut d = retext(t, &text);
-        let runs = runs_param(p, &d.char_style())?.unwrap_or_else(|| d.styled_runs());
-        let paras = paragraphs_param(p, &d.para_style())?.unwrap_or_else(|| d.paragraph_styles());
-        // Style keys apply to every character and paragraph.
-        let n = d.char_count();
-        let runs = if cp.is_empty() { runs } else { rt::restyle_runs(&runs, 0, n, |st| cp.apply(st)) };
-        let paras: Vec<ParagraphStyle> = paras
-            .into_iter()
-            .map(|mut q| {
-                pp.apply(&mut q);
-                q
-            })
-            .collect();
-        d.set_styles(runs, paras);
-        if t.field.is_some() {
-            d.box_width = width_param(p, Some(t.box_width))?.unwrap_or(t.box_width).max(1.0);
-        } else {
-            d.width = width_param(p, t.width)?;
-        }
-        let (block, note) = put(e, &d)?;
+        if !matches!(&e.kind, ElementKind::Text(_)) { continue; }
+        let (block, note) = edit_element(e, p, new_text.as_deref(), &cp, &pp)?;
         notes.extend(note);
         last = Some(block);
         edited += 1;

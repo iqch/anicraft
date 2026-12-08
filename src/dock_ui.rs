@@ -174,6 +174,7 @@ pub(crate) fn region(p: Panel) -> Region {
 pub fn panel_icon(p: Panel) -> Icon {
     match p {
         Panel::Properties => Icon::PanelProperties,
+        Panel::Hydra => Icon::PanelProperties,
         Panel::Align => Icon::AlignLeft,
         Panel::Colour => Icon::Ink,
         Panel::Swatches => Icon::PanelSwatches,
@@ -986,6 +987,17 @@ pub fn panel_body(app: &mut App, ui: &mut egui::Ui, p: Panel) {
     let scroll = |salt: &'static str| egui::ScrollArea::vertical().id_salt(salt).auto_shrink([false, false]);
     let held = |ui: &mut egui::Ui| ui.set_max_width(width);
     match p {
+        Panel::Hydra => {
+            scroll("hydra").show(ui, |ui| {
+                held(ui);
+                pad(12, 8).show(ui, |ui| {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    crate::usd_hydra::panel(app,ui);
+                    #[cfg(target_arch = "wasm32")]
+                    ui.label("Native Hydra requires the desktop application");
+                });
+            });
+        }
         Panel::Properties => {
             scroll("props").show(ui, |ui| {
                 held(ui);

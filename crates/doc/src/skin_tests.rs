@@ -300,3 +300,104 @@ fn skinning_is_fast() {
     println!("2,000 anchors × 16 bones: bind {bind:?}, deform {per:?}");
     assert!(per.as_millis() < 50, "{per:?}");
 }
+
+#[test]
+fn geodesic_mapping_follows_connected_contours_and_normalises_bone_weights() {
+    let points = [Vec2::new(0.0,0.0), Vec2::new(30.0,0.0), Vec2::new(60.0,0.0), Vec2::new(90.0,0.0)];
+    let segments = [(B1,Vec2::new(0.0,0.0),Vec2::new(10.0,0.0)), (B2,Vec2::new(80.0,0.0),Vec2::new(90.0,0.0))];
+    let open = geodesic_polyline_bindings(&points,&segments,false);
+    assert_eq!(open.len(),points.len());
+    assert!(open[0].bones.iter().any(|b| b.0 == B1));
+    assert!(open[3].bones.iter().any(|b| b.0 == B2));
+    for binding in &open {
+        let total: f32 = binding.bones.iter().map(|b| b.1).sum();
+        assert!((total-1.0).abs() < 0.001, "geodesic influences must be normalised");
+    }
+    let mut path = Path::new();
+    path.move_to(points[0]);
+    path.line_to(points[1]);
+    path.move_to(Vec2::new(800.0,0.0));
+    path.line_to(Vec2::new(830.0,0.0));
+    let isolated = geodesic_path_bindings(&path,&Affine::IDENTITY,&segments);
+    assert_eq!(isolated.len(),4);
+    assert!(isolated.iter().all(|b| b.bones.iter().all(|i| i.1.is_finite())));
+}
+
+#[test]
+fn attraction_areas_are_hard_geodesic_limits_and_do_not_reach_remote_points() {
+    let bone = BoneId(909);
+    let segment = (bone, Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0));
+    let area = [(bone, 15.0, 25.0)];
+    // Interpolated circles and the path along the bone form a finite capture
+    // region. A single candidate outside it must remain unbound, rather than
+    // being normalized back to 100% weight.
+    let outside = geodesic_polyline_bindings_with_attraction(&[Vec2::new(0.0, 50.0), Vec2::new(0.0, 70.0)], &[segment], false, &area);
+    assert!(outside.iter().all(|binding| binding.bones.is_empty()), "outside the capture radius cannot bind");
+    let inside = geodesic_polyline_bindings_with_attraction(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(40.0, 0.0)], &[segment], false, &area);
+    assert!(inside.iter().all(|binding| binding.weight(bone) > 0.0), "interior points should still bind");
+    assert_eq!(attraction_score_soft(Vec2::new(0.0, 70.0), 70.0, segment.1, segment.2, Capture::from_legacy(bone, 15.0, 25.0)), 0.0);
+    // A tiny capture zone halfway along an extremely long bone must not
+    // disappear just because the projection falls between sampled stations.
+    assert!(attraction_score_soft(Vec2::new(500.5, 0.0), 0.5, Vec2::ZERO, Vec2::new(1000.0, 0.0), Capture::from_legacy(bone, 1.0, 1.0)) > 0.0);
+}
+
+
+#[test]
+fn dual_capture_radii_have_full_region_soft_falloff_and_hard_outer_limit() {
+    let id = BoneId(991);
+    let head = Vec2::new(0.0, 0.0);
+    let tail = Vec2::new(100.0, 0.0);
+    let area = Capture { bone: id, head_inner: 8.0, head_outer: 20.0, tail_inner: 12.0, tail_outer: 30.0 };
+    let score = |distance: f32| attraction_score_soft(Vec2::new(50.0, distance), distance, head, tail, area);
+    assert!((score(3.0) - 1.0).abs() < 1e-6);
+    assert!(score(17.0) > 0.0 && score(17.0) < 1.0);
+    assert_eq!(score(31.0), 0.0);
+    let points = [Vec2::new(50.0, 3.0), Vec2::new(50.0, 17.0), Vec2::new(50.0, 31.0)];
+    let bindings = geodesic_polyline_bindings_with_capture(&points, &[(id, head, tail)], false, &[area]);
+    assert_eq!(bindings[0].weight(id), 1.0);
+    assert_eq!(bindings[1].weight(id), 1.0, "a sole nonzero score must normalize to full attachment");
+    assert!(bindings[2].bones.is_empty(), "outside the outer capture radius must remain unbound");
+}
+
+#[test]
+fn legacy_layer_bone_keeps_inner_capture_implicit_after_serialization() {
+    let bone = bone(BoneId(992), TAIL, ElementId(988), Vec2::ZERO, Vec2::new(100.0, 0.0));
+    let mut data = serde_json::to_value(&bone).expect("bone serialize");
+    let obj = data.as_object_mut().expect("object");
+    obj.remove("attraction_head_inner");
+    obj.remove("attraction_tail_inner");
+    let restored: Bone = serde_json::from_value(data).expect("legacy bone");
+    assert!((restored.head_inner() - restored.attraction_head * 0.6).abs() < 1e-6);
+    assert!((restored.tail_inner() - restored.attraction_tail * 0.6).abs() < 1e-6);
+}
+
+#[test]
+fn a_single_shape_skin_influence_fully_transforms_even_with_raw_fractional_weight() {
+    let id = BoneId(996);
+    let mut path = Path::new();
+    path.move_to(Vec2::new(0.0, 0.0));
+    let mut skin = Skin::new(TAIL, Arc::new(path));
+    skin.points[0].bones = vec![Influence(id, 0.25)];
+    let matrices = HashMap::from([(id, Affine::translate(20.0, 0.0))]);
+    let result = deform_with_matrices(&skin, &matrices);
+    let point = anchors(&result)[0];
+    assert!((point.x - 20.0).abs() < 1e-5, "sole influence must not mix with the rest pose: {point:?}");
+}
+
+#[test]
+fn soft_capture_scores_fade_but_single_bone_bindings_remain_full_inside_outer_radius() {
+    let id = BoneId(997);
+    let head = Vec2::new(0.0, 0.0);
+    let tail = Vec2::new(100.0, 0.0);
+    let area = Capture { bone: id, head_inner: 10.0, head_outer: 30.0, tail_inner: 10.0, tail_outer: 30.0 };
+    let points = [5.0, 12.0, 20.0, 28.0, 30.0].map(|y| Vec2::new(50.0, y));
+    let raw: Vec<f32> = points.iter().map(|&point| attraction_score_soft(point, point.y, head, tail, area)).collect();
+    assert!((raw[0] - 1.0).abs() < 1e-5);
+    assert!(raw.windows(2).all(|pair| pair[0] > pair[1]), "raw scores must fade smoothly: {raw:?}");
+    assert_eq!(raw[4], 0.0);
+    let bindings = geodesic_polyline_bindings_with_capture(&points, &[(id, head, tail)], false, &[area]);
+    for binding in bindings.iter().take(4) {
+        assert_eq!(binding.weight(id), 1.0, "nonzero falloff with one bone is normalized");
+    }
+    assert!(bindings[4].bones.is_empty());
+}

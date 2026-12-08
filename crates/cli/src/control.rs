@@ -1,18 +1,13 @@
-//! The live control channel (ADR 0104, `docs/control-protocol.md`): the desktop app's control
-//! port, and the client `anicraft-cli mcp --bridge <port>` uses to reach it.
+//! The in-process AniCraft MCP Streamable HTTP server. A GUI client connects directly to
+//! `http://127.0.0.1:<port>/mcp`; no command-line process or private TCP protocol is involved.
+//! Tool execution is delegated to the GUI frame loop through `Server::try_recv`.
 //!
-//! The app listens on `127.0.0.1` only. Each connection carries one JSON object per line each
-//! way, answered in order. Every request carries the run's token, which the app writes to
-//! `control.json` in the AniCraft settings folder, so a client running as the same user finds it
-//! with no setup. The tools are the MCP server's ([`crate::mcp::tools`], [`crate::mcp::call_tool`]),
-//! so live and headless never drift.
-//!
-//! Nothing here touches the window: [`listen`] hands each tool call to whoever drains
-//! [`Server::try_recv`] (the app's frame loop), with a channel for the answer.
+//! This module also retains an optional HTTP MCP client for the headless CLI's `--bridge` mode.
 
 use crate::mcp;
 use anicraft_engine::access::Roots;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -21,37 +16,24 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
-/// The wire protocol's version, reported by `hello`. 2: `tools.call` carries the caller's
-/// automation roots, and a call without them may touch no file (ADR 0124).
-pub const PROTOCOL: u32 = 2;
-/// The port AniCraft's documentation and shortcuts use (VectorCraft 7979, CadCraft 7980,
-/// FilmCraft 9876, EffectCraft 9877).
 pub const DEFAULT_PORT: u16 = 9878;
-/// Longest request or reply line, in bytes.
-pub const MAX_LINE: usize = 4 * 1024 * 1024;
-/// Most connections open at once.
+/// The maximum size of a single MCP HTTP request. Larger SVG payloads use the upload tools.
+pub const MAX_BODY: usize = 4 * 1024 * 1024;
 pub const MAX_CONNECTIONS: usize = 16;
-/// How long a tool call may wait for the app (a frame, or the end of the person's drag).
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-/// Extra time the connection waits past the deadline: a call that started just before it
-/// still gets its real answer.
 const GRACE: Duration = Duration::from_secs(10);
-/// How long a new connection may take to send its first request with the right token. Past it
-/// the connection closes, so a program that connects and says nothing can't hold one of the
-/// [`MAX_CONNECTIONS`] places.
 pub const FIRST_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
-/// Overrides the generated token on both sides (CI, power users).
 pub const TOKEN_ENV: &str = "ANICRAFT_CONTROL_TOKEN";
-/// Where the bridge reads `control.json` from, when it isn't in the settings folder.
 pub const FILE_ENV: &str = "ANICRAFT_CONTROL_FILE";
-/// The port when `--control` isn't given.
 pub const PORT_ENV: &str = "ANICRAFT_CONTROL_PORT";
-/// The file the app writes in the settings folder while its control port is open.
 pub const CONTROL_FILE: &str = "control.json";
+pub const MCP_PATH: &str = "/mcp";
+pub const MCP_VERSION: &str = "2025-11-25";
+const HTTP_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+const MAX_HEADER_LINE: usize = 8192;
+const MAX_HEADERS: usize = 16 * 1024;
+const MAX_RESPONSE: usize = 16 * 1024 * 1024;
 
-/// AniCraft's settings folder: %APPDATA%\AniCraft, ~/Library/Application Support/AniCraft, or
-/// $XDG_CONFIG_HOME/anicraft (default ~/.config/anicraft). The shell's `platform::config_dir`
-/// owns this rule; a shell test keeps the two the same (this crate can't use the shell).
 pub fn settings_dir() -> Option<PathBuf> {
     let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if cfg!(windows) {
@@ -63,26 +45,20 @@ pub fn settings_dir() -> Option<PathBuf> {
     }
 }
 
-/// Where the bridge looks for `control.json`: `ANICRAFT_CONTROL_FILE` when set (a portable
-/// install keeps the file in its own data folder, which this crate can't find), else the
-/// settings folder.
 pub fn control_file() -> Option<PathBuf> {
     std::env::var_os(FILE_ENV).filter(|v| !v.is_empty()).map(PathBuf::from).or_else(|| settings_dir().map(|d| d.join(CONTROL_FILE)))
 }
 
-/// `ANICRAFT_CONTROL_TOKEN`, when set and not blank.
 pub fn token_from_env() -> Option<String> {
-    std::env::var(TOKEN_ENV).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty())
+    std::env::var(TOKEN_ENV).ok().map(|t| t.trim().to_string()).filter(|t| !t.is_empty() && t.bytes().all(|b| (0x21..=0x7e).contains(&b)))
 }
 
-/// A fresh token: 32 random bytes from the operating system, as 64 hex digits.
 pub fn new_token() -> Result<String, String> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| format!("no random numbers from the system: {e}"))?;
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Reads a port: a number from 1 to 65535.
 pub fn parse_port(s: &str) -> Result<u16, String> {
     match s.trim().parse::<u16>() {
         Ok(p) if p > 0 => Ok(p),
@@ -90,7 +66,6 @@ pub fn parse_port(s: &str) -> Result<u16, String> {
     }
 }
 
-/// What `control.json` holds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ControlFile {
     pub port: u16,
@@ -101,126 +76,49 @@ pub struct ControlFile {
 
 impl ControlFile {
     pub fn to_json(&self) -> Value {
-        json!({"port": self.port, "token": self.token, "pid": self.pid, "version": self.version})
+        json!({"port": self.port, "token": self.token, "pid": self.pid, "version": self.version,
+            "transport": "streamable-http", "endpoint": format!("http://127.0.0.1:{}{MCP_PATH}", self.port),
+            "protocolVersion": MCP_VERSION})
     }
     pub fn parse(text: &str) -> Result<ControlFile, String> {
         let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("{CONTROL_FILE} is not JSON: {e}"))?;
         let token = v.get("token").and_then(Value::as_str).filter(|t| !t.is_empty()).ok_or_else(|| format!("{CONTROL_FILE} has no token"))?;
-        let port = v.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).ok_or_else(|| format!("{CONTROL_FILE} has no port"))?;
+        let port = v.get("port").and_then(Value::as_u64).and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0).ok_or_else(|| format!("{CONTROL_FILE} has no port"))?;
         let pid = v.get("pid").and_then(Value::as_u64).and_then(|p| u32::try_from(p).ok()).unwrap_or(0);
         let version = v.get("version").and_then(Value::as_str).unwrap_or("").to_string();
         Ok(ControlFile { port, token: token.to_string(), pid, version })
     }
 }
 
-/// Why a line could not be read.
-#[derive(Debug)]
-pub enum LineError {
-    TooLong,
-    NotText,
-    Io(std::io::Error),
-}
-
-/// Reads one line (without its line break), at most `limit` bytes; `Ok(None)` at the end.
-pub fn read_line<R: BufRead>(r: &mut R, limit: usize) -> Result<Option<String>, LineError> {
-    let mut buf = Vec::new();
-    let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-    let n = r.by_ref().take(cap).read_until(b'\n', &mut buf).map_err(LineError::Io)?;
-    if n == 0 {
-        return Ok(None);
-    }
-    if buf.last() == Some(&b'\n') {
-        buf.pop();
-    } else if buf.len() > limit {
-        return Err(LineError::TooLong);
-    }
-    if buf.len() > limit {
-        return Err(LineError::TooLong);
-    }
-    if buf.last() == Some(&b'\r') {
-        buf.pop();
-    }
-    String::from_utf8(buf).map(Some).map_err(|_| LineError::NotText)
-}
-
-/// One request off the wire.
-#[derive(Debug, PartialEq)]
-pub struct Incoming {
-    pub id: Value,
-    pub token: Option<String>,
-    pub method: String,
-    pub params: Value,
-}
-
-/// Reads a request line: a JSON object with a string `method`. Anything else (an HTTP request
-/// line, which is how a web page's `fetch` to localhost begins, included) is refused.
-pub fn parse_request(line: &str) -> Result<Incoming, String> {
-    let v: Value = serde_json::from_str(line.trim_start_matches('\u{feff}')).map_err(|_| "expected one JSON object per line, such as {\"id\":1,\"token\":\"…\",\"method\":\"hello\"}".to_string())?;
-    let Value::Object(mut o) = v else { return Err("expected a JSON object".into()) };
-    let method = match o.remove("method") {
-        Some(Value::String(m)) => m,
-        _ => return Err("the request needs a string \"method\"".into()),
-    };
-    let token = match o.remove("token") {
-        Some(Value::String(t)) => Some(t),
-        _ => None,
-    };
-    Ok(Incoming { id: o.remove("id").unwrap_or(Value::Null), token, method, params: o.remove("params").unwrap_or_else(|| json!({})) })
-}
-
-/// Compares tokens in time that doesn't depend on where they differ.
+/// Constant-time comparison, including a refusal for an empty expected token.
 pub fn token_matches(given: Option<&str>, expected: &str) -> bool {
     let Some(given) = given else { return false };
     let (a, b) = (given.as_bytes(), expected.as_bytes());
     a.len() == b.len() && !b.is_empty() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
-fn ok(id: &Value, result: Value) -> Value {
-    json!({"id": id, "ok": true, "result": result})
-}
+pub const BUSY: &str = "AniCraft was busy for 60 s, so this MCP call was not run. Try again.";
 
-fn fail(id: &Value, error: impl Into<String>) -> Value {
-    json!({"id": id, "ok": false, "error": error.into()})
-}
-
-/// The message when a tool call never got its turn.
-pub const BUSY: &str = "AniCraft was busy for 60 s (an edit in progress in the window, such as a drag, typing or a plug-in dialog), so this call was not run. Try again.";
-
-/// A tool call waiting for the app's frame loop.
 pub struct Request {
     pub name: String,
     pub arguments: Value,
-    /// The folders the caller's commands may use; none at all when it sent none.
     roots: Arc<Roots>,
     deadline: Instant,
     reply: Sender<Result<Value, String>>,
 }
 
 impl Request {
-    /// Whether it can change the document (and so waits for the person's own gesture to end).
-    pub fn changes_document(&self) -> bool {
-        mcp::tool_changes_document(&self.name)
-    }
-    /// Past its deadline: it must not run any more (the client was told it didn't).
-    pub fn expired(&self) -> bool {
-        Instant::now() >= self.deadline
-    }
-    /// Runs it on `host` and sends the answer; an expired request is refused instead.
+    pub fn changes_document(&self) -> bool { mcp::tool_changes_document(&self.name) }
+    pub fn expired(&self) -> bool { Instant::now() >= self.deadline }
     pub fn run<H: mcp::Host + ?Sized>(self, host: &mut H) {
         let result = if self.expired() { Err(BUSY.to_string()) } else { mcp::call_tool_in(host, &self.name, &self.arguments, Some(&self.roots)) };
         let _ = self.reply.send(result);
     }
-    /// Answers without running (the app is closing).
-    pub fn refuse(self, why: &str) {
-        let _ = self.reply.send(Err(why.to_string()));
-    }
+    pub fn refuse(self, why: &str) { let _ = self.reply.send(Err(why.to_string())); }
 }
 
-/// Wakes the app's frame loop (`egui::Context::request_repaint`), from any thread.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
-/// An open control port. Dropping it stops listening and frees the port (a window that opens
-/// again in the same run, ADR 0092, can then listen on it again).
 pub struct Server {
     pub port: u16,
     rx: Receiver<Request>,
@@ -230,25 +128,18 @@ pub struct Server {
 impl Drop for Server {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        // `accept` only returns for a connection: make one, so the listener thread sees the flag.
         let _ = TcpStream::connect_timeout(&SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.port)), Duration::from_secs(1));
     }
 }
 
 impl Server {
-    /// The next waiting tool call, if any.
-    pub fn try_recv(&self) -> Option<Request> {
-        self.rx.try_recv().ok()
-    }
+    pub fn try_recv(&self) -> Option<Request> { self.rx.try_recv().ok() }
 }
 
-/// Opens the control port on `127.0.0.1:port`. Tool calls arrive through [`Server::try_recv`];
-/// `wake` is called whenever one is waiting.
 pub fn listen(port: u16, token: String, wake: Wake) -> std::io::Result<Server> {
     listen_with(port, token, wake, FIRST_REQUEST_TIMEOUT)
 }
 
-/// [`listen`], with the time a new connection has to send its first good request.
 pub fn listen_with(port: u16, token: String, wake: Wake, first_request: Duration) -> std::io::Result<Server> {
     let listener = TcpListener::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))?;
     let port = listener.local_addr()?.port();
@@ -256,110 +147,34 @@ pub fn listen_with(port: u16, token: String, wake: Wake, first_request: Duration
     let token: Arc<str> = token.into();
     let stop = Arc::new(AtomicBool::new(false));
     let stopped = stop.clone();
-    std::thread::Builder::new().name("anicraft-control".into()).spawn(move || accept_loop(&listener, &token, &tx, &wake, &stopped, first_request))?;
+    std::thread::Builder::new().name("anicraft-mcp-http".into()).spawn(move || accept_loop(&listener, &token, &tx, &wake, &stopped, first_request))?;
     Ok(Server { port, rx, stop })
 }
 
 fn accept_loop(listener: &TcpListener, token: &Arc<str>, tx: &Sender<Request>, wake: &Wake, stop: &AtomicBool, first_request: Duration) {
     let active = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
-        // The server was dropped: stop, which closes the listener and frees the port.
-        if stop.load(Ordering::SeqCst) {
-            return;
-        }
-        let Ok(mut stream) = stream else { continue };
-        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        if stop.load(Ordering::SeqCst) { return; }
+        let Ok(stream) = stream else { continue };
         if active.fetch_add(1, Ordering::SeqCst) >= MAX_CONNECTIONS {
             active.fetch_sub(1, Ordering::SeqCst);
-            let _ = writeln!(stream, "{}", fail(&Value::Null, format!("too many connections (at most {MAX_CONNECTIONS})")));
             continue;
         }
         let (token, tx, wake, active2) = (token.clone(), tx.clone(), wake.clone(), active.clone());
-        let spawned = std::thread::Builder::new().name("anicraft-control-conn".into()).spawn(move || {
-            serve_connection(stream, &token, &tx, &wake, first_request);
+        let spawned = std::thread::Builder::new().name("anicraft-mcp-conn".into()).spawn(move || {
+            serve_http(stream, &token, &tx, &wake, first_request);
             active2.fetch_sub(1, Ordering::SeqCst);
         });
-        if spawned.is_err() {
-            active.fetch_sub(1, Ordering::SeqCst);
-        }
+        if spawned.is_err() { active.fetch_sub(1, Ordering::SeqCst); }
     }
 }
 
-/// One connection: requests in order, until the client leaves or sends something it shouldn't.
-fn serve_connection(stream: TcpStream, token: &str, tx: &Sender<Request>, wake: &Wake, first_request: Duration) {
-    let Ok(read_half) = stream.try_clone() else { return };
-    // Until the first request with the right token, reads time out (see the constant).
-    let _ = read_half.set_read_timeout(Some(first_request));
-    let mut known = false;
-    let mut reader = BufReader::new(read_half);
-    let mut out = stream;
-    loop {
-        let line = match read_line(&mut reader, MAX_LINE) {
-            Ok(Some(l)) => l,
-            Ok(None) | Err(LineError::Io(_)) => return,
-            Err(LineError::TooLong) => {
-                let _ = writeln!(out, "{}", fail(&Value::Null, format!("request longer than {} MiB", MAX_LINE / (1024 * 1024))));
-                return close_after_reply(&out, &mut reader);
-            }
-            Err(LineError::NotText) => {
-                let _ = writeln!(out, "{}", fail(&Value::Null, "the request is not UTF-8 text"));
-                return close_after_reply(&out, &mut reader);
-            }
-        };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let (reply, keep_open) = answer(&line, token, tx, wake);
-        if writeln!(out, "{reply}").and_then(|()| out.flush()).is_err() {
-            return;
-        }
-        if !keep_open {
-            return close_after_reply(&out, &mut reader);
-        }
-        // Only a request with the right token keeps the connection open: from here on the
-        // client may be idle for as long as it likes (an assistant between calls).
-        if !known {
-            known = true;
-            // On the reading handle itself: Windows keeps the timeout per handle, not per socket.
-            let _ = reader.get_ref().set_read_timeout(None);
-        }
-    }
-}
-
-/// Most a refused client may still send after its reply before the connection is cut, and for
-/// how long (see [`close_after_reply`]).
-const DRAIN_BYTES: u64 = 2 * MAX_LINE as u64;
-const DRAIN_TIME: Duration = Duration::from_secs(2);
-
-/// Closes a connection after a refusal so the client still reads the reply. Closing a socket
-/// with unread input makes the system reset the connection, and a reset may discard the reply
-/// before the client reads it (macOS does). So: no more writes, then read and drop what the
-/// client is still sending, bounded in bytes and time, then close.
-fn close_after_reply(out: &TcpStream, reader: &mut BufReader<TcpStream>) {
-    let _ = out.shutdown(std::net::Shutdown::Write);
-    let _ = reader.get_ref().set_read_timeout(Some(DRAIN_TIME));
-    let started = Instant::now();
-    let mut buf = [0u8; 64 * 1024];
-    let mut left = DRAIN_BYTES;
-    // Bytes already buffered count too.
-    let buffered = reader.buffer().len();
-    reader.consume(buffered);
-    while left > 0 && started.elapsed() < DRAIN_TIME {
-        match reader.get_mut().read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => left = left.saturating_sub(n as u64),
-        }
-    }
-}
-
-/// The automation roots a `tools.call` carries: `{"read": [folder, …], "write": folder}`,
-/// absolute. Without them the call may touch no file at all.
+/// The automation roots for a tool call, transmitted as MCP `_meta["anicraft/roots"]`.
+/// When absent, no filesystem access is allowed; inline VectorCraft SVG needs no roots.
 pub fn parse_roots(v: Option<&Value>) -> Result<Roots, String> {
     let Some(v) = v.filter(|v| !v.is_null()) else { return Ok(Roots::none()) };
-    let bad = || "\"roots\" must be {\"read\": [folder, …], \"write\": folder} with absolute paths".to_string();
-    if !v.is_object() {
-        return Err(bad());
-    }
+    let bad = || "anicraft/roots must be {\"read\": [folder, …], \"write\": folder} with absolute paths".to_string();
+    if !v.is_object() { return Err(bad()); }
     let absolute = |v: &Value| v.as_str().map(PathBuf::from).filter(|p| p.is_absolute()).ok_or_else(bad);
     let read = match v.get("read") {
         None | Some(Value::Null) => Vec::new(),
@@ -373,65 +188,209 @@ pub fn parse_roots(v: Option<&Value>) -> Result<Roots, String> {
     Roots::new(&read, write.as_deref())
 }
 
-/// The reply to one request line, and whether the connection stays open.
-fn answer(line: &str, token: &str, tx: &Sender<Request>, wake: &Wake) -> (Value, bool) {
-    let req = match parse_request(line) {
-        Ok(r) => r,
-        Err(e) => return (fail(&Value::Null, e), false),
-    };
-    if !token_matches(req.token.as_deref(), token) {
-        let why = if req.token.is_none() { "missing token" } else { "wrong token" };
-        return (fail(&req.id, format!("{why}: send the \"token\" from {CONTROL_FILE} in AniCraft's settings folder (or {TOKEN_ENV})")), false);
+#[derive(Debug)]
+struct HttpRequest {
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+#[derive(Debug)]
+struct HttpFailure { status: u16, message: String }
+
+impl HttpFailure {
+    fn new(status: u16, message: impl Into<String>) -> Self { Self { status, message: message.into() } }
+}
+
+fn read_http_line<R: BufRead>(reader: &mut R) -> Result<String, HttpFailure> {
+    let mut line = Vec::new();
+    let n = reader.take((MAX_HEADER_LINE + 2) as u64).read_until(b'\n', &mut line).map_err(|_| HttpFailure::new(400, "incomplete HTTP headers"))?;
+    if n == 0 || line.last() != Some(&b'\n') || n > MAX_HEADER_LINE + 1 { return Err(HttpFailure::new(431, "HTTP header line too long")); }
+    line.pop();
+    if line.last() == Some(&b'\r') { line.pop(); }
+    String::from_utf8(line).map_err(|_| HttpFailure::new(400, "HTTP headers must be ASCII/UTF-8"))
+}
+
+fn read_http(reader: &mut BufReader<TcpStream>, port: u16, token: &str) -> Result<HttpRequest, HttpFailure> {
+    let first = read_http_line(reader)?;
+    let words: Vec<_> = first.split(' ').collect();
+    if words.len() != 3 || words[2] != "HTTP/1.1" { return Err(HttpFailure::new(400, "HTTP/1.1 required")); }
+    let (method, path) = (words[0].to_string(), words[1].to_string());
+    let mut headers = BTreeMap::new();
+    let mut total = first.len();
+    loop {
+        let line = read_http_line(reader)?;
+        total += line.len() + 2;
+        if total > MAX_HEADERS { return Err(HttpFailure::new(431, "HTTP headers too large")); }
+        if line.is_empty() { break; }
+        let Some((k, v)) = line.split_once(':') else { return Err(HttpFailure::new(400, "malformed HTTP header")) };
+        if k.is_empty() || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') { return Err(HttpFailure::new(400, "invalid HTTP header name")); }
+        if headers.insert(k.to_ascii_lowercase(), v.trim().to_string()).is_some() { return Err(HttpFailure::new(400, "duplicate HTTP header")); }
     }
-    let id = &req.id;
-    match req.method.as_str() {
-        "hello" => (ok(id, json!({"app": "AniCraft", "version": env!("CARGO_PKG_VERSION"), "protocol": PROTOCOL})), true),
-        "tools.list" => (ok(id, mcp::tools()), true),
-        "tools.call" => {
-            let Some(name) = req.params.get("name").and_then(Value::as_str) else { return (fail(id, "tools.call needs a tool \"name\" in params"), true) };
-            let arguments = req.params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            let roots = match parse_roots(req.params.get("roots")) {
-                Ok(r) => Arc::new(r),
-                Err(e) => return (fail(id, e), true),
+    let host = headers.get("host").map(String::as_str).unwrap_or_default().to_ascii_lowercase();
+    if host != format!("127.0.0.1:{port}") && host != format!("localhost:{port}") {
+        return Err(HttpFailure::new(403, "loopback Host required"));
+    }
+    if let Some(origin) = headers.get("origin") {
+        let origin = origin.to_ascii_lowercase();
+        if origin != format!("http://127.0.0.1:{port}") && origin != format!("http://localhost:{port}") {
+            return Err(HttpFailure::new(403, "Origin not allowed"));
+        }
+    }
+    if path != MCP_PATH { return Err(HttpFailure::new(404, "MCP endpoint is /mcp")); }
+    let bearer = headers.get("authorization").and_then(|v| v.strip_prefix("Bearer "));
+    if !token_matches(bearer, token) { return Err(HttpFailure::new(401, "Unauthorized")); }
+    if method != "POST" { return Err(HttpFailure::new(405, "only POST is supported; SSE GET is not available")); }
+    let ct = headers.get("content-type").map(|v| v.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()).unwrap_or_default();
+    if ct != "application/json" { return Err(HttpFailure::new(415, "Content-Type: application/json required")); }
+    let accept = headers.get("accept").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+    if !accept.contains("application/json") || !accept.contains("text/event-stream") {
+        return Err(HttpFailure::new(406, "Accept must include application/json and text/event-stream"));
+    }
+    // The desktop always receives bounded, complete requests, not streaming request bodies.
+    // MCP clients normally send Content-Length; chunked HTTP requests are also supported.
+    let chunked = headers.get("transfer-encoding").is_some_and(|v| v.eq_ignore_ascii_case("chunked"));
+    if headers.contains_key("transfer-encoding") && !chunked { return Err(HttpFailure::new(400, "unsupported Transfer-Encoding")); }
+    if chunked && headers.contains_key("content-length") { return Err(HttpFailure::new(400, "conflicting HTTP body lengths")); }
+    let body = if chunked {
+        read_chunked(reader)?
+    } else {
+        let len = headers.get("content-length").ok_or_else(|| HttpFailure::new(411, "Content-Length required"))?
+            .parse::<usize>().map_err(|_| HttpFailure::new(400, "bad Content-Length"))?;
+        if len > MAX_BODY { return Err(HttpFailure::new(413, "MCP request exceeds 4 MiB; use chunked SVG upload tools")); }
+        let mut body = vec![0u8; len];
+        reader.read_exact(&mut body).map_err(|_| HttpFailure::new(400, "incomplete HTTP body"))?;
+        body
+    };
+    Ok(HttpRequest { headers, body })
+}
+
+fn read_chunked(reader: &mut BufReader<TcpStream>) -> Result<Vec<u8>, HttpFailure> {
+    let mut out = Vec::new();
+    loop {
+        let line = read_http_line(reader)?;
+        let hex = line.split(';').next().unwrap_or_default();
+        let n = usize::from_str_radix(hex, 16).map_err(|_| HttpFailure::new(400, "invalid chunk length"))?;
+        if n == 0 {
+            // Trailer fields are not used; consume them under the same bounded header policy.
+            let mut total = 0;
+            loop {
+                let trailer = read_http_line(reader)?;
+                total += trailer.len() + 2;
+                if total > MAX_HEADERS { return Err(HttpFailure::new(431, "trailers too large")); }
+                if trailer.is_empty() { return Ok(out); }
+            }
+        }
+        if n > MAX_BODY.saturating_sub(out.len()) { return Err(HttpFailure::new(413, "MCP request exceeds 4 MiB")); }
+        let old = out.len();
+        out.resize(old + n, 0);
+        reader.read_exact(&mut out[old..]).map_err(|_| HttpFailure::new(400, "incomplete HTTP chunk"))?;
+        let mut crlf = [0u8; 2];
+        reader.read_exact(&mut crlf).map_err(|_| HttpFailure::new(400, "incomplete HTTP chunk delimiter"))?;
+        if crlf != *b"\r\n" { return Err(HttpFailure::new(400, "invalid HTTP chunk delimiter")); }
+    }
+}
+
+fn respond(out: &mut TcpStream, status: u16, body: Option<&Value>) -> std::io::Result<()> {
+    let reason = match status {
+        200 => "OK", 202 => "Accepted", 400 => "Bad Request", 401 => "Unauthorized", 403 => "Forbidden",
+        404 => "Not Found", 405 => "Method Not Allowed", 406 => "Not Acceptable", 411 => "Length Required",
+        413 => "Content Too Large", 415 => "Unsupported Media Type", 431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error", 503 => "Service Unavailable", _ => "Error",
+    };
+    let data = body.map(Value::to_string).unwrap_or_default();
+    write!(out, "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n", data.len())?;
+    if status == 401 { write!(out, "WWW-Authenticate: Bearer\r\n")?; }
+    if status == 405 { write!(out, "Allow: POST\r\n")?; }
+    write!(out, "\r\n{data}")?;
+    out.flush()
+}
+
+fn rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({"jsonrpc":"2.0", "id":id, "error":{"code":code, "message":message.into()}})
+}
+
+fn rpc_ok(id: Value, result: Value) -> Value { json!({"jsonrpc":"2.0", "id":id, "result":result}) }
+
+fn dispatch_rpc(req: &Value, tx: &Sender<Request>, wake: &Wake) -> Option<Value> {
+    let Some(obj) = req.as_object() else { return Some(rpc_error(Value::Null, -32600, "JSON-RPC request must be an object")) };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(rpc_error(obj.get("id").cloned().unwrap_or(Value::Null), -32600, "jsonrpc must be 2.0"));
+    }
+    let Some(method) = obj.get("method").and_then(Value::as_str) else { return Some(rpc_error(Value::Null, -32600, "missing method")) };
+    let Some(id) = obj.get("id").cloned() else {
+        // MCP notifications never receive responses or execute tools.
+        return None;
+    };
+    if !id.is_string() && !id.is_number() { return Some(rpc_error(Value::Null, -32600, "invalid request id")); }
+    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+    let result = match method {
+        "initialize" => {
+            let asked = params.get("protocolVersion").and_then(Value::as_str).unwrap_or_default();
+            let version = HTTP_VERSIONS.iter().find(|v| **v == asked).copied().unwrap_or(MCP_VERSION);
+            json!({"protocolVersion":version, "capabilities":{"tools":{"listChanged":false}},
+                "serverInfo":{"name":"anicraft", "title":"AniCraft", "version":env!("CARGO_PKG_VERSION")},
+                "instructions":mcp::INSTRUCTIONS})
+        }
+        "ping" => json!({}),
+        "tools/list" => json!({"tools":mcp::tools()}),
+        "tools/call" => {
+            let Some(name) = params.get("name").and_then(Value::as_str) else { return Some(rpc_error(id, -32602, "tools/call requires name")) };
+            let arguments = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            if !arguments.is_object() { return Some(rpc_error(id, -32602, "tool arguments must be an object")); }
+            let roots = match parse_roots(params.get("_meta").and_then(|v| v.get("anicraft/roots"))) {
+                Ok(r) => Arc::new(r), Err(e) => return Some(rpc_error(id, -32602, e)),
             };
             let (reply, rx) = channel();
             let request = Request { name: name.to_string(), arguments, roots, deadline: Instant::now() + REQUEST_TIMEOUT, reply };
-            if tx.send(request).is_err() {
-                return (fail(id, "AniCraft is closing"), false);
-            }
+            if tx.send(request).is_err() { return Some(rpc_error(id, -32000, "AniCraft is closing")); }
             wake();
             match rx.recv_timeout(REQUEST_TIMEOUT + GRACE) {
-                Ok(Ok(result)) => (ok(id, result), true),
-                Ok(Err(e)) => (fail(id, e), true),
-                Err(RecvTimeoutError::Timeout) => (fail(id, "AniCraft didn't answer in time; the call may still have run. Check with anicraft_document before trying again."), true),
-                Err(RecvTimeoutError::Disconnected) => (fail(id, "AniCraft closed before answering"), false),
+                Ok(Ok(v)) => v,
+                Ok(Err(e)) => return Some(rpc_error(id, -32602, e)),
+                Err(RecvTimeoutError::Timeout) => return Some(rpc_error(id, -32000, "AniCraft did not answer; check operation status before retrying")),
+                Err(RecvTimeoutError::Disconnected) => return Some(rpc_error(id, -32000, "AniCraft closed")),
             }
         }
-        other => (fail(id, format!("unknown method '{other}' (hello, tools.list, tools.call)")), true),
-    }
+        _ => return Some(rpc_error(id, -32601, format!("method not found: {method}"))),
+    };
+    Some(rpc_ok(id, result))
 }
 
-// ----- the client: `anicraft-cli mcp --bridge` -------------------------------------------------
+fn serve_http(mut stream: TcpStream, token: &str, tx: &Sender<Request>, wake: &Wake, first_request: Duration) {
+    let _ = stream.set_read_timeout(Some(first_request));
+    let _ = stream.set_write_timeout(Some(REQUEST_TIMEOUT + GRACE + Duration::from_secs(5)));
+    let Ok(read_half) = stream.try_clone() else { return };
+    let port = stream.local_addr().map(|a| a.port()).unwrap_or(DEFAULT_PORT);
+    let mut reader = BufReader::new(read_half);
+    let req = match read_http(&mut reader, port, token) {
+        Ok(req) => req,
+        Err(e) => { let _ = respond(&mut stream, e.status, Some(&rpc_error(Value::Null, -32600, e.message))); return; }
+    };
+    let Some(v) = serde_json::from_slice::<Value>(&req.body).ok() else {
+        let _ = respond(&mut stream, 400, Some(&rpc_error(Value::Null, -32700, "invalid JSON")));
+        return;
+    };
+    if let Some(v) = req.headers.get("mcp-protocol-version") {
+        if !HTTP_VERSIONS.contains(&v.as_str()) {
+            let _ = respond(&mut stream, 400, Some(&rpc_error(Value::Null, -32600, "unsupported MCP-Protocol-Version")));
+            return;
+        }
+    }
+    let response = dispatch_rpc(&v, tx, wake);
+    let status = if response.is_some() { 200 } else { 202 };
+    let _ = respond(&mut stream, status, response.as_ref());
+}
 
-/// Reads `--bridge`'s value: a port, or `127.0.0.1:port` / `localhost:port`. Other hosts are
-/// refused: the control port is for this computer only.
+/// Parses a loopback-only MCP endpoint for the optional stdio CLI HTTP client.
 pub fn parse_bridge_target(s: &str) -> Result<SocketAddr, String> {
     let s = s.trim();
-    let (host, port) = match s.rsplit_once(':') {
-        Some((h, p)) => (h, p),
-        None => ("127.0.0.1", s),
-    };
-    if !matches!(host, "127.0.0.1" | "localhost") {
-        return Err(format!("--bridge connects to this computer only: give a port, or 127.0.0.1:<port> (not {host})"));
-    }
+    let (host, port) = match s.rsplit_once(':') { Some((h, p)) => (h, p), None => ("127.0.0.1", s) };
+    if !matches!(host, "127.0.0.1" | "localhost") { return Err("MCP control accepts only 127.0.0.1 or localhost".into()); }
     Ok(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, parse_port(port)?)))
 }
 
-/// The token to send: `ANICRAFT_CONTROL_TOKEN` when set, else the one in `control.json`.
 pub fn find_token(env: Option<String>, file: Option<&Path>) -> Result<String, String> {
-    if let Some(t) = env {
-        return Ok(t);
-    }
+    if let Some(t) = env { return Ok(t); }
     let Some(file) = file else { return Err(not_running(None)) };
     match std::fs::read_to_string(file) {
         Ok(text) => ControlFile::parse(&text).map(|c| c.token),
@@ -439,179 +398,100 @@ pub fn find_token(env: Option<String>, file: Option<&Path>) -> Result<String, St
     }
 }
 
-/// What to tell the person when the app isn't there.
 fn not_running(port: Option<u16>) -> String {
-    let port = port.unwrap_or(DEFAULT_PORT);
-    format!(
-        "AniCraft isn't open with remote control on. Start it with `anicraft --control {port}` (the \"AniCraft (Claude)\" shortcut), then try again; there is no need to restart the assistant."
-    )
+    format!("AniCraft is not open with MCP control enabled. Set {PORT_ENV}={} and start AniCraft.", port.unwrap_or(DEFAULT_PORT))
 }
 
-/// Why a bridged call failed.
 #[derive(Debug, PartialEq)]
-pub enum BridgeError {
-    /// Couldn't reach the app (not running, no token): nothing ran.
-    NotRunning(String),
-    /// The connection broke after the request went out: it may have run.
-    Lost(String),
-    /// The app refused the call (the headless server's protocol error).
-    Refused(String),
-}
+pub enum BridgeError { NotRunning(String), Lost(String), Refused(String) }
 
-struct Conn {
-    reader: BufReader<TcpStream>,
-    writer: TcpStream,
-    /// The app at the other end applies automation roots (its `hello` said protocol 2).
-    applies_roots: bool,
-}
-
-impl Conn {
-    /// Whether the app is still at the other end (an app that quit leaves the socket closed).
-    fn alive(&self) -> bool {
-        if self.writer.set_nonblocking(true).is_err() {
-            return false;
-        }
-        let r = self.writer.peek(&mut [0u8; 1]);
-        let back = self.writer.set_nonblocking(false).is_ok();
-        back && matches!(r, Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock)
-    }
-}
-
-/// The bridge's link to the app: connected on the first call, again after a break.
+/// Optional CLI stdio-to-HTTP MCP client; never needed for VectorCraft or GUI-to-GUI exchange.
 pub struct Bridge {
     addr: SocketAddr,
-    conn: Option<Conn>,
     next_id: u64,
-    /// Where the token comes from (tests point it elsewhere).
     token_file: Option<PathBuf>,
-    /// The automation roots sent with every call (`null`: none, so the app allows no file).
     roots: Value,
 }
 
 impl Bridge {
-    /// Doesn't connect: the assistant starts its servers when it starts, often before AniCraft.
-    pub fn new(addr: SocketAddr) -> Bridge {
-        Bridge { addr, conn: None, next_id: 1, token_file: control_file(), roots: Value::Null }
-    }
-
-    pub fn with_token_file(addr: SocketAddr, file: Option<PathBuf>) -> Bridge {
-        Bridge { addr, conn: None, next_id: 1, token_file: file, roots: Value::Null }
-    }
-
-    /// The folders this assistant's commands may use, sent with every call for the app to
-    /// apply (ADR 0124). They go as text, so a folder whose name is not Unicode is refused.
+    pub fn new(addr: SocketAddr) -> Bridge { Bridge { addr, next_id: 1, token_file: control_file(), roots: Value::Null } }
+    pub fn with_token_file(addr: SocketAddr, file: Option<PathBuf>) -> Bridge { Bridge { addr, next_id: 1, token_file: file, roots: Value::Null } }
     pub fn with_roots(mut self, roots: &Roots) -> Result<Bridge, String> {
-        let text = |p: &Path| p.to_str().map(str::to_string).ok_or_else(|| format!("{}: an automation root's name must be Unicode text", p.display()));
+        let text = |p: &Path| p.to_str().map(str::to_string).ok_or_else(|| format!("{}: automation root must be Unicode", p.display()));
         let read = roots.read().iter().map(|p| text(p)).collect::<Result<Vec<_>, _>>()?;
         let write = roots.write().map(text).transpose()?;
-        self.roots = json!({"read": read, "write": write});
+        self.roots = json!({"read":read, "write":write});
         Ok(self)
     }
-
-    fn connect(&mut self) -> Result<String, BridgeError> {
-        let token = find_token(token_from_env(), self.token_file.as_deref()).map_err(BridgeError::NotRunning)?;
-        if self.conn.as_ref().is_some_and(Conn::alive) {
-            return Ok(token);
-        }
-        self.conn = None;
-        let stream = TcpStream::connect_timeout(&self.addr, Duration::from_secs(3)).map_err(|_| BridgeError::NotRunning(not_running(Some(self.addr.port()))))?;
-        let _ = stream.set_nodelay(true);
+    fn post(&mut self, token: &str, message: &Value) -> Result<Value, BridgeError> {
+        let mut stream = TcpStream::connect_timeout(&self.addr, Duration::from_secs(3)).map_err(|_| BridgeError::NotRunning(not_running(Some(self.addr.port()))))?;
         let _ = stream.set_read_timeout(Some(REQUEST_TIMEOUT + GRACE + Duration::from_secs(5)));
-        let reader = BufReader::new(stream.try_clone().map_err(|e| BridgeError::NotRunning(e.to_string()))?);
-        self.conn = Some(Conn { reader, writer: stream, applies_roots: false });
-        Ok(token)
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+        let body = message.to_string();
+        write!(stream, "POST {MCP_PATH} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nMCP-Protocol-Version: {MCP_VERSION}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", self.addr.port(), body.len()).map_err(|e| BridgeError::Lost(e.to_string()))?;
+        stream.flush().map_err(|e| BridgeError::Lost(e.to_string()))?;
+        let mut reader = BufReader::new(stream);
+        let status = read_http_line(&mut reader).map_err(|e| BridgeError::Lost(e.message))?;
+        let mut len = None;
+        loop {
+            let line = read_http_line(&mut reader).map_err(|e| BridgeError::Lost(e.message))?;
+            if line.is_empty() { break; }
+            if let Some((name, value)) = line.split_once(':') {
+                if name.eq_ignore_ascii_case("content-length") { len = value.trim().parse::<usize>().ok(); }
+            }
+        }
+        if !status.starts_with("HTTP/1.1 200 ") && !status.starts_with("HTTP/1.1 202 ") {
+            return Err(BridgeError::Refused(format!("MCP HTTP request refused: {status}")));
+        }
+        let n = len.ok_or_else(|| BridgeError::Lost("MCP response has no length".into()))?;
+        if n > MAX_RESPONSE { return Err(BridgeError::Lost("MCP response too large".into())); }
+        let mut bytes = vec![0u8; n];
+        reader.read_exact(&mut bytes).map_err(|e| BridgeError::Lost(e.to_string()))?;
+        if n == 0 { return Ok(Value::Null); }
+        let reply: Value = serde_json::from_slice(&bytes).map_err(|e| BridgeError::Lost(e.to_string()))?;
+        if let Some(error) = reply.get("error") { return Err(BridgeError::Refused(error.get("message").and_then(Value::as_str).unwrap_or("MCP error").to_string())); }
+        Ok(reply.get("result").cloned().unwrap_or(Value::Null))
     }
-
-    /// One round trip; any transport failure drops the connection.
-    fn round_trip(&mut self, token: &str, method: &str, params: Value) -> Result<Value, BridgeError> {
-        let id = self.next_id;
+    fn call_once(&mut self, name: &str, args: &Value) -> Result<Value, BridgeError> {
+        let token = find_token(token_from_env(), self.token_file.as_deref()).map_err(BridgeError::NotRunning)?;
         self.next_id += 1;
-        let line = json!({"id": id, "token": token, "method": method, "params": params}).to_string();
-        let Some(conn) = self.conn.as_mut() else { return Err(BridgeError::NotRunning(not_running(Some(self.addr.port())))) };
-        let sent = writeln!(conn.writer, "{line}").and_then(|()| conn.writer.flush());
-        let reply = sent.map_err(|e| e.to_string()).and_then(|()| match read_line(&mut conn.reader, MAX_LINE) {
-            Ok(Some(l)) => Ok(l),
-            Ok(None) => Err("AniCraft closed the connection".to_string()),
-            Err(LineError::Io(e)) => Err(e.to_string()),
-            Err(_) => Err("unreadable reply".to_string()),
-        });
-        let reply = match reply {
-            Ok(l) => l,
-            Err(e) => {
-                self.conn = None;
-                return Err(BridgeError::Lost(e));
-            }
+        let init = json!({"jsonrpc":"2.0", "id":self.next_id, "method":"initialize", "params":{
+            "protocolVersion":MCP_VERSION, "capabilities":{}, "clientInfo":{"name":"anicraft-cli", "version":env!("CARGO_PKG_VERSION")}}});
+        let negotiated = self.post(&token, &init)?;
+        if negotiated.get("protocolVersion").and_then(Value::as_str).is_none() { return Err(BridgeError::Refused("not an MCP server".into())); }
+        let _ = self.post(&token, &json!({"jsonrpc":"2.0", "method":"notifications/initialized"}))?;
+        self.next_id += 1;
+        let params = if self.roots.is_null() {
+            json!({"name":name, "arguments":args})
+        } else {
+            json!({"name":name, "arguments":args, "_meta":{"anicraft/roots":self.roots}})
         };
-        let v: Value = serde_json::from_str(&reply).map_err(|e| {
-            self.conn = None;
-            BridgeError::Lost(format!("unreadable reply: {e}"))
-        })?;
-        if v.get("ok").and_then(Value::as_bool) == Some(true) {
-            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
-        }
-        let error = v.get("error").and_then(Value::as_str).unwrap_or("AniCraft refused the request").to_string();
-        if v.get("id").is_some_and(Value::is_null) || error.starts_with("missing token") || error.starts_with("wrong token") {
-            // The app closes the connection after these (an old token: AniCraft was restarted
-            // and control.json has the new one by the next call).
-            self.conn = None;
-        }
-        Err(BridgeError::Refused(error))
+        self.post(&token, &json!({"jsonrpc":"2.0", "id":self.next_id, "method":"tools/call", "params":params}))
     }
-
-    /// One tool call, once the app has said it applies automation roots: an older AniCraft
-    /// would ignore them and run the command anywhere, so it is not sent the call at all.
-    fn checked_call(&mut self, token: &str, name: &str, args: &Value) -> Result<Value, BridgeError> {
-        if !self.conn.as_ref().is_some_and(|c| c.applies_roots) {
-            let hello = self.round_trip(token, "hello", json!({}))?;
-            if hello.get("protocol").and_then(Value::as_u64).unwrap_or(0) < 2 {
-                self.conn = None;
-                return Err(BridgeError::NotRunning("The AniCraft window that is open is an older version, which can't keep an assistant inside its automation roots. Update AniCraft (Help > Check for Updates), start it again, then try again.".into()));
-            }
-            if let Some(c) = self.conn.as_mut() {
-                c.applies_roots = true;
-            }
-        }
-        self.round_trip(token, "tools.call", json!({"name": name, "arguments": args, "roots": self.roots}))
-    }
-
-    /// Runs a tool in the app. An edit whose answer was lost is never sent again (the app may
-    /// have made it); a call that only reads is tried once more on a new connection.
     pub fn call_tool(&mut self, name: &str, args: &Value) -> Result<Value, BridgeError> {
         let retries = if mcp::tool_changes_document(name) { 0 } else { 1 };
         let mut attempt = 0;
         loop {
-            let token = self.connect()?;
-            match self.checked_call(&token, name, args) {
+            match self.call_once(name, args) {
                 Err(BridgeError::Lost(_)) if attempt < retries => attempt += 1,
-                Err(BridgeError::Refused(e)) if e.starts_with("wrong token") && attempt < 1 => attempt += 1,
                 other => return other,
             }
         }
     }
 }
 
-/// The bridge's instructions: the same tools, acting on the person's open window.
-pub const BRIDGE_INSTRUCTIONS: &str = "AniCraft is a 2D animation studio, and these tools act on the AniCraft window the person \
-has open: every edit appears there immediately and can be undone with Ctrl+Z (or edit.undo). Every edit is a command: call \
-anicraft_commands to find one (filter by words such as 'tween' or 'export'), then anicraft_run with its id and params, or \
-anicraft_run_script for several in order. Frames in params are 0-based. Commands act on the current scene, layer, frame and \
-selection, which anicraft_document reports (the person may change them between your calls). Use anicraft_render to see a \
-frame. Commands that would lose work or replace a file refuse until params include \"confirm\": true; ask the person before \
-confirming. Files can be read only inside the automation read root and written only inside the automation write root the \
-person gave this server; an error names them. If AniCraft isn't open with remote control on, the tools say how to start it.";
+pub const BRIDGE_INSTRUCTIONS: &str = "These MCP tools act on the AniCraft window the person has open; file access is confined to configured automation roots. No separate network protocol is used.";
 
 impl mcp::Backend for Bridge {
-    fn instructions(&self) -> &'static str {
-        BRIDGE_INSTRUCTIONS
-    }
+    fn instructions(&self) -> &'static str { BRIDGE_INSTRUCTIONS }
     fn call(&mut self, name: &str, args: &Value) -> Result<Value, String> {
         match self.call_tool(name, args) {
             Ok(v) => Ok(v),
             Err(BridgeError::Refused(e)) => Err(e),
             Err(BridgeError::NotRunning(e)) => Ok(mcp::text_result(&Value::String(e), true)),
             Err(BridgeError::Lost(e)) => {
-                let what = if mcp::tool_changes_document(name) { " It may have been made: check with anicraft_document before trying again." } else { "" };
-                Ok(mcp::text_result(&Value::String(format!("The connection to AniCraft broke ({e}).{what}")), true))
+                let what = if mcp::tool_changes_document(name) { " The operation might have run: inspect the document before retrying." } else { "" };
+                Ok(mcp::text_result(&Value::String(format!("MCP connection lost ({e}).{what}")), true))
             }
         }
     }

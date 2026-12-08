@@ -1,11 +1,24 @@
-//! Minimal embedded CPython 3.14 host for scripting, menus and persistent metadata.
-//! There is deliberately no object, raster, subscription or remote-code execution API.
+//! Embedded CPython 3.14 host: commands, document objects, menus and metadata.
+//! Python accesses the GUI only during callbacks on the owning thread.
 use crate::app::App;
-use crate::a11y::Named;
 use pyo3::{exceptions::{PyRuntimeError, PyValueError}, prelude::*, types::{PyDict, PyModule}};
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::HashMap, ffi::CString, path::{Path, PathBuf}, io::Write, sync::{OnceLock, atomic::{AtomicUsize, Ordering}}};
 use serde::Deserialize;
+#[path = "python_objects.rs"]
+mod objects;
+#[path = "python_console.rs"]
+mod console_ui;
+pub(crate) use console_ui::{autosave as console_autosave, console, console_has_keyboard, finish as console_finish};
+
+scoped_tls_hkt::scoped_thread_local!(static mut GUI_APP: App);
+
+fn with_app<T>(f: impl FnOnce(&mut App) -> PyResult<T>) -> PyResult<T> {
+    if !GUI_APP.is_set() {
+        return Err(PyRuntimeError::new_err("AniCraft API requires a GUI callback (or an API call is already in progress)"));
+    }
+    GUI_APP.with(f)
+}
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(default)]
@@ -17,6 +30,7 @@ struct ItemOptions {
     color: Option<[u8; 3]>,
     monochrome: bool,
     icon_color: Option<[u8; 4]>,
+    separator: bool,
 }
 #[derive(Clone, Default)]
 struct MenuOptions {
@@ -25,6 +39,7 @@ struct MenuOptions {
     icon_color: Option<[u8; 4]>,
 }
 struct Item {
+    id: u64,
     path: Vec<String>,
     label: String,
     callback: Py<PyAny>,
@@ -39,11 +54,11 @@ struct ConsoleLine {
 #[derive(Default)]
 struct Host {
     started: bool,
-    session: Option<anicraft_engine::Session>,
     paths: Vec<Vec<String>>,
     roots: Vec<(String, String)>,
     menu_options: HashMap<Vec<String>, MenuOptions>,
     items: Vec<Item>,
+    next_item_id: u64,
     log: Vec<String>,
     errors: Vec<String>,
     open_console: bool,
@@ -51,12 +66,6 @@ struct Host {
     output: Vec<ConsoleLine>,
     output_pending: String,
     output_pending_error: bool,
-    input: String,
-    continuation: bool,
-    history: Vec<String>,
-    history_index: Option<usize>,
-    history_draft: String,
-    shown_once: bool,
 }
 thread_local! { static HOST: RefCell<Host> = RefCell::new(Host::default()); }
 thread_local! { static ICON_CACHE: RefCell<HashMap<PathBuf, Option<IconAsset>>> = RefCell::new(HashMap::new()); }
@@ -130,16 +139,19 @@ fn valid_path(path: &[String]) -> bool {
 fn _execute(command: String, params: String) -> PyResult<String> {
     if params.len() > 8 * 1024 * 1024 { return Err(PyValueError::new_err("Request too large")); } // i18n-exempt: Python API exception
     let payload: Value = serde_json::from_str(&params).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    host(|h| {
-        let session = h.session.as_mut().ok_or_else(|| PyRuntimeError::new_err("execute must run during an AniCraft callback"))?; // i18n-exempt: Python API exception
-        session.execute(&command, &payload).map(|v| v.to_string()).map_err(|e| PyRuntimeError::new_err(e.to_string()))
+    with_app(|app| {
+        // The legacy engine API retains its current-session semantics, including confirmation
+        // on replacement. A successful replacement invalidates existing Document handles.
+        let v = app.s.execute(&command, &payload).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        if crate::tabs::opens_document(&command) { crate::tabs::api_replaced_active(app); }
+        Ok(v.to_string())
     })
 }
 
 #[pyfunction]
 fn _metadata(value: Option<String>) -> PyResult<String> {
-    host(|h| {
-        let session = h.session.as_mut().ok_or_else(|| PyRuntimeError::new_err("metadata requires an AniCraft callback"))?; // i18n-exempt: Python API exception
+    with_app(|app| {
+        let session = &mut app.s;
         if let Some(data) = value {
             if data.len() > 8 * 1024 * 1024 { return Err(PyValueError::new_err("Metadata too large")); } // i18n-exempt: Python API exception
             let parsed = serde_json::from_str(&data).map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -152,6 +164,7 @@ fn _metadata(value: Option<String>) -> PyResult<String> {
 
 #[pyfunction]
 fn _register_menu(path: Vec<String>, before: String) -> PyResult<()> {
+    if !GUI_APP.is_set() { return Err(PyRuntimeError::new_err("Menu API requires a GUI callback")); }
     if !valid_path(&path) { return Err(PyValueError::new_err("Invalid menu path")); } // i18n-exempt: Python API exception
     host(|h| {
         if h.paths.len() >= 128 && !h.paths.contains(&path) { return Err(PyValueError::new_err("Menu limit reached")); }
@@ -165,6 +178,7 @@ fn _register_menu(path: Vec<String>, before: String) -> PyResult<()> {
 
 #[pyfunction]
 fn _menu_icon(path: Vec<String>, icon: String, monochrome: bool, icon_color: Option<Vec<u8>>) -> PyResult<()> {
+    if !GUI_APP.is_set() { return Err(PyRuntimeError::new_err("Menu API requires a GUI callback")); }
     if !valid_path(&path) { return Err(PyValueError::new_err("Invalid menu path")); } // i18n-exempt: Python API exception
     let color = match icon_color.as_deref() {
         None => None,
@@ -185,11 +199,13 @@ fn _asset_path(name: String) -> PyResult<String> {
 
 #[pyfunction]
 fn _menu_paths() -> PyResult<Vec<Vec<String>>> {
+    if !GUI_APP.is_set() { return Err(PyRuntimeError::new_err("Menu API requires a GUI callback")); }
     host(|h| Ok(h.paths.clone()))
 }
 
 #[pyfunction]
 fn _add_item(path: Vec<String>, label: String, callback: Py<PyAny>, options: String) -> PyResult<()> {
+    if !GUI_APP.is_set() { return Err(PyRuntimeError::new_err("Menu API requires a GUI callback")); }
     if !valid_path(&path) || label.trim().is_empty() || label.len() > 128 {
         return Err(PyValueError::new_err("Invalid menu item")); // i18n-exempt: Python API exception
     }
@@ -200,9 +216,49 @@ fn _add_item(path: Vec<String>, label: String, callback: Py<PyAny>, options: Str
         if !h.roots.iter().any(|(name, _)| name == &path[0]) {
             h.roots.push((path[0].clone(), "Help".into())); // i18n-exempt: canonical menu insertion key
         }
-        h.items.push(Item { path, label, callback, options });
+        let id = h.next_item_id;
+        h.next_item_id += 1;
+        h.items.push(Item { id, path, label, callback, options });
         Ok(())
     })
+}
+
+#[pyfunction]
+fn _edit_menu(operation: String, path: Vec<String>, label: String, enabled: bool) -> PyResult<usize> {
+    if !GUI_APP.is_set() { return Err(PyRuntimeError::new_err("Menu API requires a GUI callback")); }
+    if !valid_path(&path) { return Err(PyValueError::new_err("Invalid menu path")); }
+    // Drop Python callbacks only after releasing the RefCell: destructors may call Python.
+    let (count, discarded) = host(|h| {
+        if operation == "enabled" {
+            let mut count = 0;
+            for item in &mut h.items {
+                if item.path == path && item.label == label && !item.options.separator {
+                    item.options.enabled = Some(enabled);
+                    count += 1;
+                }
+            }
+            return Ok((count, Vec::new()));
+        }
+        if !matches!(operation.as_str(), "remove_item" | "remove_menu") {
+            return Err(PyValueError::new_err("Unknown menu operation"));
+        }
+        let subtree = operation == "remove_menu";
+        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut h.items).into_iter().partition(|item| {
+            if subtree { item.path.starts_with(&path) } else { item.path == path && item.label == label }
+        });
+        h.items = kept;
+        let mut count = removed.len();
+        if subtree {
+            let n = h.paths.len();
+            h.paths.retain(|p| !p.starts_with(&path));
+            count += n - h.paths.len();
+            h.menu_options.retain(|p, _| !p.starts_with(&path));
+            if path.len() == 1 { h.roots.retain(|(name, _)| name != &path[0]); }
+        }
+        Ok((count, removed))
+    })?;
+    drop(discarded);
+    Ok(count)
 }
 
 #[pyfunction]
@@ -226,30 +282,62 @@ fn _show_log() -> PyResult<()> {
 }
 
 #[pyfunction]
+fn _root_window_handle() -> isize {
+    #[cfg(windows)]
+    return crate::win_tool_windows::root();
+    #[cfg(not(windows))]
+    0
+}
+
+#[pyfunction]
+fn _host_modal_active() -> bool {
+    #[cfg(windows)]
+    return crate::win_tool_windows::modal_active();
+    #[cfg(not(windows))]
+    false
+}
+
+#[pyfunction]
+fn _refresh_owned_tools() {
+    #[cfg(windows)]
+    crate::win_tool_windows::newly_owned();
+}
+
+#[pyfunction]
 fn _enable_pump() -> PyResult<()> {
     host(|h| { h.pump = true; Ok(()) })
 }
 
 // Files are searched in caller-specified order. Never interpret an icon name as a path:
 // this also prevents scripts from reading arbitrary files through the menu renderer.
+fn application_assets_home() -> Option<PathBuf> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(root) = exe.ancestors().skip(1).take(7).find(|root| root.join("assets").is_dir()) {
+            return Some(root.join("assets"));
+        }
+    }
+    std::env::current_dir().ok().map(|cwd| cwd.join("assets"))
+}
+
+fn icon_asset_roots(home_assets: Option<PathBuf>, extras: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(home) = home_assets { roots.push(home); }
+    if let Some(value) = extras {
+        roots.extend(value.to_string_lossy().split(';').map(str::trim).map(|s| s.trim_matches('"'))
+            .filter(|s| !s.is_empty()).map(PathBuf::from));
+    }
+    dedup_roots(roots)
+}
+
 fn find_icon(name: &str) -> Option<PathBuf> {
-    // ANICRAFT_ASSETS is a semicolon-separated search path, in priority order.
+    // Prefer application <home>/assets, then ANICRAFT_ASSETS in configured order.
     // Entries may identify either a resource root or its icons directory.
     if name.is_empty() || name.len() > 128 || name.contains('/') || name.contains('\\') || name.contains("..") || name.contains(':') { return None; }
     let candidates: Vec<String> = if name.to_ascii_lowercase().ends_with(".png") || name.to_ascii_lowercase().ends_with(".svg") {
         vec![name.to_owned()]
     } else { vec![format!("{name}.png"), format!("{name}.svg")] };
-    let mut roots: Vec<PathBuf> = std::env::var("ANICRAFT_ASSETS").unwrap_or_default()
-        .split(';').map(str::trim).map(|s| s.trim_matches('"')).filter(|s| !s.is_empty()).map(PathBuf::from).collect();
-    // Also resolve the built-in icons for scripts started without a custom asset path.
-    if let Ok(cwd) = std::env::current_dir() { roots.push(cwd.join("assets")); }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            roots.push(dir.join("assets"));
-            if let Some(project) = dir.parent().and_then(|p| p.parent()) { roots.push(project.join("assets")); }
-        }
-    }
-    for root in roots {
+    let extra = std::env::var_os("ANICRAFT_ASSETS");
+    for root in icon_asset_roots(application_assets_home(), extra.as_deref()) {
         let directory = if root.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("icons")) { root } else { root.join("icons") };
         for filename in &candidates {
             let candidate = directory.join(filename);
@@ -377,7 +465,7 @@ import sys as _sys
 import traceback as _traceback
 import types as _types
 import time as _time
-from _anicraft import _execute, _metadata, _register_menu, _menu_paths, _menu_icon, _add_item, _asset_path, _log, _show_log, _enable_pump, _stream
+from _anicraft import _execute, _metadata, _register_menu, _menu_paths, _menu_icon, _add_item, _asset_path, _log, _show_log, _enable_pump, _stream, _root_window_handle, _host_modal_active, _refresh_owned_tools
 
 m = _types.ModuleType('anicraft')
 _loop_instance = None
@@ -575,6 +663,9 @@ def _main_window_id():
 	"""Find this process' visible AniCraft winit top-level window on Windows."""
 	if _sys.platform != 'win32':
 		raise NotImplementedError('Native window ownership is currently Windows-only')
+	hwnd = _root_window_handle()
+	if hwnd:
+		return hwnd
 	import ctypes
 	from ctypes import wintypes
 	import os
@@ -612,10 +703,31 @@ def _main_window_id():
 		raise RuntimeError('AniCraft main window not found')
 	return next((hwnd for hwnd, title in results if title == 'AniCraft'), results[0][0])
 
-def _native_window_owner(winid, owner):
+def _existing_window_id(widget):
+	# winId() can create a new HWND, including during a Hide/Close event.
+	# Only inspect an already native top-level widget; never create one here.
+	if not widget.isWindow() or widget.windowHandle() is None:
+		return 0
+	return int(widget.effectiveWinId() or 0)
+
+def _native_window_owner(winid, owner, *, expected_owner=None, allow_missing=False):
 	import ctypes
 	from ctypes import wintypes
 	u32 = ctypes.WinDLL('user32', use_last_error=True)
+	u32.GetWindowThreadProcessId.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.DWORD))
+	u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+	def local_window(hwnd):
+		pid = wintypes.DWORD()
+		return bool(hwnd and u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid)) and pid.value == _os.getpid())
+	if not local_window(winid) or (owner and not local_window(owner)):
+		if allow_missing:
+			return None
+		raise ValueError('Expected live windows belonging to the AniCraft process')
+	u32.GetWindow.argtypes = (wintypes.HWND, ctypes.c_uint)
+	u32.GetWindow.restype = wintypes.HWND
+	current = int(u32.GetWindow(winid, 4) or 0)  # GW_OWNER
+	if current == owner or (expected_owner is not None and current != expected_owner):
+		return current
 	setter = u32.SetWindowLongPtrW if ctypes.sizeof(ctypes.c_void_p) == 8 else u32.SetWindowLongW
 	setter.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t)
 	setter.restype = ctypes.c_ssize_t
@@ -623,7 +735,12 @@ def _native_window_owner(winid, owner):
 	previous = setter(winid, -8, owner)
 	error = ctypes.get_last_error()
 	if previous == 0 and error:
+		# The HWND may disappear between inspection and the native call.
+		if allow_missing and error == 1400:  # ERROR_INVALID_WINDOW_HANDLE
+			return None
 		raise ctypes.WinError(error)
+	if owner and owner == _root_window_handle():
+		_refresh_owned_tools()
 	return previous
 
 def _track_external_window(widget, owner):
@@ -634,10 +751,17 @@ def _track_external_window(widget, owner):
 	if _external_filter is None:
 		class _OwnerFilter(QObject):
 			def eventFilter(self, watched, event):
+				# Win32 temporarily hides owned windows while an AniCraft modal is
+				# visible. That is not a user Close or a request to detach ownership.
+				if event.type() == QEvent.Type.Hide and (_host_modal_active() or event.spontaneous()):
+					return False
 				if event.type() in (QEvent.Type.Close, QEvent.Type.Hide):
-					if id(watched) in _external_windows:
+					entry = _external_windows.get(id(watched))
+					if entry is not None:
 						try:
-							_native_window_owner(int(watched.winId()), 0)
+							hwnd = _existing_window_id(watched)
+							if hwnd:
+								_native_window_owner(hwnd, 0, expected_owner=entry[1], allow_missing=True)
 						except OSError as error:
 							log(f'Cannot detach Qt tool window: {error}')
 				return False
@@ -658,7 +782,9 @@ def _sync_external_windows():
 		if not isValid(window):
 			_external_windows.pop(key, None)
 		elif window.isVisible():
-			_native_window_owner(int(window.winId()), owner)
+			hwnd = _existing_window_id(window)
+			if hwnd:
+				_native_window_owner(hwnd, owner, allow_missing=True)
 	return
 
 def parent_external_window_to_main(winid):
@@ -684,7 +810,7 @@ def parent_external_window_to_main(winid):
 	_native_window_owner(winid, owner)
 	if 'PySide6.QtWidgets' in _sys.modules:
 		from PySide6.QtWidgets import QApplication
-		widget = next((w for w in QApplication.topLevelWidgets() if int(w.winId()) == winid), None)
+		widget = next((w for w in QApplication.topLevelWidgets() if _existing_window_id(w) == winid), None)
 		if widget is not None:
 			_track_external_window(widget, owner)
 			_enable_pump()
@@ -710,11 +836,11 @@ def _pump():
 		if _qt_app is not None:
 			from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop
 			if _sys.platform == 'win32':
-				# winit dispatches Win32 messages. A bounded Qt pass is needed for some
-				# native Qt close/activation events; never reenter it recursively.
-				# Native Qt events are enabled by default for registered external
-				# windows only. Set ANICRAFT_QT_NATIVE_EVENTS=0 to disable.
-				enabled = _os.environ.get('ANICRAFT_QT_NATIVE_EVENTS', '1').lower() not in ('0', 'false', 'off', 'no')
+				# winit owns Win32 message dispatch. Pumping native Qt messages here
+				# can reenter winit during window move/resize and stall the host.
+				# Keep the nested native pass off by default; explicit opt-in only.
+				# Posted events and deferred deletion are handled below in either mode.
+				enabled = _os.environ.get('ANICRAFT_QT_NATIVE_EVENTS', '0').strip().lower() in ('1', 'true', 'on', 'yes')
 				now = _time.monotonic()
 				if enabled and _external_windows and not _qt_processing and now - _qt_last_native_pump >= 0.05:
 					_qt_processing = True
@@ -737,6 +863,23 @@ def _console_push(line):
 	"""Submit one physical line and return whether another line is required."""
 	return bool(_interactive_console.push(line))
 
+def _console_run(source):
+	"""Execute an entire editor buffer (or its exact selection) in the existing session."""
+	_interactive_console.resetbuffer()
+	try:
+		# Preserve REPL displayhook for a single expression, but compile suites as
+		# one file so indentation, blank lines and multiple statements work normally.
+		try:
+			compiled = compile(source, '<anicraft-console>', 'eval')
+		except SyntaxError:
+			compiled = compile(source, '<anicraft-console>', 'exec')
+			_interactive_console.runcode(compiled)
+		else:
+			_sys.displayhook(eval(compiled, _console_globals, _console_globals))
+	except BaseException:
+		_traceback.print_exc()
+	return
+
 def _console_reset():
 	"""Cancel an unfinished compound statement without destroying session globals."""
 	_interactive_console.resetbuffer()
@@ -746,6 +889,7 @@ for key in ('execute', 'execute_async', 'get_metadata', 'set_metadata', 'update_
 	setattr(m, key, globals()[key])
 m._pump = _pump
 m._console_push = _console_push
+m._console_run = _console_run
 m._console_reset = _console_reset
 m.version = '0.2'
 _sys.modules['anicraft'] = m
@@ -753,36 +897,93 @@ _console_globals['anicraft'] = m
 "#;
 
 fn with_session<T>(app: &mut App, f: impl FnOnce() -> T) -> T {
-    struct Restore<'a>(&'a mut anicraft_engine::Session);
-    impl Drop for Restore<'_> {
-        fn drop(&mut self) {
-            HOST.with(|h| {
-                if let Some(s) = h.borrow_mut().session.take() { *self.0 = s; }
-            });
-        }
-    }
-    HOST.with(|h| h.borrow_mut().session = Some(std::mem::take(&mut app.s)));
-    let _restore = Restore(&mut app.s);
-    f()
+    // No App state is moved out, and no reference survives the callback.
+    GUI_APP.set(app, f)
 }
 
-fn scripts_dir() -> PathBuf {
-    if let Some(path) = std::env::var_os("ANICRAFT_SCRIPTS_DIR").filter(|v| !v.is_empty()) {
-        return PathBuf::from(path);
+fn path_identity(path: &Path) -> String {
+    let normalized = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let text = normalized.to_string_lossy().into_owned();
+    if cfg!(windows) { text.to_lowercase() } else { text }
+}
+
+fn dedup_roots(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    paths.into_iter().filter(|path| seen.insert(path_identity(path))).collect()
+}
+
+fn unique_setup_files(roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    roots.iter().map(|root| root.join("userSetup.py"))
+        .filter(|path| path.is_file() && seen.insert(path_identity(path))).collect()
+}
+
+fn split_script_roots(value: &std::ffi::OsStr) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for entry in value.to_string_lossy().split(';') {
+        let entry = entry.trim().trim_matches('"');
+        if entry.is_empty() { continue; }
+        let path = PathBuf::from(entry);
+        if !roots.contains(&path) { roots.push(path); }
     }
-    let mut candidates = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() { candidates.push(cwd.join("scripts")); }
+    dedup_roots(roots)
+}
+
+fn script_roots() -> Vec<PathBuf> {
+    let mut candidates = std::env::var_os("ANICRAFT_SCRIPTS_DIR")
+        .map(|value| split_script_roots(&value)).unwrap_or_default();
+    let mut fallback = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() { fallback.push(cwd.join("scripts")); }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
-            candidates.push(parent.join("scripts"));
+            fallback.push(parent.join("scripts"));
             if let Some(root) = parent.parent().and_then(|p| p.parent()) {
-                candidates.push(root.join("scripts"));
+                fallback.push(root.join("scripts"));
             }
         }
     }
+    candidates.extend(fallback);
+    dedup_roots(candidates)
+}
+
+fn scripts_dir() -> PathBuf {
+    let candidates = script_roots();
     candidates.iter().find(|p| p.join("userSetup.py").is_file()).cloned()
         .or_else(|| candidates.iter().find(|p| p.is_dir()).cloned())
         .unwrap_or_else(|| PathBuf::from("scripts"))
+}
+
+#[cfg(test)]
+mod script_roots_tests {
+    use super::*;
+
+    #[test]
+    fn semicolon_paths_trim_quotes_deduplicate_and_keep_priority() {
+        let roots = split_script_roots(std::ffi::OsStr::new(r#" C:\first ; "D:\second" ; ; C:\first "#));
+        assert_eq!(roots, vec![PathBuf::from(r"C:\first"), PathBuf::from(r"D:\second")]);
+    }
+
+    #[test]
+    fn discovers_all_unique_startup_files_in_priority_order() {
+        let base = std::env::temp_dir().join(format!("ac-python-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let first = base.join("first");
+        let second = base.join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        std::fs::write(first.join("userSetup.py"), "pass").unwrap();
+        std::fs::write(second.join("userSetup.py"), "pass").unwrap();
+        let files = unique_setup_files(&[first.clone(), second.clone(), first.join("."), second]);
+        assert_eq!(files, vec![first.join("userSetup.py"), base.join("second/userSetup.py")]);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn assets_home_precedes_custom_semicolon_list() {
+        let roots = icon_asset_roots(Some(PathBuf::from("application/assets")),
+            Some(std::ffi::OsStr::new("custom;second;custom")));
+        assert_eq!(roots, vec![PathBuf::from("application/assets"), PathBuf::from("custom"), PathBuf::from("second")]);
+    }
 }
 
 fn python_error(err: PyErr, py: Python<'_>) {
@@ -806,28 +1007,43 @@ fn start(app: &mut App) {
                 native.add_function(wrap_pyfunction!(_menu_icon, &native)?)?;
                 native.add_function(wrap_pyfunction!(_asset_path, &native)?)?;
                 native.add_function(wrap_pyfunction!(_add_item, &native)?)?;
+                native.add_function(wrap_pyfunction!(_edit_menu, &native)?)?;
+                native.add_function(wrap_pyfunction!(objects::_object_api, &native)?)?;
                 native.add_function(wrap_pyfunction!(_log, &native)?)?;
                 native.add_function(wrap_pyfunction!(_stream, &native)?)?;
                 native.add_function(wrap_pyfunction!(_show_log, &native)?)?;
                 native.add_function(wrap_pyfunction!(_enable_pump, &native)?)?;
+                native.add_function(wrap_pyfunction!(_root_window_handle, &native)?)?;
+                native.add_function(wrap_pyfunction!(_host_modal_active, &native)?)?;
+                native.add_function(wrap_pyfunction!(_refresh_owned_tools, &native)?)?;
                 let sys = py.import("sys")?;
                 sys.getattr("modules")?.set_item("_anicraft", native)?;
-                let code = CString::new(BOOTSTRAP).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                let code = CString::new(format!("{BOOTSTRAP}\n{}", include_str!("python_objects.py"))).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
                 py.run(code.as_c_str(), None, None)?;
-                let directory = scripts_dir();
-                sys.getattr("path")?.call_method1("insert", (0, directory.display().to_string()))?;
-                let file = directory.join("userSetup.py");
-                HOST.with(|h| stream(&mut h.borrow_mut(), &format!("AniCraft Python 3.14 · scripts: {}\n", directory.display()), false)); // i18n-exempt: English Python console output
-                if file.is_file() {
-                    let source = std::fs::read_to_string(&file).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-                    let code = CString::new(source).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
-                    let globals = PyDict::new(py);
-                    globals.set_item("__name__", "__main__")?;
-                    globals.set_item("__file__", file.display().to_string())?;
-                    py.run(code.as_c_str(), Some(&globals), None)?;
-                    HOST.with(|h| stream(&mut h.borrow_mut(), "userSetup.py loaded\n", false)); // i18n-exempt: English Python console output
-                } else {
-                    HOST.with(|h| stream(&mut h.borrow_mut(), "userSetup.py not found\n", true)); // i18n-exempt: English Python console output
+                let roots = script_roots();
+                let python_path = sys.getattr("path")?;
+                // Prepend in reverse to preserve caller-specified search priority.
+                for root in roots.iter().rev().filter(|root| root.is_dir()) {
+                    python_path.call_method1("insert", (0, root.to_string_lossy().as_ref()))?;
+                }
+                let files = unique_setup_files(&roots);
+                HOST.with(|h| stream(&mut h.borrow_mut(), &format!("AniCraft Python 3.14 · startup scripts: {}\n", files.len()), false)); // i18n-exempt: English Python console output
+                let globals = PyDict::new(py);
+                globals.set_item("__name__", "__main__")?;
+                for file in &files {
+                    let result: PyResult<()> = (|| {
+                        let source = std::fs::read_to_string(file).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                        let code = CString::new(source).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                        globals.set_item("__file__", file.to_string_lossy().as_ref())?;
+                        py.run(code.as_c_str(), Some(&globals), Some(&globals))
+                    })();
+                    match result {
+                        Ok(()) => HOST.with(|h| stream(&mut h.borrow_mut(), &format!("Loaded {}\n", file.display()), false)),
+                        Err(err) => {
+                            HOST.with(|h| stream(&mut h.borrow_mut(), &format!("Startup failed in {}: {}\n", file.display(), err), true));
+                            python_error(err, py);
+                        }
+                    }
                 }
                 Ok(())
             })();
@@ -864,7 +1080,8 @@ pub(crate) fn tick(app: &mut App) -> bool {
 pub(crate) fn info() -> Value {
     HOST.with(|h| {
         let h = h.borrow();
-        json!({"python":"3.14","started":h.started,"script":scripts_dir().join("userSetup.py").display().to_string(),"errors":h.errors,"log":h.log})
+        json!({"python":"3.14","started":h.started,"script":scripts_dir().join("userSetup.py").display().to_string(),
+            "scripts":unique_setup_files(&script_roots()).iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),"errors":h.errors,"log":h.log})
     })
 }
 
@@ -883,9 +1100,9 @@ pub(crate) fn roots() -> Vec<(String, String)> {
     HOST.with(|h| h.borrow().roots.clone())
 }
 
-fn call_item(app: &mut App, index: usize) {
+fn call_item(app: &mut App, id: u64) {
     with_session(app, || Python::attach(|py| {
-        let callback = HOST.with(|h| h.borrow().items.get(index).map(|item| item.callback.clone_ref(py)));
+        let callback = HOST.with(|h| h.borrow().items.iter().find(|item| item.id == id).map(|item| item.callback.clone_ref(py)));
         if let Some(callback) = callback {
             if let Err(err) = callback.call0(py) { python_error(err, py); }
         }
@@ -896,8 +1113,8 @@ fn draw_items(app: &mut App, ui: &mut egui::Ui, path: &[String]) {
     let (children, entries, decorations) = HOST.with(|h| {
         let h = h.borrow();
         let children = child_menus(path, &h.paths);
-        let entries = h.items.iter().enumerate().filter(|(_, i)| i.path == path)
-            .map(|(ix, i)| (ix, i.label.clone(), i.options.clone())).collect::<Vec<_>>();
+        let entries = h.items.iter().filter(|i| i.path == path)
+            .map(|i| (i.id, i.label.clone(), i.options.clone())).collect::<Vec<_>>();
         (children, entries, h.menu_options.clone())
     });
     for child in children {
@@ -910,7 +1127,8 @@ fn draw_items(app: &mut App, ui: &mut egui::Ui, path: &[String]) {
         let response = ui.menu_button(decorated, |ui| draw_items(app, ui, &nested));
         if !opts.icon.is_empty() { paint_menu_icon(ui, response.response.rect, &opts.icon, opts.monochrome, opts.icon_color, false); }
     }
-    for (index, label, options) in entries {
+    for (id, label, options) in entries {
+        if options.separator { ui.separator(); continue; }
         let shown = if options.icon.chars().any(|c| !c.is_ascii()) && options.icon.chars().count() <= 4 && find_icon(&options.icon).is_none() {
             format!("{}  {label}", options.icon)
         } else { format!("      {label}") };
@@ -921,7 +1139,7 @@ fn draw_items(app: &mut App, ui: &mut egui::Ui, path: &[String]) {
         let response = ui.add_enabled(options.enabled.unwrap_or(true), egui::Button::new(text));
         if !options.icon.is_empty() { paint_menu_icon(ui, response.rect, &options.icon, options.monochrome, options.icon_color, false); }
         if response.clicked() {
-            call_item(app, index);
+            call_item(app, id);
             ui.close();
         }
     }
@@ -932,305 +1150,3 @@ pub(crate) fn menu_contents(app: &mut App, ui: &mut egui::Ui, title: &str) {
     draw_items(app, ui, &root);
 }
 
-fn ansi_color(index: u32, default: egui::Color32) -> egui::Color32 {
-    let basic = [
-        egui::Color32::from_rgb(25, 25, 25), egui::Color32::from_rgb(230, 70, 80),
-        egui::Color32::from_rgb(90, 205, 110), egui::Color32::from_rgb(230, 190, 80),
-        egui::Color32::from_rgb(95, 150, 250), egui::Color32::from_rgb(205, 100, 215),
-        egui::Color32::from_rgb(60, 200, 205), egui::Color32::from_rgb(230, 230, 230),
-    ];
-    match index {
-        30..=37 => basic[(index - 30) as usize],
-        90..=97 => basic[(index - 90) as usize].gamma_multiply(1.3),
-        _ => default,
-    }
-}
-
-/// A colored-glyph fallback for common status emoji. Full multi-color emoji
-/// depends on the platform font renderer; epaint itself paints text as glyphs.
-fn append_console_text(job: &mut egui::text::LayoutJob, value: &str, color: egui::Color32) {
-    let mut at = 0;
-    for (offset, ch) in value.char_indices() {
-        let tint = match ch {
-            '✅' | '🐍' | '✔' | '🌿' => Some(egui::Color32::from_rgb(85, 218, 120)),
-            '❌' | '🛑' | '❗' => Some(egui::Color32::from_rgb(244, 90, 90)),
-            '⚠' | '💡' | '⭐' => Some(egui::Color32::from_rgb(245, 193, 70)),
-            '🔥' | '🎉' | '🚀' => Some(egui::Color32::from_rgb(250, 133, 86)),
-            _ => None,
-        };
-        if let Some(tint) = tint {
-            if at < offset {
-                job.append(&value[at..offset], 0.0, egui::TextFormat { font_id: egui::FontId::monospace(13.0), color, ..Default::default() });
-            }
-            job.append(&value[offset..offset + ch.len_utf8()], 0.0, egui::TextFormat { font_id: egui::FontId::proportional(14.0), color: tint, ..Default::default() });
-            at = offset + ch.len_utf8();
-        }
-    }
-    if at < value.len() {
-        job.append(&value[at..], 0.0, egui::TextFormat { font_id: egui::FontId::monospace(13.0), color, ..Default::default() });
-    }
-}
-
-/// ANSI SGR (standard colors, 256-color and true-color); Unicode stays UTF-8.
-fn colored_job(value: &str, error: bool) -> egui::text::LayoutJob {
-    let default = if error { egui::Color32::from_rgb(255, 145, 145) } else { egui::Color32::from_rgb(223, 229, 238) };
-    let mut color = default;
-    let mut bold = false;
-    let mut job = egui::text::LayoutJob::default();
-    let mut offset = 0;
-    while let Some(pos) = value[offset..].find("\u{1b}[") {
-        let begin = offset + pos;
-        append_console_text(&mut job, &value[offset..begin], color);
-        let rest = &value[begin+2..];
-        let Some(end) = rest.find('m') else { offset = begin; break; };
-        if end > 64 { offset = begin; break; }
-        let params: Vec<u32> = rest[..end].split(';').map(|v| v.parse().unwrap_or(0)).collect();
-        let mut i = 0;
-        while i < params.len() {
-            match params[i] {
-                0 => { color = default; bold = false; }
-                1 => bold = true,
-                22 => bold = false,
-                39 => color = default,
-                code @ (30..=37 | 90..=97) => color = ansi_color(code, default),
-                38 if i+2 < params.len() && params[i+1] == 5 => {
-                    let n = params[i+2];
-                    let base = if n < 16 { ansi_color((n % 8) + if n >= 8 { 90 } else { 30 }, default) }
-                        else if n < 232 { let v = n-16; let c = |x: u32| if x == 0 { 0 } else { (55+x*40).min(255) as u8 }; egui::Color32::from_rgb(c(v/36), c((v/6)%6), c(v%6)) }
-                        else { let gray = (8+(n-232)*10).min(255) as u8; egui::Color32::from_gray(gray) };
-                    color = base;
-                    i += 2;
-                }
-                38 if i+4 < params.len() && params[i+1] == 2 => {
-                    color = egui::Color32::from_rgb(params[i+2].min(255) as u8, params[i+3].min(255) as u8, params[i+4].min(255) as u8);
-                    i += 4;
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        offset = begin + 2 + end + 1;
-    }
-    let left = &value[offset..];
-    let _ = bold;
-    append_console_text(&mut job, left, color);
-    job
-}
-
-fn console_command(app: &mut App, source: &str) {
-    // One command may contain pasted lines. Submit each to Python's InteractiveConsole
-    // so syntax, blocks and expression display behave like the native Python prompt.
-    for line in source.replace("\r\n", "\n").replace('\r', "\n").split('\n') {
-        HOST.with(|h| {
-            let mut h = h.borrow_mut();
-            let previous = h.continuation;
-            let prefix = if previous { "... " } else { ">>> " };
-            if h.output.len() >= 2000 { h.output.remove(0); }
-            h.output.push(ConsoleLine { text: format!("{prefix}{line}"), error: false, prompt: true });
-            if !line.trim().is_empty() && h.history.last().is_none_or(|last| last != line) {
-                h.history.push(line.to_owned());
-                if h.history.len() > 500 { h.history.remove(0); }
-            }
-            h.history_index = None;
-            h.history_draft.clear();
-        });
-        let more = with_session(app, || Python::attach(|py| {
-            let result: PyResult<bool> = (|| {
-                py.import("anicraft")?.getattr("_console_push")?.call1((if line.trim().is_empty() { "" } else { line },))?.extract()
-            })();
-            match result {
-                Ok(more) => more,
-                Err(err) => { python_error(err, py); false }
-            }
-        }));
-        HOST.with(|h| h.borrow_mut().continuation = more);
-    }
-}
-
-fn console_cancel(app: &mut App) {
-    with_session(app, || Python::attach(|py| {
-        if let Err(err) = py.import("anicraft").and_then(|m| m.getattr("_console_reset")?.call0().map(|_| ())) {
-            python_error(err, py);
-        }
-    }));
-    HOST.with(|h| {
-        let mut h = h.borrow_mut();
-        push_line(&mut h, "KeyboardInterrupt".into(), true);
-        h.continuation = false;
-        h.input.clear();
-        h.history_index = None;
-    });
-}
-
-fn history_previous(h: &mut Host, current: &str) -> String {
-    if h.history.is_empty() { return current.to_owned(); }
-    let index = match h.history_index {
-        Some(index) => index.saturating_sub(1),
-        None => { h.history_draft = current.to_owned(); h.history.len() - 1 }
-    };
-    h.history_index = Some(index);
-    h.history[index].clone()
-}
-
-fn history_next(h: &mut Host, current: &str) -> String {
-    let Some(index) = h.history_index else { return current.to_owned(); };
-    if index + 1 >= h.history.len() {
-        h.history_index = None;
-        std::mem::take(&mut h.history_draft)
-    } else {
-        h.history_index = Some(index + 1);
-        h.history[index + 1].clone()
-    }
-}
-
-fn console_line_job(row: &ConsoleLine) -> egui::text::LayoutJob {
-    if !row.prompt { return colored_job(&row.text, row.error); }
-    let mut job = egui::text::LayoutJob::default();
-    let (prefix, code) = row.text.split_at(4); // >>> / ... plus the separating space
-    job.append(prefix, 0.0, egui::TextFormat {
-        font_id: egui::FontId::monospace(13.0),
-        color: egui::Color32::from_rgb(118, 170, 255),
-        ..Default::default()
-    });
-    append_console_text(&mut job, code, egui::Color32::from_rgb(223, 229, 238));
-    job
-}
-
-fn next_indentation(line: &str, more: bool) -> String {
-    if !more { return String::new(); }
-    let tail = line.lines().last().unwrap_or(line);
-    let count = tail.chars().take_while(|ch| *ch == ' ' || *ch == '\t').count().min(64);
-    let mut indent = tail.chars().take(count).collect::<String>();
-    if tail.trim_end().ends_with(':') { indent.push('\t'); }
-    indent
-}
-
-/// Native dock panel: a continuous InteractiveConsole transcript with an editable prompt.
-/// Enter submits, Shift+Enter inserts an explicit line break, Up/Down browse history.
-pub(crate) fn console(app: &mut App, ui: &mut egui::Ui) {
-    trace("console.enter");
-    // Test whether the freeze is in the panel renderer while keeping Python enabled.
-    if std::env::var("ANICRAFT_REPL_SAFE_MODE").is_ok_and(|value| value == "1") {
-        trace("console.safe_mode: UI skipped"); // i18n-exempt: English lifecycle trace
-        ui.label(tr!("Python REPL UI temporarily disabled for diagnostics; Python host remains active"));
-        return;
-    }
-    let (mut input, mut rows, continuation, initial_focus) = HOST.with(|cell| {
-        let mut h = cell.borrow_mut();
-        let initial_focus = !h.shown_once;
-        h.shown_once = true;
-        let mut rows = h.output.clone();
-        if !h.output_pending.is_empty() {
-            rows.push(ConsoleLine { text: h.output_pending.clone(), error: h.output_pending_error, prompt: false });
-        }
-        (h.input.clone(), rows, h.continuation, initial_focus)
-    });
-    trace("console.snapshot.done");
-
-    ui.label(egui::RichText::new(tr!("Python 3.14  •  Interactive Console")).small().weak());
-    ui.horizontal_wrapped(|ui| {
-        if ui.small_button(tr!("Clear output")).on_hover_text(tr!("Clear transcript; keep variables and command history (Ctrl+L)")).clicked() {
-            HOST.with(|cell| {
-                let mut h = cell.borrow_mut();
-                h.output.clear();
-                h.output_pending.clear();
-            });
-            rows.clear();
-        }
-        if ui.small_button(tr!("Copy transcript")).clicked() {
-            ui.ctx().copy_text(rows.iter().map(|row| row.text.as_str()).collect::<Vec<_>>().join("\n"));
-        }
-    });
-    ui.label(egui::RichText::new(tr!("Enter: run  •  Shift+Enter: newline  •  ↑/↓: history  •  Esc: cancel")).small().weak());
-    ui.separator();
-    trace("console.toolbar.done");
-
-    egui::ScrollArea::vertical().id_salt("anicraft_python_repl_scroll")
-        .auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
-        trace("console.scroll.enter");
-        ui.set_min_width(ui.available_width());
-        for row in &rows {
-            if row.text.is_empty() {
-                ui.add_space(14.0);
-            } else {
-                let mut job = console_line_job(row);
-                job.wrap.max_width = ui.available_width().clamp(1.0, 2048.0);
-                ui.add(egui::Label::new(job).wrap().selectable(true));
-            }
-        }
-        trace("console.rows.done");
-        let prompt = if continuation { "... " } else { ">>> " };
-        trace("console.text_edit.before");
-        let response = ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(prompt).monospace().color(egui::Color32::from_rgb(118, 170, 255)));
-            // ScrollArea must not receive an infinite-sized child: measure a finite width.
-            let edit_width = (ui.available_width() - 8.0).clamp(1.0, 2048.0);
-            ui.add(egui::TextEdit::multiline(&mut input)
-                .id_salt("anicraft_python_repl_input")
-                .font(egui::TextStyle::Monospace)
-                .desired_rows(1)
-                .desired_width(edit_width)
-                .frame(egui::Frame::new())
-                .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter))
-                .lock_focus(true)
-                .hint_text(if continuation { "..." } else { tr!("Python expression or statement") })).named(tr!("Python input"))
-        }).inner;
-        trace("console.text_edit.after");
-
-        // Do not steal focus when a document opens. The user can focus the console by clicking it.
-        if initial_focus { trace("console.first_show.no_autofocus"); }
-        // Read Response focus OUTSIDE ui.input(): nested egui Context reads may deadlock.
-        trace("console.focus.before");
-        let has_focus = response.has_focus();
-        let lost_focus = response.lost_focus();
-        trace("console.focus.after");
-        trace("console.input.before");
-        let (enter, up, down, escape, clear) = ui.input(|i| {
-            let focused = has_focus || lost_focus;
-            (
-                focused && i.key_pressed(egui::Key::Enter) && !i.modifiers.shift,
-                has_focus && i.key_pressed(egui::Key::ArrowUp) && !input.contains('\n'),
-                has_focus && i.key_pressed(egui::Key::ArrowDown) && !input.contains('\n'),
-                focused && i.key_pressed(egui::Key::Escape),
-                has_focus && i.modifiers.command && i.key_pressed(egui::Key::L),
-            )
-        });
-        trace("console.input.after");
-        if clear {
-            HOST.with(|cell| {
-                let mut h = cell.borrow_mut();
-                h.output.clear();
-                h.output_pending.clear();
-            });
-        }
-        if escape && (continuation || !input.is_empty()) {
-            console_cancel(app);
-            input.clear();
-            ui.memory_mut(|memory| memory.request_focus(response.id));
-        } else if up || down {
-            input = HOST.with(|cell| {
-                let mut h = cell.borrow_mut();
-                if up { history_previous(&mut h, &input) } else { history_next(&mut h, &input) }
-            });
-        } else if enter {
-            // TextEdit uses Shift+Enter for a literal newline; Enter submits.
-            let source = input.clone();
-            input.clear();
-            console_command(app, &source);
-            let more = HOST.with(|h| h.borrow().continuation);
-            input = next_indentation(&source, more);
-            ui.memory_mut(|memory| memory.request_focus(response.id));
-        } else if response.changed() {
-            HOST.with(|cell| {
-                let mut h = cell.borrow_mut();
-                h.history_index = None;
-                h.history_draft.clear();
-            });
-        }
-        trace("console.store.before");
-        HOST.with(|cell| cell.borrow_mut().input = input);
-        trace("console.store.after");
-        trace("console.scroll.end");
-    });
-    trace("console.exit");
-}

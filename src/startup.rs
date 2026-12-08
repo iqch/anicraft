@@ -268,7 +268,10 @@ pub fn begin(dir: Option<PathBuf>) -> Vec<String> {
     }));
     let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     line(&format!("{} {} ({}), {} {}, started at {unix} (Unix time)", crate::platform::name(), env!("ANICRAFT_BUILT_VERSION"), crate::app::RELEASE_STAGE, std::env::consts::OS, std::env::consts::ARCH));
-    line(&format!("AniCraft source revision: {}; embedded ComposeCraft runtime: {}", crate::app::SOURCE_REVISION, crate::app::COMPOSECRAFT_RUNTIME_REVISION));
+    if let Some(revision) = crate::app::displayed_revision() {
+        line(&format!("AniCraft revision label: {revision}"));
+    }
+    line(&format!("Embedded craft-compositor runtime: {}", crate::app::CRAFT_COMPOSITOR_REVISION));
     if let Some((l, left)) = &lost {
         line(&format!("a session lost its graphics device with {l}: trying it late ({left} more start(s) counting this one)"));
     }

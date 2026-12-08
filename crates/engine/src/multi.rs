@@ -384,7 +384,7 @@ fn copy_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let all: Vec<Element> = layers.iter().flat_map(|c| c.elements.iter().cloned()).collect();
     let carried = crate::transfer::carry(s, &all, []);
     let (n, keyframes) = (all.len(), layers.len());
-    s.clipboard = Clipboard { layers, carried };
+    s.clipboard = Clipboard { layers, carried, native: Vec::new() };
     Ok(json!({"copied": n, "keyframes": keyframes}))
 }
 

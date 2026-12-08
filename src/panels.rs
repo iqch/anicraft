@@ -15,6 +15,8 @@ fn tool_icon(tool: Tool) -> Icon {
     match tool {
         Tool::Select => Icon::Select,
         Tool::Subselect => Icon::Subselect,
+        Tool::NativeNurbs => Icon::Nurbs,
+        Tool::NativeNurbsEdit => Icon::NurbsEdit,
         Tool::Transform => Icon::Transform,
         Tool::GradientTransform => Icon::GradientTransform,
         Tool::Width => Icon::Width,
@@ -132,7 +134,11 @@ fn tool_items(app: &mut App, ui: &mut egui::Ui, area: Rect, flow: ToolFlow) {
         let resp = resp.on_hover_text(format!("{name}
 {}", crate::i18n::t(tool.hint())));
         if resp.clicked() {
+            if app.tool == Tool::Bone && tool != Tool::Bone && app.bone_draft.is_some() && !crate::bone_tool::finish_draft(app) { return; }
+            if app.tool == Tool::NativeNurbs && tool != Tool::NativeNurbs { crate::native_tool::finish_draft(app); }
             app.tool = tool;
+            if tool == Tool::NativeNurbsEdit { crate::native_tool::activate_edit(app); }
+            else { app.native_edit_set.clear(); }
         }
         // #457: the Hand tool's double-click uses the same fit as View > Fit in Window.
         if tool == Tool::Hand && resp.double_clicked() {
@@ -824,8 +830,41 @@ pub(crate) fn history(app: &mut App, ui: &mut egui::Ui) {
 
 pub(crate) fn properties(app: &mut App, ui: &mut egui::Ui) {
     // The selection on every layer (ADR 0044).
+    app.text_props_rect = None;
     let sel: Vec<_> = app.s.selected_elements().into_iter().map(|(_, e)| e).collect();
 
+    // Angle springs are distinct editable rig objects, not bone settings.
+    if let Some((layer, id)) = app.angle_link_sel {
+        if app.s.timeline().layer(layer).and_then(|l| l.bone_data()).is_some_and(|arm| arm.angle_links.iter().any(|link| link.id == id)) {
+            section(ui, "prop_angle_spring", Section::Rule, tr!("Angle Spring"), None, |ui| angle_spring_props(app, ui, layer, id));
+            return;
+        }
+    }
+    if app.bone_multi.len() == 2 {
+        section(ui, "prop_bone_pair", Section::Rule, tr!("Selected Bones"), None, |ui| bone_pair_props(app, ui));
+        return;
+    }
+    if app.bone_multi.len() > 2 {
+        section(ui, "prop_bone_multi", Section::Rule, tr!("Selected Bones"), None, |ui| {
+            ui.label(format!("{} bones selected", app.bone_multi.len()));
+            ui.label(text(Type::Caption, tr!("Ctrl-click bones to keep exactly two for an angle spring.")));
+        });
+        return;
+    }
+    // ---- the bone picked on the stage (ADR 0043) ----
+    if let Some((layer, joint)) = app.joint_sel {
+        if app.s.timeline().layer(layer).and_then(|l| l.bone_data()).is_some_and(|a| a.contains(joint)) {
+            section(ui, "prop_joint", Section::Rule, tr!("Joint"), None, |ui| joint_props(app, ui, layer, joint));
+            return;
+        }
+    } else if let Some(id) = app.bone_sel {
+        let name = app.s.timeline().layers.iter().find_map(|l| l.bone_data().and_then(|a| a.bone(id)).map(|b| b.name.clone()));
+        if let Some(name) = name {
+            let title = if name.is_empty() { tr!("Bone").to_string() } else { tr!("Bone: {name}", name = name) };
+            section(ui, "prop_bone", Section::Rule, &title, None, |ui| bone_props(app, ui, id));
+            return;
+        }
+    }
     // ---- while typing on the stage: the selected characters' style (ADR 0085) ----
     app.text_props_rect = None;
     if let Some(title) = app.text_edit.as_ref().map(crate::rich_edit::title) {
@@ -860,14 +899,6 @@ pub(crate) fn properties(app: &mut App, ui: &mut egui::Ui) {
     if camera_layer.is_some() && (app.tool == Tool::Camera || camera_layer == Some(app.s.layer)) {
         section(ui, "prop_camera", Section::Rule, tr!("Camera"), None, |ui| camera_props(app, ui));
     }
-    // ---- the bone picked on the stage (ADR 0043) ----
-    if let Some(id) = app.bone_sel {
-        let name = app.s.timeline().layers.iter().find_map(|l| l.armature.as_ref().and_then(|a| a.bone(id)).map(|b| b.name.clone()));
-        if let Some(name) = name {
-            let title = if name.is_empty() { tr!("Bone").to_string() } else { tr!("Bone: {name}", name = name) };
-            section(ui, "prop_bone", Section::Rule, &title, None, |ui| bone_props(app, ui, id));
-        }
-    }
     // ---- Asset Warp (ADR 0079): the warped artwork picked with the tool, or selected ----
     let warp_target = app.warp_pin.map(|(e, _)| e).or_else(|| match sel.as_slice() {
         [e] if matches!(&e.kind, ElementKind::Shape(sh) if sh.live_warp().is_some()) => Some(e.id),
@@ -876,7 +907,9 @@ pub(crate) fn properties(app: &mut App, ui: &mut egui::Ui) {
     if app.tool == Tool::Warp || warp_target.is_some() {
         section(ui, "prop_warp", Section::Rule, tr!("Asset Warp"), None, |ui| warp_props(app, ui, warp_target));
     }
-    if let Some(e) = sel.first() {
+    if app.native_pick.is_some_and(|(native, _, _)| app.s.doc.native_object(native).is_some()) || matches!(app.tool, Tool::NativeNurbs | Tool::NativeNurbsEdit) {
+        section(ui, "prop_native_nurbs", Section::Rule, tr!("Native NURBS"), None, |ui| crate::native_tool::properties(app, ui));
+    } else if let Some(e) = sel.first() {
         // One count per template: the layers' phrase is its own plural, with its preposition, so
         // its grammar travels with it, and the outer sentence places it.
         let title = match (sel.len(), app.s.selected_layers().len()) {
@@ -1277,25 +1310,61 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
         {
             use anicraft_engine::doc::LoopMode;
             let (kind, frames) = sym;
+            let puppet = kind == SymbolKind::MovieClip && playback.puppet_phase.is_some();
             ui.add_space(4.0);
-            // How the instance plays: the symbol's type, and a graphic's looping.
+            // Puppet is a per-instance MovieClip presentation mode, not a new symbol kind:
+            // two instances of the same Library symbol may show independent authored phases.
             row_prose(ui, tr!("Type"), |ui| {
-                egui::ComboBox::from_id_salt("prop_symkind").width(crate::theme::fit(ui, 150.0)).selected_text(symbol_kind_label(kind)).show_ui(ui, |ui| {
+                egui::ComboBox::from_id_salt("prop_symkind").width(crate::theme::fit(ui, 150.0)).selected_text(if puppet { tr!("Puppet") } else { symbol_kind_label(kind) }).show_ui(ui, |ui| {
                     for (k, id, tip) in [
                         (SymbolKind::MovieClip, "movie_clip", tr!("Plays its own timeline on a loop, from when it appears")),
                         (SymbolKind::Button, "button", tr!("Shows its Up frame")),
                         (SymbolKind::Graphic, "graphic", tr!("Keeps step with the timeline it is on (looping options below)")),
                     ] {
-                        if ui.selectable_label(kind == k, symbol_kind_label(k)).on_hover_text(tip).clicked() && (kind != k || m.kind) {
-                            // Every selected instance's symbol (ADR 0053), or just this one's.
-                            app.run("symbol.set_kind", if many { json!({"kind": id}) } else { json!({"symbol": symbol.0, "kind": id}) });
+                        let active = kind == k && !(k == SymbolKind::MovieClip && puppet);
+                        if ui.selectable_label(active, symbol_kind_label(k)).on_hover_text(tip).clicked() && (!active || m.kind) {
+                            if kind != k || m.kind { app.run("symbol.set_kind", if many { json!({"kind": id}) } else { json!({"symbol": symbol.0, "kind": id}) }); }
+                            if puppet { app.run("element.set_movieclip_timing", json!({"puppet_phase": null})); }
                         }
+                    }
+                    ui.separator();
+                    if ui.selectable_label(puppet, tr!("Puppet")).on_hover_text(tr!("Freeze the MovieClip instance on an authored phase; animation playback is disabled for its artwork")).clicked() && !puppet {
+                        if kind != SymbolKind::MovieClip {
+                            app.run("symbol.set_kind", if many { json!({"kind": "movie_clip"}) } else { json!({"symbol": symbol.0, "kind": "movie_clip"}) });
+                        }
+                        app.run("element.set_movieclip_timing", json!({"puppet_phase": 0}));
                     }
                 })
                 .response
                 .set_name(tr!("Symbol type"));
                 mixed(ui, m.kind);
             });
+            if puppet {
+                let mut phases = std::collections::BTreeMap::new();
+                phases.insert(0_u32, tr!("Start").to_string());
+                if let Some(definition) = app.s.doc.symbol(*symbol) {
+                    for layer in &definition.timeline.layers {
+                        for key in &layer.keyframes {
+                            if !key.label.trim().is_empty() { phases.insert(key.start, key.label.clone()); }
+                        }
+                    }
+                }
+                let phase = playback.puppet_phase.unwrap_or(0).min(frames.saturating_sub(1));
+                let phase_title = phases.get(&phase).cloned().unwrap_or_else(|| format!("{phase}"));
+                row_prose(ui, tr!("Phase"), |ui| {
+                    let mut chosen = phase;
+                    if ui.add(egui::DragValue::new(&mut chosen).range(0..=frames.saturating_sub(1)).speed(0.2)).named(tr!("Puppet frame (zero-based)")).changed() {
+                        app.run("element.set_movieclip_timing", json!({"puppet_phase":chosen}));
+                    }
+                    egui::ComboBox::from_id_salt("puppet_phases").selected_text(phase_title).show_ui(ui, |ui| {
+                        for (frame, name) in &phases {
+                            if ui.selectable_label(phase == *frame, format!("{frame} · {name}")).clicked() {
+                                app.run("element.set_movieclip_timing", json!({"puppet_phase":frame}));
+                            }
+                        }
+                    });
+                });
+            }
             // Swap Symbol (ADR 0050): another symbol in this instance's place, keeping its
             // transform, colour effect, filters and name.
             let current = *symbol;
@@ -1372,7 +1441,7 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                         }
                     });
                 }
-            } else if kind == SymbolKind::MovieClip {
+            } else if kind == SymbolKind::MovieClip && !puppet {
                 let mut input = playback.in_time;
                 row(ui, tr!("In Time"), |ui| {
                     if ui.add(egui::DragValue::new(&mut input).speed(0.1).range(-1_000_000.0..=1_000_000.0).max_decimals(2)).named(tr!("MovieClip In Time")).changed() {
@@ -2720,24 +2789,225 @@ fn warp_props(app: &mut App, ui: &mut egui::Ui, target: Option<anicraft_engine::
     ui.label(text(Type::Caption, tr!("Drag pins with the Asset Warp tool to bend the artwork; a pin moved at another frame keys it, and pins tween.")));
 }
 
+/// Joint Properties are independent of Bone Properties. In particular the
+/// root node has no incoming bone but can still be pinned and edited in T-pose.
+fn joint_props(app: &mut App, ui: &mut egui::Ui, layer_id: anicraft_engine::doc::LayerId, joint: anicraft_engine::doc::ElementId) {
+    let Some(layer) = app.s.timeline().layer(layer_id).cloned() else { return };
+    let Some(arm) = layer.bone_data() else { return };
+    // Pin and Sticky are mutually exclusive; neither changes Timeline keys.
+    let previous_mode = if arm.joint_pinned(joint) { 1u8 } else if arm.joint_stickiness(joint).is_some() { 2 } else { 0 };
+    let mut mode = previous_mode;
+    row_prose(ui, tr!("Joint constraint"), |ui| {
+        ui.radio_value(&mut mode, 0, tr!("Free"));
+        ui.radio_value(&mut mode, 1, tr!("Pinned"));
+        if layer.is_layer_rig() { ui.radio_value(&mut mode, 2, tr!("Sticky")); }
+    });
+    if mode != previous_mode {
+        if mode == 1 || previous_mode == 1 {
+            app.run("bone.pin", json!({"joint":joint.0,"layer":layer_id.0,"pinned":mode == 1}));
+        }
+        if mode == 2 || previous_mode == 2 {
+            app.run("bone.sticky", json!({"joint":joint.0,"layer":layer_id.0,"enabled":mode == 2,"strength":90.0}));
+        }
+    }
+    if mode == 2 {
+        let mut strength = arm.joint_stickiness(joint).unwrap_or(0.9) * 100.0;
+        row(ui, tr!("Sticky strength"), |ui| {
+            if ui.add(egui::Slider::new(&mut strength, 1.0..=99.0).suffix(" %")).changed() {
+                live(app, tr_noop!("Joint Stickiness"), "bone.sticky", json!({"joint":joint.0,"layer":layer_id.0,"enabled":true,"strength":strength}));
+            }
+        });
+    }
+    // Joint effectors belong to the joint, not to a bone or a pose key.
+    // Any symbol/movie clip instance on this scene can drive its origin.
+    if layer.is_layer_rig() {
+        let current = arm.joint_effector(joint);
+        let mut selected = current.map(|effect| effect.clip);
+        let mut clips: Vec<(anicraft_engine::doc::ElementId, String)> = Vec::new();
+        for source_layer in &app.s.timeline().layers {
+            if let Some((_, elements)) = anicraft_engine::doc::evaluate_layer_elements(source_layer, app.s.frame) {
+                for el in elements.iter() {
+                    if !matches!(el.kind, anicraft_engine::doc::ElementKind::Symbol { .. }) { continue; }
+                    let name = if el.name.is_empty() { format!("Clip #{}", el.id.0) } else { el.name.clone() };
+                    clips.push((el.id, format!("{} / {}", source_layer.name, name)));
+                }
+            }
+        }
+        let selected_name = selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id).map(|(_, label)| label.clone()))
+            .or_else(|| selected.map(|id| format!("Missing clip #{}", id.0))).unwrap_or_else(|| tr!("None").to_string());
+        row(ui, tr!("Effector clip"), |ui| {
+            egui::ComboBox::from_id_salt(("joint_effector_clip", joint.0)).width(crate::theme::fit(ui, 175.0)).selected_text(selected_name).show_ui(ui, |ui| {
+                ui.selectable_value(&mut selected, None, tr!("None"));
+                for (id, label) in &clips { ui.selectable_value(&mut selected, Some(*id), label); }
+            });
+        });
+        if selected != current.map(|effector| effector.clip) {
+            app.run("bone.effector", json!({"layer":layer_id.0,"joint":joint.0,"clip":selected.map(|id| id.0)}));
+        }
+        if let Some(effect) = current {
+            let mut strength = effect.strength * 100.0;
+            row(ui, tr!("Effector strength"), |ui| {
+                if ui.add(egui::Slider::new(&mut strength, 1.0..=100.0).suffix(" %")).changed() {
+                    live(app, tr_noop!("Joint Effector Strength"), "bone.effector", json!({"layer":layer_id.0,"joint":joint.0,"strength":strength}));
+                }
+            });
+            if arm.joint_pinned(joint) { ui.label(text(Type::Caption, tr!("Pinned overrides the effector until it is released."))); }
+        }
+    }
+    let rest = crate::bone_tool::joint_rest(arm, joint);
+    if let Some(rest) = rest {
+        let (mut x, mut y) = (rest.x, rest.y);
+        row(ui, tr!("Joint position"), |ui| {
+            let enabled = arm.t_pose && layer.is_layer_rig();
+            let cx = ui.add_enabled(enabled, egui::DragValue::new(&mut x).prefix("X ").suffix(" px").speed(0.5)).named(tr!("Joint X"));
+            let cy = ui.add_enabled(enabled, egui::DragValue::new(&mut y).prefix("Y ").suffix(" px").speed(0.5)).named(tr!("Joint Y"));
+            if (cx.changed() || cy.changed()) && let Some((bone, end)) = crate::bone_tool::joint_handle(arm, joint) {
+                live(app, tr_noop!("Edit Rest Joint"), "bone.set_joint_rest", json!({"bone":bone.0,"end":end,"point":[x,y]}));
+            }
+        });
+    }
+    if layer.is_layer_rig() {
+        let chosen = arm.joint_color(joint).unwrap_or(layer.color);
+        let mut colour = crate::theme::to_color32(chosen);
+        row(ui, tr!("Joint colour"), |ui| {
+            if ui.color_edit_button_srgba(&mut colour).on_hover_text(tr!("Joint colour; connected bones blend the colours of their two endpoints")).changed() {
+                app.run("bone.set_color", json!({"joint":joint.0,"layer":layer_id.0,"color":format!("#{:02x}{:02x}{:02x}",colour.r(),colour.g(),colour.b())}));
+            }
+        });
+        let pushup = arm.joint_pushup(joint);
+        let mut enabled = pushup.enabled;
+        row_prose(ui, tr!("Pushup"), |ui| {
+            if ui.add_enabled(arm.t_pose, egui::Checkbox::new(&mut enabled, tr!("Enable"))).on_hover_text(tr!("Post-skin volume correction for this joint")).changed() {
+                app.run("bone.set_pushup",json!({"joint":joint.0,"layer":layer_id.0,"enabled":enabled}));
+            }
+        });
+        let mut radius = pushup.radius;
+        row(ui, tr!("Rest size"), |ui| {
+            if ui.add_enabled(arm.t_pose, egui::DragValue::new(&mut radius).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS)).named(tr!("Joint Pushup rest size")).changed() {
+                live(app, tr_noop!("Joint Pushup Rest Size"), "bone.set_pushup", json!({"joint":joint.0,"layer":layer_id.0,"radius":radius}));
+            }
+        });
+        let mut falloff = pushup.falloff();
+        row(ui, tr!("Falloff radius"), |ui| {
+            if ui.add_enabled(arm.t_pose, egui::DragValue::new(&mut falloff).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS)).named(tr!("Joint Pushup falloff radius")).changed() {
+                live(app, tr_noop!("Joint Pushup Falloff"), "bone.set_pushup", json!({"joint":joint.0,"layer":layer_id.0,"falloff_radius":falloff}));
+            }
+        });
+        ui.label(text(Type::Caption, tr!("Select this joint on the Stage to inspect Pushup coverage. Edit rest size and falloff in the skeleton's T-pose.")));
+    }
+
+}
+
+/// Ctrl-select exactly two incident bones to author the common T-pose angle.
+fn bone_pair_props(app: &mut App, ui: &mut egui::Ui) {
+    let [first, second] = [app.bone_multi[0], app.bone_multi[1]];
+    let Some((layer, arm)) = app.s.timeline().layers.iter().find_map(|layer| layer.bone_data().filter(|arm| arm.bone(first).is_some() && arm.bone(second).is_some()).map(|arm| (layer.id, arm.clone()))) else {
+        ui.label(tr!("Choose two bones on the same armature layer."));
+        return;
+    };
+    ui.label(format!("#{} + #{}", first.0, second.0));
+    let Some((_, _, _, angle)) = arm.angle_link_geometry(first, second) else {
+        ui.label(tr!("The two bones must meet at one joint."));
+        return;
+    };
+    row(ui, tr!("T-pose angle"), |ui| { ui.label(format!("{:.1}°", angle.to_degrees())); });
+    if let Some(link) = arm.angle_link_between(first, second) {
+        let id = link.id;
+        if ui.button(tr!("Select Angle Spring")).named(tr!("Select existing angle spring")).clicked() {
+            crate::bone_tool::select_link(app, layer, id);
+        }
+    } else {
+        let enabled = arm.t_pose && arm.angle_link_geometry(first, second).is_some();
+        if ui.add_enabled(enabled, egui::Button::new(tr!("Create Angle Spring"))).named(tr!("Create angle spring between selected bones")).clicked() {
+            if let Some(result) = app.run("bone.angle_link_add", json!({"first":first.0,"second":second.0,"stiffness":95.0})) {
+                if let Some(id) = result["id"].as_u64() { crate::bone_tool::select_link(app, layer, id); }
+            }
+        }
+        if !arm.t_pose { ui.label(text(Type::Caption, tr!("Enable T-pose to capture the reference angle."))); }
+    }
+}
+
+fn angle_spring_props(app: &mut App, ui: &mut egui::Ui, layer: anicraft_engine::doc::LayerId, id: u64) {
+    let Some(link) = app.s.timeline().layer(layer).and_then(|l| l.bone_data()).and_then(|arm| arm.angle_links.iter().find(|link| link.id == id)).cloned() else { return; };
+    ui.label(text(Type::Caption, format!("Bone #{}  ·  Joint #{}  ·  Bone #{}", link.first.0, link.joint.0, link.second.0)));
+    let mut name = link.name.clone();
+    row(ui, tr!("Name"), |ui| {
+        if ui.text_edit_singleline(&mut name).on_hover_text(tr!("A name for this independent angle spring")).changed() {
+            live(app, tr_noop!("Rename Angle Spring"), "bone.angle_link_set", json!({"id":id,"name":name}));
+        }
+    });
+    let mut enabled = link.enabled;
+    row_prose(ui, tr!("Enabled"), |ui| {
+        if crate::theme::checkbox(ui, &mut enabled, tr!("Enabled")).named(tr!("Enable angle spring")).on_hover_text(tr!("Temporarily disable the angular constraint without losing its reference angle or settings")).changed() {
+            app.run("bone.angle_link_set", json!({"id":id,"enabled":enabled}));
+        }
+    });
+    let mut stiffness = link.stiffness * 100.0;
+    row(ui, tr!("Stiffness"), |ui| {
+        if ui.add(egui::Slider::new(&mut stiffness, 0.0..=100.0).suffix(" %")).named(tr!("Angle spring stiffness")).changed() {
+            live(app, tr_noop!("Angle Spring Stiffness"), "bone.angle_link_set", json!({"id":id,"stiffness":stiffness}));
+        }
+    });
+    // The rest angle is a measurement of the two bones in T-pose, not an
+    // editable animation or spring parameter. Moving either rest joint
+    // recaptures the value automatically in bone.set_joint_rest.
+    row(ui, tr!("Rest angle"), |ui| {
+        ui.label(format!("{:.1}°", link.rest_angle.to_degrees())).on_hover_text(tr!("Calculated from the two bones in T-pose. Edit the joint positions to change it."));
+    });
+    if ui.button(tr!("Remove Angle Spring")).named(tr!("Remove angle spring")).on_hover_text(tr!("Delete only this constraint; keep both bones and their animation keys")).clicked() {
+        if app.run("bone.angle_link_remove", json!({"id":id})).is_some() { app.angle_link_sel = None; }
+    }
+}
+
 fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId) {
     let tl = app.s.timeline();
-    let Some((layer, bone)) = tl.layers.iter().find_map(|l| l.armature.as_ref().and_then(|a| a.bone(id)).map(|b| (l.clone(), b.clone()))) else { return };
+    let Some((layer, bone)) = tl.layers.iter().find_map(|l| l.bone_data().and_then(|a| a.bone(id)).map(|b| (l.clone(), b.clone()))) else { return };
     let pose = anicraft_engine::doc::armature::pose_at(&layer, app.s.frame).unwrap_or_default();
     let mut angle = bone.allow(pose.angle(id)).to_degrees();
     row(ui, tr!("Angle"), |ui| {
-        if ui.add(egui::DragValue::new(&mut angle).suffix("°").speed(0.5).max_decimals(1)).named(tr!("Bone angle")).on_hover_text(tr!("The joint's turn from where the bone was drawn, measured from the bone it hangs from")).changed() {
+        if ui.add_enabled(!layer.bone_data().is_some_and(|a| a.t_pose), egui::DragValue::new(&mut angle).suffix("°").speed(0.5).max_decimals(1)).named(tr!("Bone angle")).on_hover_text(tr!("The joint's turn from where the bone was drawn, measured from the bone it hangs from")).changed() {
             live(app, tr_noop!("Pose Bone"), "bone.pose", json!({"bone": id.0, "angle": angle}));
         }
     });
+    let t_pose = layer.bone_data().is_some_and(|a| a.t_pose);
+    if layer.is_layer_rig() {
+        let mut head = bone.attraction_head;
+        let mut tail = bone.attraction_tail;
+        let mut head_inner = bone.head_inner();
+        let mut tail_inner = bone.tail_inner();
+        row(ui, tr!("Start outer"), |ui| {
+            if ui.add_enabled(t_pose, egui::DragValue::new(&mut head).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS)).named(tr!("Start attraction radius")).changed() {
+                live(app, tr_noop!("Bone Start Attraction"), "bone.set_attraction", json!({"bone":id.0,"head":head}));
+            }
+        });
+        row(ui, tr!("Start inner"), |ui| {
+            if ui.add_enabled(t_pose, egui::DragValue::new(&mut head_inner).suffix(" px").speed(0.5).range(1.0..=head)).named(tr!("Start full-influence radius")).changed() {
+                live(app, tr_noop!("Bone Start Inner Attraction"), "bone.set_attraction", json!({"bone":id.0,"head_inner":head_inner}));
+            }
+        });
+        row(ui, tr!("End outer"), |ui| {
+            if ui.add_enabled(t_pose, egui::DragValue::new(&mut tail).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS)).named(tr!("End attraction radius")).changed() {
+                live(app, tr_noop!("Bone End Attraction"), "bone.set_attraction", json!({"bone":id.0,"tail":tail}));
+            }
+        });
+        row(ui, tr!("End inner"), |ui| {
+            if ui.add_enabled(t_pose, egui::DragValue::new(&mut tail_inner).suffix(" px").speed(0.5).range(1.0..=tail)).named(tr!("End full-influence radius")).changed() {
+                live(app, tr_noop!("Bone End Inner Attraction"), "bone.set_attraction", json!({"bone":id.0,"tail_inner":tail_inner}));
+            }
+        });
+        ui.label(text(Type::Caption, tr!("Dashed inner circles have full influence; weights fade smoothly to zero at solid outer circles. Each end has its own grips. Colour and Pushup belong to joints.")));
+    } else {
+        row(ui, tr!("Bone colour"), |ui| {
+            let mut chosen = crate::theme::to_color32(bone.color.unwrap_or(layer.color));
+            if ui.color_edit_button_srgba(&mut chosen).changed() {
+                app.run("bone.set_color", json!({"bone":id.0,"color":format!("#{:02x}{:02x}{:02x}",chosen.r(),chosen.g(),chosen.b())}));
+            }
+        });
+    }
     let mut constrain = bone.limits.is_some();
-    let mut pinned = bone.pinned;
     ui.horizontal_wrapped(|ui| {
         if crate::theme::checkbox(ui, &mut constrain, tr!("Constrain rotation")).on_hover_text(tr!("Limit how far the joint turns, in every pose")).changed() {
             app.run("bone.set_limits", json!({"bone": id.0, "constrain": constrain}));
-        }
-        if crate::theme::checkbox(ui, &mut pinned, tr!("Pin")).on_hover_text(tr!("A pinned bone, and the bones it hangs from, stay put while you drag the bones below it")).changed() {
-            app.run("bone.pin", json!({"bone": id.0, "pinned": pinned}));
         }
     });
     if let Some(l) = bone.limits {
@@ -2789,6 +3059,30 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
             }
         }
     }
+    if !layer.is_layer_rig() {
+    // The solid Pushup circle is independent of its dashed influence ring.
+    // Changing either parameter never modifies the joint's artwork binding.
+    let mut pushup_on = bone.pushup.enabled;
+    row_prose(ui, tr!("Pushup"), |ui| {
+        if crate::theme::checkbox(ui, &mut pushup_on, tr!("Enable")).named(tr!("Enable Pushup")).on_hover_text(tr!("Enable local joint volume correction without modifying its binding")).changed() {
+            app.run("bone.set_pushup", json!({"bone": id.0, "enabled": pushup_on}));
+        }
+    });
+    let mut pushup_radius = bone.pushup.radius;
+    row(ui, tr!("Pushup radius"), |ui| {
+        if ui.add(egui::DragValue::new(&mut pushup_radius).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS).max_decimals(1))
+            .named(tr!("Pushup circle radius")).on_hover_text(tr!("Radius of the solid Pushup circle at this joint; independent of how far its deformation fades")).changed() {
+            live(app, tr_noop!("Pushup Circle Radius"), "bone.set_pushup", json!({"bone": id.0, "radius": pushup_radius}));
+        }
+    });
+    let mut falloff = bone.pushup.falloff();
+    row(ui, tr!("Pushup falloff"), |ui| {
+        if ui.add(egui::DragValue::new(&mut falloff).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS).max_decimals(1))
+            .named(tr!("Pushup falloff radius")).on_hover_text(tr!("Radius from the joint where Pushup influence fades to zero. Drag the square on the dashed circle on the stage to resize it")).changed() {
+            live(app, tr_noop!("Pushup Falloff Radius"), "bone.set_pushup", json!({"bone": id.0, "falloff_radius": falloff}));
+        }
+    });
+    }
     // Spring (ADR 0084): secondary motion as the bones it hangs from move.
     let sp = bone.spring.unwrap_or(anicraft_engine::doc::armature::Spring { strength: 0.0, damping: 0.0 });
     let (mut strength, mut damping) = (sp.strength * 100.0, sp.damping * 100.0);
@@ -2804,14 +3098,14 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
             live(app, tr_noop!("Bone Spring"), "bone.set_spring", json!({"bone": id.0, "damping": damping}));
         }
     });
-    let mut springs = layer.armature.as_ref().is_some_and(|a| !a.springs_off);
+    let mut springs = layer.bone_data().is_some_and(|a| !a.springs_off);
     row_prose(ui, tr!("Springs"), |ui| {
         if crate::theme::checkbox(ui, &mut springs, tr!("Enable")).named(tr!("Enable springs")).on_hover_text(tr!("Turn off to see and pose the armature's keyed poses without the springs' swing; every export plays them on")).changed() {
             app.run("bone.enable_springs", json!({"layer": layer.id.0, "enabled": springs}));
         }
     });
     // A bone inside a shape (ADR 0071): how many of the shape's points it moves.
-    let skin = layer.armature.as_ref().and_then(|a| a.skin_of(id).map(|k| (a.bound_count(id), k.points.len())));
+    let skin = layer.bone_data().and_then(|a| a.skin_of(id).map(|k| (a.bound_count(id), k.points.len())));
     if let Some((mine, total)) = skin {
         row(ui, tr!("Points"), |ui| {
             ui.label(text(Type::Data, format!("{mine} / {total}"))).on_hover_text(tr!("How many of the shape's points this bone moves. Adjust them with the Bind tool"));
@@ -2841,7 +3135,7 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
 fn bind_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId, layer: &anicraft_engine::doc::Layer, total: usize) {
     use crate::bind_tool::{RADIUS_MAX, RADIUS_MIN, brush_label};
     use anicraft_engine::doc::weights::Brush;
-    if app.tool == Tool::Bind {
+    if app.tool == Tool::Bind && !crate::bone_tool::modern_active(app) {
         let keys = [app.keymap.primary("view.brush_smaller"), app.keymap.primary("view.brush_larger")].into_iter().flatten().map(crate::platform::shortcut_label).collect::<Vec<_>>().join(" / ");
         let o = &mut app.bind;
         row_prose(ui, tr!("Weights"), |ui| {
@@ -2876,7 +3170,7 @@ fn bind_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
             app.bind.point = Some(shown.saturating_sub(1).min(total - 1));
         }
     });
-    let arm = layer.armature.as_ref();
+    let arm = layer.bone_data();
     let binding = arm.and_then(|a| a.skin_of(id)).and_then(|k| k.points.get(point)).cloned().unwrap_or_default();
     let mut w = binding.weight(id) * 100.0;
     row(ui, tr!("Weight"), |ui| {

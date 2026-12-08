@@ -16,6 +16,8 @@ use std::sync::OnceLock;
 pub enum Icon {
     Select,
     Subselect,
+    Nurbs,
+    NurbsEdit,
     Transform,
     Pen,
     Pencil,
@@ -74,6 +76,7 @@ pub enum Icon {
     Camera,
     Magnet,
     Bone,
+    Puppet,
     Bind,
     Warp,
     EditMultiple,
@@ -101,7 +104,7 @@ pub enum Icon {
 
 impl Icon {
     #[cfg(test)]
-    pub const ALL: [Icon; 83] = [
+    pub const ALL: [Icon; 86] = [
         Icon::PanelProperties,
         Icon::PanelSwatches,
         Icon::PanelLibrary,
@@ -126,6 +129,7 @@ impl Icon {
         Icon::ActiveLayer,
         Icon::EditMultiple,
         Icon::Bone,
+        Icon::Puppet,
         Icon::Magnet,
         Icon::SoundOff,
         Icon::Camera,
@@ -156,6 +160,8 @@ impl Icon {
         Icon::SpaceV,
         Icon::Select,
         Icon::Subselect,
+        Icon::Nurbs,
+        Icon::NurbsEdit,
         Icon::Transform,
         Icon::Pen,
         Icon::Pencil,
@@ -199,6 +205,8 @@ impl Icon {
             Icon::Select => ("mouse-pointer-2", false),
             // A hollow arrowhead, mirrored to point like a cursor: the subselection arrow.
             Icon::Subselect => ("navigation", true),
+            Icon::Nurbs => ("nurbs", false),
+            Icon::NurbsEdit => ("nurbs-edit", false),
             Icon::Transform => ("scaling", false),
             // A stroke swelling and tapering, with a width point across it (AniCraft original).
             Icon::Width => ("anicraft-width", false),
@@ -270,6 +278,7 @@ impl Icon {
             Icon::Magnet => ("anicraft-magnet", false),
             // A bone: a wedge from its joint to its end (AniCraft original, on Lucide's grid).
             Icon::Bone => ("anicraft-bone", false),
+            Icon::Puppet => ("puppet", false),
             // A bone whose end is tied to two points (AniCraft original, on Lucide's grid): Bind.
             Icon::Bind => ("anicraft-bind", false),
             // A mesh bent around a pin (AniCraft original, on Lucide's grid): Asset Warp.
@@ -317,6 +326,8 @@ impl Icon {
 }
 
 static FILES: &[(&str, &str)] = &[
+    ("nurbs", include_str!("../assets/icons/nurbs.svg")),
+    ("nurbs-edit", include_str!("../assets/icons/nurbs-edit.svg")),
     ("save_json", include_str!("../assets/icons/save_json.svg")),
     ("load_json", include_str!("../assets/icons/load_json.svg")),
     ("mouse-pointer-2", include_str!("../assets/icons/mouse-pointer-2.svg")),
@@ -380,6 +391,7 @@ static FILES: &[(&str, &str)] = &[
     ("anicraft-clip-stage", include_str!("../assets/icons/anicraft-clip-stage.svg")),
     ("anicraft-camera", include_str!("../assets/icons/anicraft-camera.svg")),
     ("anicraft-bone", include_str!("../assets/icons/anicraft-bone.svg")),
+    ("puppet", include_str!("../assets/icons/puppet.svg")),
     ("anicraft-bind", include_str!("../assets/icons/anicraft-bind.svg")),
     ("anicraft-parent", include_str!("../assets/icons/anicraft-parent.svg")),
     ("anicraft-active-layer", include_str!("../assets/icons/anicraft-active-layer.svg")),

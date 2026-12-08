@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({"selected": 0}))
         }),
         c("edit.delete", "Clear", "Edit", Some("Delete"), "{} (on every layer with selected items)", true, delete_selection),
-        c("edit.duplicate", "Duplicate", "Edit", Some("Ctrl+D"), "{dx?, dy?} (each copy on its original's layer)", true, |s, p| s.each_layer(true, |s| duplicate(s, p))),
+        c("edit.duplicate", "Duplicate", "Edit", Some("Ctrl+D"), "{dx?, dy?, native?: [object IDs]} (copies ordinary and native artwork with new IDs)", true, duplicate_with_native),
         c("element.select", "Select Elements", "", None, "{ids: [..], add?: bool, toggle?: bool, layer?} selects elements on any visible, unlocked layer at the playhead (ids are unique; `layer` looks only there); `toggle` takes each one that is selected out of the selection and adds the others (Shift+Space on a stage element); the active layer becomes the first one's unless it has some of them", false, select),
         c("element.pick", "Select at Point", "", None, "{x, y, add?: bool, view?: stage|camera} the topmost element there on a visible, unlocked layer; `add` (Shift) adds it to the selection, or lets go of it, on any layer; with `view: camera` the point is on the movie's picture as the camera shows it (each layer through its depth)", false, pick),
         c("element.translate", "Move", "", None, "{dx, dy, snap?, from?: [x, y]} moves the selection, on every layer; with `snap` (a distance) one of its corners or ends, or its box's corners or centre (the nearest to `from`), then snaps within that distance by the snap engine's priority (ADR 0076): a point, guide, line or fill edge of the rest, the grid, a whole pixel", true, translate),
@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
         c("element.set_blend", "Blending", "", None, "{mode: normal|layer|darken|multiply|lighten|screen|overlay|hardlight|add|subtract|difference|invert|alpha|erase} on the selected movie clip and button instances", true, |s, p| s.each_layer(false, |s| set_blend(s, p))),
         c("element.set_filters", "Filters", "", None, "{filters: [{type: blur|drop_shadow|glow|bevel|gradient_glow|gradient_bevel|adjust_color, …values, enabled?: bool (default true; false switches it off, keeping its settings)}]} replaces the selected movie clip and button instances' filters (in order; [] removes them). Bevel: shadow_color, highlight_color, side: inner|outer|full, knockout; gradient filters: stops: [{offset 0..1, color \"#rrggbbaa\"}] (Gradient Glow's start and Gradient Bevel's middle stay transparent)", true, |s, p| s.each_layer(false, |s| crate::cmds_filter::set_filters(s, p))),
         c("element.set_loop", "Looping", "", None, "{loop?: loop|play_once|single_frame, first_frame?}", true, |s, p| s.each_layer(false, |s| set_loop(s, p))),
-        c("element.set_movieclip_timing", "MovieClip Playback", "", None, "{in_time?, out_time?:number|null, playing_speed?, before_first?:{in_time,out_time?,playing_speed}|null, after_last?:{in_time,out_time?,playing_speed}|null} sets per-instance source intervals in frames", true, |s, p| s.each_layer(false, |s| set_movieclip_timing(s, p))),
+        c("element.set_movieclip_timing", "MovieClip Playback", "", None, "{in_time?, out_time?:number|null, playing_speed?, before_first?:{in_time,out_time?,playing_speed}|null, after_last?:{in_time,out_time?,playing_speed}|null, puppet_phase?:u32|null} sets per-instance source intervals or a fixed Puppet phase (0-based, null restores MovieClip playback)", true, |s, p| s.each_layer(false, |s| set_movieclip_timing(s, p))),
         c("symbol.set_kind", "Symbol Type", "", None, "{kind: graphic|movie_clip|button, symbol?: id (default: the symbols of every selected instance)}", true, set_symbol_kind),
         c(
             "symbol.set_scale_grid",
@@ -160,7 +160,7 @@ pub(crate) fn object_param(s: &Session, p: &Value) -> Result<bool> {
     Ok(opt_bool(p, "object")?.unwrap_or(s.style.object_drawing))
 }
 
-fn draw_rect(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn draw_rect(s: &mut Session, p: &Value) -> Result<Value> {
     let (x, y, w, h) = rect_params(p)?;
     let r = opt_f32(p, "radius")?.unwrap_or(0.0).max(0.0);
     let (fill, stroke) = style(s, p, true)?;
@@ -814,7 +814,8 @@ fn set_movieclip_timing(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let before = edge("before_first")?;
     let after = edge("after_last")?;
-    if in_time.is_none() && out_time.is_none() && speed.is_none() && before.is_none() && after.is_none() {
+    let puppet = if p.get("puppet_phase").is_some() { Some(opt_u32(p, "puppet_phase")?) } else { None };
+    if in_time.is_none() && out_time.is_none() && speed.is_none() && before.is_none() && after.is_none() && puppet.is_none() {
         return Err(EngineError::Param("pass at least one MovieClip playback parameter".into()));
     }
     let ids: std::collections::HashSet<_> = s.doc.library.iter().filter(|sym| sym.kind == SymbolKind::MovieClip).map(|sym| sym.id).collect();
@@ -828,6 +829,7 @@ fn set_movieclip_timing(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(value) = speed { next.playing_speed = value; }
             if let Some(value) = &before { next.before_first = value.clone(); }
             if let Some(value) = &after { next.after_last = value.clone(); }
+            if let Some(value) = puppet { next.puppet_phase = value; }
             if !next.valid() {
                 return Err(EngineError::Param("MovieClip playback needs finite times, out_time > in_time and speed in -64..=64".into()));
             }
@@ -957,6 +959,16 @@ fn delete(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"deleted": n}))
 }
 
+fn duplicate_with_native(s: &mut Session, p: &Value) -> Result<Value> {
+    let normal = if s.selection.is_empty() { Value::Null } else { s.each_layer(true, |s| duplicate(s, p))? };
+    let native = crate::cmds_modify::duplicate_native(s, p)?;
+    if normal.is_null() && native.is_empty() { return Err(EngineError::State("nothing is selected".into())); }
+    if native.is_empty() { return Ok(normal); }
+    let mut result = normal.as_object().cloned().unwrap_or_default();
+    result.insert("native_created".into(), json!(native));
+    Ok(Value::Object(result))
+}
+
 fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let dx = opt_f32(p, "dx")?.unwrap_or(10.0);
     let dy = opt_f32(p, "dy")?.unwrap_or(10.0);
@@ -1079,7 +1091,7 @@ pub(crate) fn convert_to_symbol(s: &mut Session, p: &Value) -> Result<Value> {
         }
         inner.push(Arc::new(layer));
     }
-    s.doc.library.push(Arc::new(Symbol { id: sym_id, name: name.clone(), kind, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: inner } }));
+    s.doc.library.push(Arc::new(Symbol { usd: None,  id: sym_id, name: name.clone(), kind, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: inner } }));
     if folder.is_some() {
         s.doc.place_entry(LibraryEntry::Item(LibraryItem::Symbol(sym_id)), folder);
     }
@@ -1296,6 +1308,7 @@ fn break_apart(s: &mut Session, _: &Value) -> Result<Value> {
         return Err(EngineError::State("nothing is selected".into()));
     }
     let library = s.doc.library.clone();
+    let mut baked_usd: std::collections::HashMap<SymbolId, anicraft_doc::BitmapId> = std::collections::HashMap::new();
     let mut fresh_ids = Vec::new();
     let kf_elements: Vec<Arc<Element>> = s.editable_keyframe()?.elements.clone();
     let mut out = Vec::new();
@@ -1358,9 +1371,38 @@ fn break_apart(s: &mut Session, _: &Value) -> Result<Value> {
             out.push(e);
             continue;
         };
+        // USD remains hermetic until Break Apart. This is the only point where its one
+        // embedded image becomes an ordinary, user-visible Library bitmap.
+        let baked=if let Some(hydra)=&sym.usd {
+            if let Some(existing)=baked_usd.get(symbol) {Some(*existing)} else {
+                let embedded=hydra.embedded_image.as_ref().or_else(||{
+                    sym.timeline.layers.first().and_then(|l|l.keyframes.first())
+                        .and_then(|k|k.elements.first()).and_then(|c|match &c.kind {
+                            ElementKind::Shape(sh)=>match &sh.fill {Some(Paint::Bitmap{bitmap,..})=>s.doc.bitmap(*bitmap),_=>None},
+                            _=>None,
+                        })
+                }).cloned().ok_or_else(||EngineError::State("Render USD at least once before Break Apart".into()))?;
+                let id=anicraft_doc::BitmapId(s.doc.alloc_id());
+                let mut exported=embedded;
+                exported.id=id;
+                exported.name=format!("USD bake - {}",sym.name);
+                s.doc.bitmaps.push(Arc::new(exported));
+                baked_usd.insert(*symbol,id);
+                Some(id)
+            }
+        } else {None};
         for layer in sym.timeline.layers.iter().rev() {
             for child in layer.keyframes.first().map(|k| k.elements.as_slice()).unwrap_or(&[]) {
                 let mut c = (**child).clone();
+                if let Some(baked_id)=baked {
+                    if let ElementKind::Shape(sh) = &mut c.kind {
+                        sh.merge = true;
+                        match &mut sh.fill {
+                            Some(Paint::Bitmap {bitmap,..})=>*bitmap=baked_id,
+                            _=>return Err(EngineError::State("USD has no rendered rectangle to bake".into())),
+                        }
+                    }
+                }
                 c.id = ElementId(s.doc.alloc_id());
                 c.transform = e.transform.mul(&child.transform);
                 c.color = e.color.nested(&child.color);

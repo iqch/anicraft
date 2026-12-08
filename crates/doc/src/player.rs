@@ -338,6 +338,9 @@ pub struct Node {
     pub name: String,
     pub symbol: Option<SymbolId>,
     pub kind: NodeKind,
+    /// A Puppet instance presents a fixed authored phase without advancing its own
+    /// clock or entering frame scripts. It may still expose named child objects.
+    pub puppet: bool,
     /// The frame it shows, and its timeline's length.
     pub frame: u32,
     pub frames: u32,
@@ -467,7 +470,7 @@ pub fn tree(doc: &Document, st: &PlayerState) -> Vec<Node> {
 /// [`tree`], paid for from `work`: once it is spent the rest of the movie is left out.
 fn tree_in(doc: &Document, st: &PlayerState, work: &Work) -> Vec<Node> {
     let tl = doc.timeline(st.scene);
-    let mut out = vec![Node { path: Vec::new(), parent: None, owner: 0, name: String::new(), symbol: None, kind: NodeKind::Root, frame: st.root.frame, frames: doc.scenes[st.scene].frame_count(), xf: Affine::IDENTITY, local: Affine::IDENTITY, alpha: 1.0, hittable: true, events: Vec::new(), gain: 1.0, text: None }];
+    let mut out = vec![Node { path: Vec::new(), parent: None, owner: 0, name: String::new(), symbol: None, kind: NodeKind::Root, puppet: false, frame: st.root.frame, frames: doc.scenes[st.scene].frame_count(), xf: Affine::IDENTITY, local: Affine::IDENTITY, alpha: 1.0, hittable: true, events: Vec::new(), gain: 1.0, text: None }];
     // The main timeline is seen through its camera (ADR 0027): instances are where the pointer
     // sees them.
     let camera = tl.camera_at(st.root.frame, &doc.stage);
@@ -632,7 +635,7 @@ fn walk(doc: &Document, st: &PlayerState, tl: &Timeline, frame: u32, parent: usi
                 let shown = ov.is_none_or(Overrides::shown);
                 let set = ov.map(|o| o.apply(el));
                 let e: &Element = set.as_ref().unwrap_or(el);
-                out.push(Node { path, parent: Some(parent), owner, name: e.name.clone(), symbol: None, kind: NodeKind::Text, frame: 0, frames: 0, xf: layer_xf.mul(&e.transform), local: el.transform, alpha: el.color.alpha(), hittable: hit && shown, events: Vec::new(), gain, text: Some(t.clone()) });
+                out.push(Node { path, parent: Some(parent), owner, name: e.name.clone(), symbol: None, kind: NodeKind::Text, puppet: false, frame: 0, frames: 0, xf: layer_xf.mul(&e.transform), local: el.transform, alpha: el.color.alpha(), hittable: hit && shown, events: Vec::new(), gain, text: Some(t.clone()) });
                 continue;
             }
             let ElementKind::Symbol { symbol, loop_mode, first_frame, events, .. } = &el.kind else { continue };
@@ -644,14 +647,19 @@ fn walk(doc: &Document, st: &PlayerState, tl: &Timeline, frame: u32, parent: usi
             let set = ov.map(|o| o.apply(el));
             let e: &Element = set.as_ref().unwrap_or(el);
             let len = sym.timeline.frame_count();
+            let frozen_ancestor = out.get(parent).is_some_and(|node| node.puppet);
+            let puppet_phase = match &e.kind {
+                ElementKind::Symbol { playback, .. } if sym.kind == SymbolKind::MovieClip => playback.puppet_phase,
+                _ => None,
+            };
             let (kind, local) = match sym.kind {
                 SymbolKind::Graphic => (NodeKind::Graphic, crate::eval::graphic_frame(*loop_mode, clock, kf_start, *first_frame, len)),
-                SymbolKind::MovieClip => (NodeKind::MovieClip, st.clip_frame(&path, len)),
+                SymbolKind::MovieClip => (NodeKind::MovieClip, puppet_phase.map_or_else(|| if frozen_ancestor { 0 } else { st.clip_frame(&path, len) }, |phase| phase.min(len.saturating_sub(1)))),
                 SymbolKind::Button => (NodeKind::Button, st.button_frame(&path, len)),
             };
             let idx = out.len();
             let node_xf = layer_xf.mul(&e.transform);
-            out.push(Node { path, parent: Some(parent), owner, name: e.name.clone(), symbol: Some(*symbol), kind, frame: local, frames: len, xf: node_xf, local: el.transform, alpha: el.color.alpha(), hittable: hit && shown, events: events.clone(), gain, text: None });
+            out.push(Node { path, parent: Some(parent), owner, name: e.name.clone(), symbol: Some(*symbol), kind, puppet: puppet_phase.is_some() || frozen_ancestor, frame: local, frames: len, xf: node_xf, local: el.transform, alpha: el.color.alpha(), hittable: hit && shown, events: events.clone(), gain, text: None });
             // Names inside a movie clip (or a button's states) are its own; a graphic's
             // contents belong to the timeline the graphic is on.
             let inner_owner = if kind == NodeKind::Graphic { owner } else { idx };
@@ -831,7 +839,7 @@ impl<'a, 'h> Run<'a, 'h> {
         self.st.root.frame = self.st.root.frame.min(n.saturating_sub(1));
         self.nodes = tree_in(self.doc, &self.st, &self.work);
         self.overworked();
-        let live: std::collections::BTreeSet<&InstancePath> = self.nodes.iter().filter(|n| n.kind == NodeKind::MovieClip).map(|n| &n.path).collect();
+        let live: std::collections::BTreeSet<&InstancePath> = self.nodes.iter().filter(|n| n.kind == NodeKind::MovieClip && !n.puppet).map(|n| &n.path).collect();
         self.st.clips.retain(|p, _| live.contains(p));
         for p in live {
             if !self.st.clips.contains_key(p) {
@@ -892,7 +900,7 @@ impl<'a, 'h> Run<'a, 'h> {
                 self.queue(Vec::new());
             }
         }
-        let lens: BTreeMap<&InstancePath, u32> = self.nodes.iter().filter(|n| n.kind == NodeKind::MovieClip).map(|n| (&n.path, n.frames)).collect();
+        let lens: BTreeMap<&InstancePath, u32> = self.nodes.iter().filter(|n| n.kind == NodeKind::MovieClip && !n.puppet).map(|n| (&n.path, n.frames)).collect();
         let mut moved = Vec::new();
         for (path, c) in self.st.clips.iter_mut().filter(|(_, c)| c.playing) {
             let len = lens.get(path).copied().unwrap_or(1).max(1);
