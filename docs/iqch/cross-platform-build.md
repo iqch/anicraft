@@ -5,7 +5,7 @@ The fork intends to preserve upstream native targets (Windows, macOS and Linux) 
 ## Build prerequisites
 
 - Use the upstream Rust toolchain requirements (the current workspace declares Rust 1.95) and platform-native build prerequisites in [development.md](../development.md). On Linux the default sound feature requires ALSA development headers; the upstream GUI and other dependencies may require additional system packages.
-- Cargo downloads the shared libraries from GitHub, including `iqch/craft-nurbs` and `iqch/craft-compositor`, and uses the committed `Cargo.lock`. No sibling ComposeCraft or VectorCraft checkout is required to compile the host. Do not replace the locked Git revisions with local path overrides for a review build.
+- Cargo downloads the shared libraries from GitHub, including `iqch/craft-nurbs` and `iqch/craft-compositor`, and uses the committed `Cargo.lock`. No sibling ComposeCraft or VectorCraft checkout is required to compile the host. To build against the **latest** GitHub compositor `main` commit rather than the SHA already locked, first run `cargo update -p composecraft-runtime -p composition-core -p composition-engine` (or the self-locating Windows helper described in [current dependency policy](current-compositor-dependency.md)), inspect the new lock, then build with `--locked`. Do not use local path overrides for a review build.
 - The optional `CRAFT_FONTS_DIR` and `CRAFT_I18N_DIR` build inputs follow upstream conventions. The native application and CLI do not require a Python installation unless the desktop `python` feature is enabled. PySide6 is optional even then.
 
 From the fork checkout root, the ordinary build and test commands are identical on all three operating systems:

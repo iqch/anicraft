@@ -1,6 +1,6 @@
 # Referenced Symbol Instances — AniCraft 0.3.0 fork
 
-Status: implementation candidate; **must be compiled and tested on the user's Windows checkout**.
+Status: linked-symbol implementation candidate. GUI workflow updated through AC-R210; **must be compiled and tested in the target Windows checkout**. [Reference Editor](references-editor.md).
 
 ## Purpose
 
@@ -34,7 +34,7 @@ Double-click a missing marker using the **Selection** tool to open **Replace mis
 
 ## GUI
 
-Open **Window → Reference Manager**. The window lists symbol libraries and scene references separately. Select a source and edit its namespace or path. You can add another source, remove a source, browse for a `.anicraft` file, refresh sources, inspect external symbol names, and place those symbols onto the active stage layer. **Place** creates a persistent linked symbol handle and a normal symbol instance at the centre of the stage. Drag the placed object with the Selection tool as with any other symbol.
+Open **Window → Reference Editor**. The editor lists symbol-library and scene references in a scrollable list, with per-source load/unload and delete actions. The first row creates a reference, or use **File → Create Reference…**; selecting a file creates and selects the reference immediately with scene import enabled by default. Select a row to edit namespace/path or reload only that source. You can inspect external symbol names and place those symbols onto the active stage layer. **Place** creates a persistent linked symbol handle and a normal symbol instance at the centre of the stage. Drag the placed object with the Selection tool as with any other symbol.
 
 Removing a symbol source does not delete its existing instances; the markers remain until you relink or replace them. Removing a scene source leaves its sequence clips with a missing-source warning, so the clips can be relinked later.
 

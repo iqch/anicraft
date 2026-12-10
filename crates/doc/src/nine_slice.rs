@@ -29,7 +29,7 @@ const UNSCALED: f32 = 1e-4;
 /// widen it: they keep their width.
 pub fn symbol_box(doc: &Document, sym: &Symbol) -> Rect {
     let mut r = Rect::EMPTY;
-    for layer in sym.timeline.layers.iter().filter(|l| !matches!(l.kind, LayerKind::Guide | LayerKind::Folder | LayerKind::Camera)) {
+    for layer in sym.timeline.layers.iter().filter(|l| !l.editor_only && !matches!(l.kind, LayerKind::Guide | LayerKind::Folder | LayerKind::Camera)) {
         for k in &layer.keyframes {
             for e in &k.elements {
                 let b = match &e.kind {

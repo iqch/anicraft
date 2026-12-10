@@ -1,3 +1,5 @@
+> **Historical AC-FX integration note.** Versioned ComposeCraft requirements below apply only to the named 2026 development patch, **not** to the current AniCraft source. Today the host uses `iqch/craft-compositor/main` and `Cargo.lock`; see [current policy](../iqch/current-compositor-dependency.md).
+
 # AniCraft AC-FX-R06 — identifiable binary and embedded runtime revisions
 
 The AniCraft window title now displays `AC-FX-R06` and the exact source-revision constant compiled into the adjacent ComposeCraft runtime. The Layer FX diagnostic window displays the AniCraft revision, its Copy all report includes the embedded runtime revision, and the application startup journal logs both. These labels make it possible to detect an old AniCraft executable that has not been recompiled after editing `composecraft-runtime`.

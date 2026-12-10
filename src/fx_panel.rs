@@ -363,6 +363,15 @@ fn edit_context(ui: &mut egui::Ui, entry: &mut LayerFx, draft_id: egui::Id) -> b
 
 pub fn show(app: &mut App, ctx: &egui::Context) {
     if !app.fx_panel.open { return; }
+    if app.reference_scene.is_some() {
+        let mut open = app.fx_panel.open;
+        crate::windows::new(ctx, tr!("Referenced Scene FX"))
+            .id(egui::Id::unique("anicraft_reference_fx_overrides"))
+            .open(&mut open).resizable(true).default_width(520.0)
+            .show(ctx, |ui| crate::reference_scene_view::overrides_body(app, ui));
+        app.fx_panel.open = open;
+        return;
+    }
     // Armature sublayers contain joint data only; they never own an FX stack.
     if app.s.timeline().layer(app.s.layer).is_some_and(|l| l.kind == anicraft_engine::doc::LayerKind::Armature) {
         app.fx_panel.open = false;
@@ -430,10 +439,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             });
             #[cfg(not(target_arch = "wasm32"))]
             if !panel.editors.message.is_empty() { ui.label(text(Type::Caption, panel.editors.message.as_str())); }
-            if is_reference {
-                ui.label(tr!("Referenced scenes are read-only. Assign FX to a local layer or MovieClip instance; reference-layer overrides need a separate host-document command."));
-                return;
-            }
             if layer_name.is_empty() {
                 ui.label(tr!("Select a layer in the Timeline to edit its FX stack."));
                 return;

@@ -10,7 +10,9 @@ use std::sync::Arc;
 
 /// The newest envelope version this build reads (v1 inline paths; v2 shared path table; v3
 /// named scene timelines; v4 mixed armatures, ADR 0098; v5 authored native NURBS; v6 animated native bindings).
-pub const FORMAT_VERSION: u32 = 9;
+pub const FORMAT_VERSION: u32 = 10;
+/// Scene Extension metadata must not be silently discarded by older builds.
+pub const SCENE_EXTENSION_VERSION: u32 = 10;
 /// Instance-specific Puppet phases must not be silently discarded by an older build.
 pub const PUPPET_PHASE_VERSION: u32 = 9;
 pub const NATIVE_KEYFRAME_VERSION: u32 = 8;
@@ -30,6 +32,7 @@ pub const MIXED_ARMATURES_VERSION: u32 = 4;
 /// that uses nothing new still opens in earlier builds, and one that does is refused by them
 /// with a message naming the version instead of opening with parts missing.
 pub fn version_for(doc: &Document) -> u32 {
+    if doc.scenes.iter().any(|scene|scene.extension.is_some()) { return SCENE_EXTENSION_VERSION; }
     if has_puppet_phases(doc) { return PUPPET_PHASE_VERSION; }
     if doc.native_objects.iter().any(|o| o.keyed) || doc.timelines().any(|tl| tl.layers.iter().any(|layer| layer.keyframes.iter().any(|key| !key.native_ids.is_empty()))) { return NATIVE_KEYFRAME_VERSION; }
     if !doc.native_routing.is_empty() { return NATIVE_ROUTING_VERSION; }
@@ -323,6 +326,9 @@ pub fn from_json(text: &str) -> Result<Document, EngineError> {
         return Err(EngineError::Format(format!("file version {} is newer than this AniCraft (supports {FORMAT_VERSION}): open it with the AniCraft that saved it, or a newer one", env.version)));
     }
     let mut doc = env.document.ok_or_else(|| EngineError::Format("the file has no document".into()))?;
+    if env.version < SCENE_EXTENSION_VERSION && doc.scenes.iter().any(|scene|scene.extension.is_some()) {
+        return Err(EngineError::Format("linked Scene Extensions require .anicraft format version 10".into()));
+    }
     if env.version < PUPPET_PHASE_VERSION && has_puppet_phases(&doc) {
         return Err(EngineError::Format("Puppet phase instances require .anicraft format version 9".into()));
     }

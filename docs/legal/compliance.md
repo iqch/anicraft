@@ -21,8 +21,8 @@ AniCraft is **MIT OR Apache-2.0**, the same as its sibling PhotoCraft (`LICENSE-
 Allowed: MIT, Apache-2.0 (incl. LLVM exception), BSD-2/3-Clause, ISC, Zlib, 0BSD, BSL-1.0,
 Unicode-3.0, Unlicense. Font licences (OFL-1.1, Ubuntu-font-1.0) are allowed **only** for
 `epaint_default_fonts`. Copyleft (GPL, LGPL, AGPL, MPL, EPL, CDDL, SSPL), "non-commercial",
-"source-available" and unknown licences are **not allowed**. Crates.io and the explicitly allowlisted Storytold shared library repository are allowed;
-unknown registries and git sources remain denied. The native update checker uses `craft-update`
+"source-available" and unknown licences are **not allowed**. Crates.io and the explicitly allowlisted Git repositories in `deny.toml` are allowed: `storytold/craft-libs`, `iqch/craft-nurbs`, and `iqch/craft-compositor`.
+Other registries and Git sources remain denied. The `iqch` sources are fork-specific allowances and do not imply upstream approval under `AGENTS.md`. The native update checker uses `craft-update`
 (MIT OR Apache-2.0), pinned to a commit of `storytold/craft-libs`; its HTTP, verification and
 platform installer code are shared with the other Craft apps. A narrowly approved exception
 accepts `webpki-root-certs` 1.0.12 under CDLA-Permissive-2.0 for Mozilla certificate data pulled
@@ -58,7 +58,7 @@ cargo deny check licenses bans sources   # checks licences, bans and sources aga
 cargo deny check advisories              # RustSec security advisories (needs network)
 ```
 
-### Audit result, 2026-10-28 (Cargo.lock at this commit)
+### Historical audit result, 2026-10-28 (that revision’s Cargo.lock; not the R173 lockfile)
 
 * **licenses ok, bans ok, sources ok**: about 420 crates across Windows, macOS, Linux, Android
   and wasm targets.

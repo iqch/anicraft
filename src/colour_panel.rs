@@ -50,7 +50,21 @@ pub fn current(app: &App) -> (Paint, bool) {
 
 /// The Library's bitmaps, for a bitmap fill: `(id, name)`.
 pub fn bitmaps(app: &App) -> Vec<(u64, String)> {
-    app.s.doc.bitmaps.iter().map(|b| (b.id.0, b.name.clone())).collect()
+    let mut list: Vec<_> = app.s.doc.bitmaps.iter().map(|b| (b.id.0, b.name.clone())).collect();
+    // The Hydra render belongs to its USD symbol, not to the public bitmap
+    // Library. Display that private source when editing its own rectangle,
+    // without exposing unrelated USD caches as interchangeable Library assets.
+    let (paint, selected) = current(app);
+    if selected {
+        if let Paint::Bitmap { bitmap, .. } = paint {
+            if !list.iter().any(|(id, _)| *id == bitmap.0)
+                && app.s.doc.library.iter().chain(app.s.doc.resolved_symbols.iter()).any(|symbol|
+                    symbol.usd.as_ref().and_then(|usd| usd.embedded_image.as_ref()).is_some_and(|image| image.id == bitmap)) {
+                list.push((bitmap.0, tr!("Internal USD render").to_string()));
+            }
+        }
+    }
+    list
 }
 
 /// Applies `edit` as `paint.set_fill` (`selection`: also to the selected fills). Solid and None

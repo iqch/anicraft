@@ -23,9 +23,9 @@ use serde_json::json;
 const GRAB_END: f32 = 8.0;
 const GRAB_BODY: f32 = 6.0;
 /// Joint radius on screen, and the widest a wedge gets.
-const JOINT: f32 = 5.0;
-const END: f32 = 3.5;
-const WIDE: f32 = 9.0;
+const JOINT: f32 = 6.0;
+const END: f32 = 4.2;
+const WIDE: f32 = 12.5;
 /// On-screen hit target of the Pushup falloff handle.
 const FALLOFF_GRAB: f32 = 10.0;
 
@@ -33,6 +33,8 @@ const FALLOFF_GRAB: f32 = 10.0;
 pub struct Shown {
     pub layer: LayerId,
     pub color: egui::Color32,
+    pub opacity: f32,
+    pub width: f32,
     pub locked: bool,
     pub bones: Vec<BoneAt>,
 }
@@ -47,12 +49,13 @@ pub fn shown(app: &App) -> Vec<Shown> {
         .filter(|(i, l)| l.kind == LayerKind::Armature && l.visible && !tl.hidden_by_folder(*i))
         .filter_map(|(_, l)| {
             let arm = l.bone_data()?;
-            // As the stage draws the armature: swung by its springs (ADR 0084).
-            let fps = app.s.doc.stage.fps;
-            let (_, els) = evaluate_shown(l, app.s.frame, None, fps)?;
-            let frame = l.displayed_frame(app.s.frame).unwrap_or(app.s.frame);
-            let pose = anicraft_engine::doc::spring::sprung_pose(l, frame, fps).unwrap_or_default();
-            Some(Shown { layer: l.id, color: to_color32(l.color), locked: l.locked || tl.locked_by_folder(l.id), bones: armature::bones_at(arm, &els, &pose) })
+            // Exactly the same final pose as the host artwork: bone keys,
+            // springs, Pinned/Sticky and clip-driven joint effectors. Without
+            // this, a clip can deform the artwork while the visible skeleton
+            // (and hit testing) remains frozen at its keyed pose.
+            let (_, els) = evaluate_shown(l, app.s.frame, None, app.s.doc.stage.fps)?;
+            let pose = anicraft_engine::doc::layer_rig_pose(&app.s.doc, tl, l, l.parent.unwrap_or(l.id), app.s.frame);
+            Some(Shown { layer: l.id, color: to_color32(l.color), opacity: arm.display_opacity, width: arm.display_width, locked: l.locked || tl.locked_by_folder(l.id) || l.parent.and_then(|parent| tl.layer(parent)).is_some_and(|parent| parent.locked), bones: armature::bones_at(arm, &els, &pose) })
         })
         .collect()
 }
@@ -84,7 +87,7 @@ pub enum RigPick {
 /// Hit a joint by its stable node ID, including the root (which is never a
 /// bone child). Look at all visible endpoints rather than only bone tails.
 pub fn hit_joint(app: &App, xf: Xf, p: Pos2) -> Option<(LayerId, ElementId)> {
-    for s in shown(app).iter().rev().filter(|s| !s.locked) {
+    for s in shown(app).iter().rev().filter(|s| !s.locked && s.opacity > 0.001) {
         let Some(arm) = app.s.timeline().layer(s.layer).and_then(|l| l.bone_data()) else { continue };
         let mut nearest: Option<(ElementId, f32)> = None;
         for at in &s.bones {
@@ -113,44 +116,77 @@ pub fn pick(app: &App, xf: Xf, p: Pos2) -> Option<RigPick> {
 /// armature.
 pub fn hit(app: &App, xf: Xf, p: Pos2) -> Option<(LayerId, BoneId, Part)> {
     let all = shown(app);
-    let open = || all.iter().rev().filter(|s| !s.locked);
+    let open = || all.iter().rev().filter(|s| !s.locked && s.opacity > 0.001);
     for s in open() {
         if let Some(b) = s.bones.iter().find(|b| xf.to_screen(b.tail).distance(p) <= GRAB_END) {
             return Some((s.layer, b.id, Part::End));
         }
     }
     for s in open() {
-        if let Some(b) = s.bones.iter().find(|b| segment_distance(p, xf.to_screen(b.head), xf.to_screen(b.tail)) <= GRAB_BODY) {
+        if let Some(b) = s.bones.iter().find(|b| segment_distance(p, xf.to_screen(b.head), xf.to_screen(b.tail)) <= GRAB_BODY.max(WIDE * 0.65 * s.width)) {
             return Some((s.layer, b.id, Part::Body));
         }
     }
     None
 }
 
-/// Marker is derived from posed bone rays, so it follows the joint on every
-/// frame and has no independent transform or dangling reference.
-fn link_marker(arm: &Armature, bones: &[BoneAt], link: &armature::AngleLink, index: usize, xf: Xf) -> Option<Pos2> {
+/// A short, circular arc joins the bones at one shared radius: one quarter of
+/// the SHORTER posed bone's length from their common joint. It follows the posed
+/// rays and zoom (not a fixed screen-space radius), and remains hit-testable.
+fn spring_arc(arm: &Armature, bones: &[BoneAt], link: &armature::AngleLink, _index: usize, xf: Xf) -> Option<Vec<Pos2>> {
     let (first, second) = (arm.bone(link.first)?, arm.bone(link.second)?);
     let (a, b) = (bones.iter().find(|b| b.id == first.id)?, bones.iter().find(|b| b.id == second.id)?);
     let center = if first.parent == link.joint { a.head } else { a.tail };
-    let ray = |model: &armature::Bone, at: &BoneAt| if model.parent == link.joint { at.tail - center } else { at.head - center };
-    let (u, v) = (ray(first, a), ray(second, b));
-    if u.length() < 1e-4 || v.length() < 1e-4 { return None; }
-    let u = u.normalized();
-    let v = v.normalized();
-    let mut direction = u + v;
-    if direction.length() < 1e-4 { direction = Vec2::new(-u.y, u.x); }
-    let direction = direction.normalized();
-    let local = arm.angle_links.iter().take(index).filter(|prior| prior.joint == link.joint).count();
-    Some(xf.to_screen(center) + egui::vec2(direction.x, direction.y) * (22.0 + local as f32 * 8.0))
+    let outward = |model: &armature::Bone, at: &BoneAt| if model.parent == link.joint { at.tail - center } else { at.head - center };
+    let (u, v) = (outward(first, a), outward(second, b));
+    if !u.is_finite() || !v.is_finite() || u.length() < 1e-4 || v.length() < 1e-4 { return None; }
+    let radius = u.length().min(v.length()) * xf.zoom.abs() * 0.25;
+    let (u, v) = (u.normalized(), v.normalized());
+    let start = u.y.atan2(u.x);
+    let sweep = (u.x * v.y - u.y * v.x).atan2(u.x * v.x + u.y * v.y);
+    let steps = ((sweep.abs() / 0.13).ceil() as usize).clamp(6, 32);
+    let origin = xf.to_screen(center);
+    Some((0..=steps).map(|i| {
+        let t = i as f32 / steps as f32;
+        let theta = start + sweep * t;
+        origin + egui::vec2(theta.cos(), theta.sin()) * radius
+    }).collect())
 }
 
-/// Springs are explicit hit targets; clicking a marker never drags its bones.
+/// Each end of the spring arc gets the midpoint colour of its attached bone's
+/// two joints, not a generic spring colour or the single shared joint colour.
+fn spring_bone_color(arm: &Armature, id: BoneId, fallback: Color32) -> Color32 {
+    let Some(bone) = arm.bone(id) else { return fallback };
+    let start = arm.joint_color(bone.parent).or(bone.color).map(to_color32).unwrap_or(fallback);
+    let end = arm.joint_color(bone.child).or(bone.color).map(to_color32).unwrap_or(fallback);
+    let avg = |a: u8, b: u8| ((u16::from(a) + u16::from(b)) / 2) as u8;
+    Color32::from_rgba_unmultiplied(avg(start.r(), end.r()), avg(start.g(), end.g()), avg(start.b(), end.b()), avg(start.a(), end.a()))
+}
+
+fn spring_gradient_color(start: Color32, end: Color32, t: f32) -> Color32 {
+    let mix = |a: u8, b: u8| (a as f32 * (1.0 - t) + b as f32 * t).round() as u8;
+    Color32::from_rgba_unmultiplied(mix(start.r(), end.r()), mix(start.g(), end.g()), mix(start.b(), end.b()), mix(start.a(), end.a()))
+}
+
+/// Alpha is a property of the Bones layer only; it never changes render pixels.
+fn fade_guide(color: Color32, opacity: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), ((color.a() as f32) * opacity.clamp(0.0, 1.0)).round() as u8)
+}
+
+/// Reduce colour competition with the artwork while keeping selected joints legible.
+fn bone_guide_color(color: Color32, opacity: f32, picked: bool) -> Color32 {
+    let neutral = 172.0;
+    let retain = if picked { 0.62 } else { 0.43 };
+    let mix = |channel: u8| (neutral * (1.0 - retain) + channel as f32 * retain).round() as u8;
+    fade_guide(Color32::from_rgba_unmultiplied(mix(color.r()), mix(color.g()), mix(color.b()), color.a()), opacity)
+}
+
+/// Springs remain explicit hit targets; clicking their arcs never drags the bones.
 fn hit_angle_link(app: &App, xf: Xf, p: Pos2) -> Option<(LayerId, u64)> {
-    for shown in shown(app).iter().rev().filter(|shown| !shown.locked) {
+    for shown in shown(app).iter().rev().filter(|shown| !shown.locked && shown.opacity > 0.001) {
         let Some(arm) = app.s.timeline().layer(shown.layer).and_then(|layer| layer.bone_data()) else { continue };
         for (index, link) in arm.angle_links.iter().enumerate() {
-            if link_marker(arm, &shown.bones, link, index, xf).is_some_and(|at| at.distance(p) <= 9.0) {
+            if spring_arc(arm, &shown.bones, link, index, xf).is_some_and(|curve| curve.windows(2).any(|edge| segment_distance(p, edge[0], edge[1]) <= 7.5)) {
                 return Some((shown.layer, link.id));
             }
         }
@@ -302,7 +338,9 @@ pub fn geometry_editable(app: &App, layer_id: LayerId) -> bool {
     let timeline = app.s.timeline();
     let Some(layer) = timeline.layer(layer_id) else { return false };
     let Some(index) = timeline.layers.iter().position(|layer| layer.id == layer_id) else { return false; };
-    if !layer.visible || timeline.hidden_by_folder(index) || layer.locked || timeline.locked_by_folder(layer_id) { return false; }
+    if !layer.visible || timeline.hidden_by_folder(index) { return false; }
+    if app.s.inherited_effector(layer_id) { return layer.editor_only; }
+    if layer.locked || timeline.locked_by_folder(layer_id) { return false; }
     if let Some(skeleton) = timeline.bone_sublayer(layer_id) {
         return skeleton.bone_data().is_some_and(|arm| arm.t_pose);
     }
@@ -396,6 +434,30 @@ fn falloff_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
     Some(Drag::PushupFalloff { bone })
 }
 
+/// A dedicated handle keeps joint translation on the disc itself, while
+/// rotation stays available in both T-pose and animated modes.
+fn joint_rotation_handle(app: &App, xf: Xf) -> Option<(LayerId, ElementId, Pos2)> {
+    let (layer, joint) = app.joint_sel?;
+    let arm = app.s.timeline().layer(layer)?.bone_data()?;
+    if !arm.is_layer_rig() { return None; }
+    let center = shown(app).iter().find(|shown| shown.layer == layer)?.bones.iter().find_map(|at| {
+        let bone = arm.bone(at.id)?;
+        if bone.child == joint { Some(at.tail) }
+        else if bone.parent == joint { Some(at.head) }
+        else { None }
+    })?;
+    Some((layer, joint, xf.to_screen(center)))
+}
+
+fn joint_rotation_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
+    let (layer, joint, screen_center) = joint_rotation_handle(app, xf)?;
+    if (screen_center + egui::vec2(24.0, 0.0)).distance(press) > 9.0 { return None; }
+    let center = xf.to_stage(screen_center);
+    let start = xf.to_stage(press);
+    app.s.begin_gesture(tr_noop!("Rotate Joint"));
+    Some(Drag::JointRotate { layer, joint, pivot: pos2(center.x, center.y), last: pos2(start.x, start.y) })
+}
+
 fn tpose_joint_drag(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
     let (layer, joint) = hit_joint(app, xf, press)?;
     let rig = app.s.timeline().layer(layer)?.bone_data()?;
@@ -416,6 +478,7 @@ pub fn drag_start(app: &mut App, xf: Xf, press: Pos2) -> Drag {
         }
         return Drag::None;
     }
+    if let Some(d) = joint_rotation_drag_start(app, xf, press) { return d; }
     if let Some(d) = attraction_drag_start(app, xf, press) { return d; }
     if let Some(d) = pushup_radius_drag_start(app, xf, press) { return d; }
     if let Some(d) = falloff_drag_start(app, xf, press) { return d; }
@@ -620,6 +683,7 @@ pub fn click_modern_bind(app: &mut App, xf: Xf, p: Pos2) {
 /// isn't on an armature.
 pub fn select_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
     if hit_angle_link(app, xf, press).is_some() { return Some(Drag::None); }
+    if let Some(d) = joint_rotation_drag_start(app, xf, press) { return Some(d); }
     if let Some(d) = attraction_drag_start(app, xf, press) { return Some(d); }
     if let Some(d) = pushup_radius_drag_start(app, xf, press) { return Some(d); }
     if let Some(d) = falloff_drag_start(app, xf, press) { return Some(d); }
@@ -711,6 +775,17 @@ pub fn drag_to(app: &mut App, drag: &mut Drag, c: Pos2) {
     match drag {
         Drag::JointPose { layer, joint, offset } => {
             app.run("bone.move_joint", json!({"layer":layer.0,"joint":joint.0,"x":c.x + offset.x,"y":c.y + offset.y}));
+        }
+        Drag::JointRotate { layer, joint, pivot, last } => {
+            let previous = *last - *pivot;
+            let next = c - *pivot;
+            if previous.length_sq() > 1e-6 && next.length_sq() > 1e-6 {
+                let delta = (previous.x * next.y - previous.y * next.x).atan2(previous.dot(next));
+                if delta.is_finite() && delta.abs() > 1e-7 {
+                    app.run("bone.rotate_joint", json!({"layer":layer.0,"joint":joint.0,"rotate_by":delta.to_degrees()}));
+                }
+            }
+            *last = c;
         }
         Drag::BoneRotate { bone, pivot, last } => {
             let previous = *last - *pivot;
@@ -892,13 +967,19 @@ pub fn upkeep(app: &mut App) {
     // Explicit commits are performed by the Stage, key handler and toolbar.
     if app.bone_draft.as_ref().is_some_and(|draft| app.s.timeline().layer(draft.host).is_none()) { app.bone_draft = None; }
     let tl = app.s.timeline();
-    let visible = |id: LayerId| tl.layers.iter().position(|layer| layer.id == id).is_some_and(|i| tl.layers[i].visible && !tl.hidden_by_folder(i));
+    // A locked armature must lose its selection immediately. Its guides may
+    // remain visible, but must never keep a stale selected joint/bone.
+    let visible = |id: LayerId| tl.layers.iter().position(|layer| layer.id == id).is_some_and(|i| {
+        tl.layers[i].visible && !tl.layers[i].locked && !tl.hidden_by_folder(i) && !tl.locked_by_folder(id)
+            && !tl.layers[i].parent.and_then(|parent| tl.layer(parent)).is_some_and(|parent| parent.locked)
+    });
     if let Some(id) = app.bone_sel {
         if !tl.layers.iter().any(|l| visible(l.id) && l.kind == LayerKind::Armature && l.bone_data().is_some_and(|a| a.bone(id).is_some())) {
             app.bone_sel = None;
         }
     }
     app.bone_multi.retain(|id| tl.layers.iter().any(|l| visible(l.id) && l.bone_data().is_some_and(|arm| arm.bone(*id).is_some())));
+    if app.bone_sel.is_none() { app.bone_multi.clear(); }
     if let Some((layer, id)) = app.angle_link_sel {
         if !visible(layer) || !tl.layer(layer).and_then(|l| l.bone_data()).is_some_and(|arm| arm.angle_links.iter().any(|link| link.id == id)) { app.angle_link_sel = None; }
     }
@@ -915,7 +996,10 @@ pub fn draw(app: &App, painter: &egui::Painter, xf: Xf) {
     draw_selected_weights(app, painter, xf);
     draw_joint_pushup_coverage(app, painter, xf);
     let tool = matches!(app.tool, Tool::Bone | Tool::Bind | Tool::Select);
-    for s in shown(app) {
+    // One evaluated skeleton for the whole paint pass. In particular, do not
+    // resolve clip effectors/IK again for springs and joint selection rings.
+    let visible = shown(app);
+    for s in visible.iter().filter(|s| s.opacity > 0.001) {
         for b in &s.bones {
             let picked = app.bone_sel == Some(b.id) || app.bone_multi.contains(&b.id);
             let arm = app.s.timeline().layer(s.layer).and_then(|l| l.bone_data());
@@ -928,7 +1012,9 @@ pub fn draw(app: &App, painter: &egui::Painter, xf: Xf) {
             let mut head_color = head.map(to_color32).unwrap_or(s.color);
             let mut tail_color = tail.map(to_color32).unwrap_or(s.color);
             if !tool || s.locked { head_color = head_color.gamma_multiply(0.5); tail_color = tail_color.gamma_multiply(0.5); }
-            wedge_gradient(painter, xf.to_screen(b.head), xf.to_screen(b.tail), head_color, tail_color, picked);
+            head_color = bone_guide_color(head_color, s.opacity, picked);
+            tail_color = bone_guide_color(tail_color, s.opacity, picked);
+            wedge_gradient(painter, xf.to_screen(b.head), xf.to_screen(b.tail), head_color, tail_color, picked, s.width);
             if picked && !modern && matches!(app.tool, Tool::Bone | Tool::Select) {
                 pushup_rings(painter, xf, b, head_color);
             }
@@ -937,21 +1023,27 @@ pub fn draw(app: &App, painter: &egui::Painter, xf: Xf) {
             }
         }
     }
-    // Independent selectable angle springs, visible even when disabled.
-    for shown in shown(app) {
+    // Minimal arcs between each connected pair, rather than large circular icons.
+    for shown in visible.iter().filter(|shown| shown.opacity > 0.001) {
         let Some(arm) = app.s.timeline().layer(shown.layer).and_then(|layer| layer.bone_data()) else { continue };
         for (index, link) in arm.angle_links.iter().enumerate() {
-            let Some(at) = link_marker(arm, &shown.bones, link, index, xf) else { continue };
+            let Some(curve) = spring_arc(arm, &shown.bones, link, index, xf) else { continue };
             let picked = app.angle_link_sel == Some((shown.layer, link.id));
-            let color = if link.enabled { T.selection } else { Color32::GRAY };
-            painter.circle_filled(at, 7.0, Color32::from_rgb(25, 30, 34));
-            painter.circle_stroke(at, if picked { 8.0 } else { 6.5 }, Stroke::new(if picked { 3.0 } else { 1.6 }, color));
-            painter.text(at, egui::Align2::CENTER_CENTER, "∠", egui::FontId::proportional(11.0), color);
+            let first = spring_bone_color(arm, link.first, shown.color);
+            let second = spring_bone_color(arm, link.second, shown.color);
+            let (start, end) = (bone_guide_color(first, shown.opacity, picked), bone_guide_color(second, shown.opacity, picked));
+            let segments = curve.len().saturating_sub(1);
+            for (segment, edge) in curve.windows(2).enumerate() {
+                let t = (segment as f32 + 0.5) / segments.max(1) as f32;
+                let color = spring_gradient_color(start, end, t);
+                let color = if link.enabled { color } else { color.gamma_multiply(0.4) };
+                painter.line_segment([edge[0], edge[1]], Stroke::new(if picked { 3.4 } else { 2.0 }, color));
+            }
         }
     }
     // Joint selection is independent of bone selection. A ring, not the
     // filled wedge, marks the root and all other selected joints.
-    for s in shown(app) {
+    for s in visible.iter().filter(|s| s.opacity > 0.001) {
         let Some(arm) = app.s.timeline().layer(s.layer).and_then(|l| l.bone_data()) else { continue };
         let mut marked = std::collections::HashSet::new();
         for b in &s.bones {
@@ -961,18 +1053,36 @@ pub fn draw(app: &App, painter: &egui::Painter, xf: Xf) {
                     let color = if arm.is_layer_rig() { arm.joint_color(node).map(to_color32).unwrap_or(s.color) }
                         else { model.color.map(to_color32).unwrap_or(s.color) };
                     // Selection is conveyed by weight and thickness, never by a hue change.
+                    let color = bone_guide_color(color, s.opacity, true);
                     painter.circle_stroke(xf.to_screen(point), JOINT + 4.0, Stroke::new(3.5, color));
+                    if arm.is_layer_rig() && matches!(app.tool, Tool::Select | Tool::Bone) {
+                        let handle = xf.to_screen(point) + egui::vec2(24.0, 0.0);
+                        painter.line_segment([xf.to_screen(point) + egui::vec2(JOINT + 5.0, 0.0), handle], Stroke::new(1.4, color));
+                        painter.circle_filled(handle, 8.0, fade_guide(Color32::from_rgb(30, 35, 37), s.opacity));
+                        painter.circle_stroke(handle, 8.0, Stroke::new(1.8, color));
+                        painter.text(handle, egui::Align2::CENTER_CENTER, "↻", egui::FontId::proportional(11.0), color);
+                    }
                 }
             }
         }
     }
-    if let Some((layer, joint)) = app.joint_sel {
-        if let Some(arm) = app.s.timeline().layer(layer).and_then(|l| l.bone_data()).filter(|a| a.is_layer_rig()) {
-            if let Some(center) = joint_rest(arm, joint) {
-                let pose = armature::pose_at(app.s.timeline().layer(layer).unwrap(), app.s.frame).unwrap_or_default();
-                if let Some(circle) = armature::pushup_circles(arm, &[], &pose).into_iter().find(|circle| circle.head.distance(center) < 0.1) {
-                    let color = arm.joint_color(joint).map(to_color32).unwrap_or_else(|| to_color32(app.s.timeline().layer(layer).unwrap().color));
-                    pushup_rings(painter, xf, &circle, color);
+    if let Some((layer, joint)) = app.joint_sel.filter(|(layer, _)| visible.iter().any(|s| s.layer == *layer && s.opacity > 0.001)) {
+        if let Some(bones) = app.s.timeline().layer(layer) {
+            if let Some(arm) = bones.bone_data().filter(|a| a.is_layer_rig()) {
+                let current_joint = visible.iter().find(|s| s.layer == layer).and_then(|s| {
+                    s.bones.iter().find_map(|at| {
+                        let model = arm.bone(at.id)?;
+                        if model.child == joint { Some(at.tail) }
+                        else if model.parent == joint { Some(at.head) }
+                        else { None }
+                    })
+                });
+                if let Some(center) = current_joint {
+                    let pose = anicraft_engine::doc::layer_rig_pose(&app.s.doc, app.s.timeline(), bones, bones.parent.unwrap_or(layer), app.s.frame);
+                    if let Some(circle) = armature::pushup_circles(arm, &[], &pose).into_iter().find(|circle| circle.head.distance(center) < 0.1) {
+                        let color = bone_guide_color(arm.joint_color(joint).map(to_color32).unwrap_or_else(|| to_color32(bones.color)), arm.display_opacity, true);
+                        pushup_rings(painter, xf, &circle, color);
+                    }
                 }
             }
         }
@@ -1153,6 +1263,7 @@ fn current_preview(app: &App, painter: &egui::Painter) -> Option<std::sync::Arc<
 fn draw_selected_weights(app: &App, painter: &egui::Painter, xf: Xf) {
     let Some(preview) = current_preview(app, painter) else { return };
     let Some(arm) = app.s.timeline().layer(preview.key.layer).and_then(|layer| layer.bone_data()) else { return };
+    if arm.display_opacity <= 0.001 { return; }
     let mut selected: Vec<BoneId> = app.bone_multi.iter().copied().filter(|id| arm.bone(*id).is_some()).collect();
     if let Some(id) = app.bone_sel.filter(|id| arm.bone(*id).is_some()) {
         if !selected.contains(&id) { selected.push(id); }
@@ -1173,8 +1284,8 @@ fn draw_selected_weights(app: &App, painter: &egui::Painter, xf: Xf) {
         let at = xf.to_screen(*point);
         if binding.bones.is_empty() {
             for (a, b) in [(egui::vec2(-3.0, -3.0), egui::vec2(3.0, 3.0)), (egui::vec2(-3.0, 3.0), egui::vec2(3.0, -3.0))] {
-                painter.line_segment([at + a, at + b], Stroke::new(2.4, Color32::WHITE));
-                painter.line_segment([at + a, at + b], Stroke::new(1.4, Color32::BLACK));
+                painter.line_segment([at + a, at + b], Stroke::new(2.4, fade_guide(Color32::WHITE, arm.display_opacity)));
+                painter.line_segment([at + a, at + b], Stroke::new(1.4, fade_guide(Color32::BLACK, arm.display_opacity)));
             }
             continue;
         }
@@ -1205,8 +1316,8 @@ fn draw_selected_weights(app: &App, painter: &egui::Painter, xf: Xf) {
             255,
         );
         let radius = 2.5 + 4.0 * clamped;
-        painter.circle_filled(at, radius, color);
-        painter.circle_stroke(at, radius, Stroke::new(0.75, Color32::BLACK));
+        painter.circle_filled(at, radius, fade_guide(color, arm.display_opacity));
+        painter.circle_stroke(at, radius, Stroke::new(0.75, fade_guide(Color32::BLACK, arm.display_opacity)));
     }
 }
 
@@ -1217,7 +1328,7 @@ fn draw_joint_pushup_coverage(app: &App, painter: &egui::Painter, xf: Xf) {
     let Some((layer_id, joint)) = app.joint_sel else { return; };
     let tl = app.s.timeline();
     let Some(layer) = tl.layer(layer_id) else { return; };
-    let Some(arm) = layer.bone_data().filter(|arm| arm.is_layer_rig() && arm.t_pose) else { return; };
+    let Some(arm) = layer.bone_data().filter(|arm| arm.is_layer_rig() && arm.t_pose && arm.display_opacity > 0.001) else { return };
     let Some(center) = joint_rest(arm, joint) else { return; };
     let Some(host) = layer.parent.and_then(|id| tl.layer(id)) else { return; };
     let pushup = arm.joint_pushup(joint);
@@ -1246,7 +1357,7 @@ fn draw_joint_pushup_coverage(app: &App, painter: &egui::Painter, xf: Xf) {
         let d = center.distance(point);
         if d >= radius || !point.is_finite() { continue; }
         let t = (1.0 - d / radius).clamp(0.0, 1.0);
-        let alpha = (70.0 + 185.0 * t).round() as u8;
+        let alpha = ((70.0 + 185.0 * t) * arm.display_opacity).round() as u8;
         painter.circle_filled(xf.to_screen(point), 2.0 + 3.0 * t, Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha));
     }
 }
@@ -1344,7 +1455,7 @@ fn pushup_rings(painter: &egui::Painter, xf: Xf, b: &BoneAt, color: Color32) {
     painter.circle_stroke(volume, b.pushup_radius * xf.zoom, Stroke::new(1.5, fade));
     let size_grip = xf.to_screen(volume_grip(b));
     let size_box = egui::Rect::from_center_size(size_grip, egui::vec2(9.0, 9.0));
-    painter.rect_filled(size_box, 1.0, Color32::WHITE);
+    painter.rect_filled(size_box, 1.0, fade_guide(Color32::WHITE, color.a() as f32 / 255.0));
     painter.rect_stroke(size_box, 1.0, Stroke::new(1.5, fade), egui::StrokeKind::Outside);
     let r = b.pushup_falloff_radius * xf.zoom;
     let segments = ((r * 0.25).ceil() as usize).clamp(32, 192);
@@ -1355,30 +1466,31 @@ fn pushup_rings(painter: &egui::Painter, xf: Xf, b: &BoneAt, color: Color32) {
     painter.add(egui::Shape::dashed_line(&points, Stroke::new(1.5, fade), 5.0, 4.0));
     let grip = xf.to_screen(falloff_grip(b));
     let square = egui::Rect::from_center_size(grip, egui::vec2(9.0, 9.0));
-    painter.rect_filled(square, 1.0, Color32::WHITE);
+    painter.rect_filled(square, 1.0, fade_guide(Color32::WHITE, color.a() as f32 / 255.0));
     painter.rect_stroke(square, 1.0, Stroke::new(1.5, fade), egui::StrokeKind::Outside);
 }
 
 /// A bone from joint `a` to end `b` on screen: a wedge, widest just past the joint, with a
 /// round joint and a smaller round end.
 fn wedge(painter: &egui::Painter, a: Pos2, b: Pos2, color: Color32, strong: bool) {
-    wedge_gradient(painter, a, b, color, color, strong);
+    wedge_gradient(painter, a, b, color, color, strong, 1.0);
 }
 
-fn wedge_gradient(painter: &egui::Painter, a: Pos2, b: Pos2, start: Color32, end: Color32, strong: bool) {
+fn wedge_gradient(painter: &egui::Painter, a: Pos2, b: Pos2, start: Color32, end: Color32, strong: bool, thickness: f32) {
     let d = b - a;
     let len = d.length();
-    let width = if strong { 3.5 } else { 1.0 };
+    // Keep the default Stage overlay slimmer than the pre-R212 wedge; the layer multiplier still applies.
+    let width = (if strong { 2.8 } else { 0.85 }) * thickness;
     if len > JOINT * 2.0 {
         let dir = d / len;
         let n = egui::vec2(-dir.y, dir.x);
-        let w = (len * 0.12).clamp(JOINT, WIDE);
+        let w = (len * 0.07).clamp(JOINT * 0.65, WIDE * 0.65) * thickness;
         let shoulder = a + dir * (w * 1.2).min(len * 0.3);
         // Finish beneath the end disc, not beyond the visible joint.
         let tip = b - dir * END;
         let mut mesh = egui::Mesh::default();
         for (point, color) in [(a, start), (shoulder + n * w, start), (tip, end), (shoulder - n * w, start)] {
-            mesh.colored_vertex(point, color.gamma_multiply(0.35));
+            mesh.colored_vertex(point, color.gamma_multiply(0.30));
         }
         mesh.add_triangle(0, 1, 2);
         mesh.add_triangle(0, 2, 3);
@@ -1396,9 +1508,43 @@ fn wedge_gradient(painter: &egui::Painter, a: Pos2, b: Pos2, start: Color32, end
 mod tests {
     use super::*;
     use anicraft_engine::Session;
-    use anicraft_engine::doc::Document;
+    use anicraft_engine::doc::{Document, Rgba};
 
     const XF: Xf = Xf { origin: Pos2::ZERO, zoom: 1.0 };
+
+    #[test]
+    fn spring_arc_uses_quarter_of_shorter_bone_and_joint_midpoint_colours() {
+        let root = ElementId(200);
+        let (first, second) = (BoneId(201), BoneId(202));
+        let mut arm = Armature::default();
+        for (id, child, tail) in [(first, ElementId(203), Vec2::new(120.0, 0.0)), (second, ElementId(204), Vec2::new(0.0, 80.0))] {
+            let mut b = armature::Bone::new(id, root, child, Vec2::ZERO, tail, anicraft_engine::geom::Affine::IDENTITY);
+            b.layer_joint = true;
+            arm.bones.push(b);
+        }
+        arm.joint_style_mut(root).color = Some(Rgba::hex(0x202020));
+        arm.joint_style_mut(ElementId(203)).color = Some(Rgba::hex(0xe02020));
+        arm.joint_style_mut(ElementId(204)).color = Some(Rgba::hex(0x20a0e0));
+        let link = armature::AngleLink { id: 1, name: String::new(), enabled: true, joint: root, first, second, rest_angle: 0.0, stiffness: 0.8 };
+        let pose = armature::Pose::default();
+        let bones = armature::bones_at(&arm, &[], &pose);
+        let a = bones.iter().find(|b| b.id == first).unwrap();
+        let b = bones.iter().find(|b| b.id == second).unwrap();
+        let arc = spring_arc(&arm, &bones, &link, 0, XF).unwrap();
+        let joint = XF.to_screen(a.head);
+        let quarter_shortest = XF.to_screen(a.tail).distance(joint).min(XF.to_screen(b.tail).distance(joint)) * 0.25;
+        assert!((arc.first().unwrap().distance(joint) - quarter_shortest).abs() < 0.01);
+        assert!((arc.last().unwrap().distance(joint) - quarter_shortest).abs() < 0.01);
+        assert!((arc.first().unwrap().distance(joint) - arc.last().unwrap().distance(joint)).abs() < 0.01, "spring must be a circular arc, even for unequal bone lengths");
+        assert!(arc.iter().all(|point| (point.distance(joint) - quarter_shortest).abs() < 0.01), "the whole spring stays at one quarter of the shorter bone");
+        let another_at_the_same_joint = spring_arc(&arm, &bones, &link, 3, XF).unwrap();
+        assert!(another_at_the_same_joint.iter().zip(&arc).all(|(other, original)| other.distance(*original) < 0.01), "a second spring may not move past the shorter bone's quarter length");
+        let zoomed = Xf { origin: Pos2::ZERO, zoom: 1.5 };
+        let zoomed_arc = spring_arc(&arm, &bones, &link, 0, zoomed).unwrap();
+        assert!((zoomed_arc[0].distance(zoomed.to_screen(a.head)) - quarter_shortest * 1.5).abs() < 0.01);
+        assert_eq!(spring_bone_color(&arm, first, Color32::WHITE), Color32::from_rgb(0x80, 0x20, 0x20));
+        assert_eq!(spring_bone_color(&arm, second, Color32::WHITE), Color32::from_rgb(0x20, 0x60, 0x80));
+    }
 
     fn app() -> App {
         let ctx = egui::Context::default();
@@ -1406,6 +1552,56 @@ mod tests {
         app.run("draw.path", json!({"d":"M40 40 L80 40 L80 90 Z", "fill":"#335577", "object":true})).expect("shape");
         app.tool = Tool::Bone;
         app
+    }
+
+    #[test]
+    fn displayed_skeleton_follows_clip_effector_after_clip_translation() {
+        let mut app = app();
+        let host = app.s.layer;
+        // A normal MovieClip instance is the effector; it remains independently
+        // editable on its artwork layer while Bones is a child layer.
+        let clip = app.run("modify.convert_to_symbol", json!({"name":"Controller", "kind":"movie_clip"})).expect("controller clip");
+        let clip = ElementId(clip["instance"].as_u64().expect("clip instance id"));
+        let created = app.run("bone.layer_chain", json!({"layer":host.0,"joints":[[20.0,20.0],[50.0,20.0]]})).expect("bone chain");
+        let bones = LayerId(created["layer"].as_u64().expect("Bones layer"));
+        let id = BoneId(created["bone"].as_u64().expect("bone id"));
+        let tip = app.s.timeline().layer(bones).unwrap().bone_data().unwrap().bone(id).unwrap().child;
+        app.run("bone.effector", json!({"layer":bones.0,"joint":tip.0,"clip":clip.0,"strength":100.0})).expect("joint effector");
+        let displayed = |app: &App| -> Vec2 {
+            shown(app).iter().find(|s| s.layer == bones).and_then(|s| s.bones.iter().find(|b| b.id == id)).expect("visible posed bone").tail
+        };
+        let before = displayed(&app);
+        let keyed = {
+            let layer = app.s.timeline().layer(bones).unwrap();
+            let arm = layer.bone_data().unwrap();
+            let pose = armature::pose_at(layer, app.s.frame).unwrap_or_default();
+            armature::bones_at(arm, &[], &pose).into_iter().find(|b| b.id == id).unwrap().tail
+        };
+        assert!(before.distance(keyed) > 0.5, "the overlay must include the effector rather than draw only the keyed pose");
+        app.s.layer = host;
+        app.s.select_only([clip]);
+        app.run("element.translate", json!({"dx":-80.0,"dy":45.0})).expect("move controller");
+        let after = displayed(&app);
+        assert!(before.distance(after) > 1.0, "moving the controller must immediately move the visible skeleton");
+        let layer = app.s.timeline().layer(bones).unwrap();
+        let arm = layer.bone_data().unwrap();
+        let pose = anicraft_engine::doc::layer_rig_pose(&app.s.doc, app.s.timeline(), layer, host, app.s.frame);
+        let expected = armature::bones_at(arm, &[], &pose).into_iter().find(|b| b.id == id).unwrap().tail;
+        assert!(after.distance(expected) < 0.001, "drawn bone endpoints and evaluated scene pose must agree");
+    }
+
+    #[test]
+    fn finish_draft_commits_when_the_artwork_host_is_locked() {
+        let mut app = app();
+        let host = app.s.layer;
+        app.run("layer.toggle_lock", json!({"layer":host.0,"on":true})).expect("lock artwork");
+        draft_click(&mut app, XF, pos2(30.0, 30.0));
+        draft_click(&mut app, XF, pos2(60.0, 30.0));
+        assert!(app.bone_draft.is_some());
+        assert!(finish_draft(&mut app), "a locked geometry layer cannot prevent committing its child Bones layer");
+        assert!(app.bone_draft.is_none());
+        assert!(app.s.timeline().layer(host).unwrap().locked);
+        assert!(app.s.timeline().bone_sublayer(host).is_some_and(|l| l.bone_data().is_some()));
     }
 
     #[test]

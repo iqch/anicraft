@@ -1,6 +1,6 @@
 # Embedded Python 3.14, REPL, menus and PySide6
 
-> **Last updated:** 2026-11-30 (R76 source). **Status:** Available in desktop builds compiled with the `python` feature.  
+> **Original implementation note:** R76 (2026-11-30); reviewed for the R173 documentation refresh (2026-12-08). **Status:** Available in desktop builds compiled with the `python` feature; historical tests do not validate every subsequent change.  
 > **Runtime distinction:** CPython is **3.14**; the legacy `anicraft.version` remains `0.2`; the object API advertises `anicraft.object_api_version == "1.0"`.
 
 ## Build and deployment
@@ -122,7 +122,7 @@ Menu entries may be styled using `icon`, `bold`, `italic`, `color`, `enabled`, `
 
 ## Revision label
 
-`ANICRAFT_SHOW_REVISION=ON` enables the internal source revision on the start page, main title and About. Otherwise it is hidden. `ANICRAFT_REVISION` is no longer read.
+`ANICRAFT_SHOW_REVISION=ON` enables the internal source revision (from root `REVISION`) on the start page, main title and About. Otherwise it is hidden. The old `ANICRAFT_REVISION=ON` remains supported for existing local launch scripts, but the new flag takes precedence if both are present. The revision is embedded at compile time, so restart/rebuild after applying a source delta; it is not the Cargo package version or the Craft-Compositor runtime revision.
 
 ## Diagnostics and limits
 

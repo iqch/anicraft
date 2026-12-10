@@ -1,3 +1,5 @@
+> **Historical R80 NURBS phase note.** Later R81–R172 work supersedes parts of the original implementation and limitations described here; do not treat it as the current AniCraft model or integration requirement.
+
 # AniCraft R80: Phase A — нативные NURBS в документе
 
 ## Готово в исходниках (не подтверждено Cargo)

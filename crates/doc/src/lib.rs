@@ -13,6 +13,7 @@ pub mod native_nurbs;
 pub mod usd_hydra;
 pub mod native_motion;
 pub mod native_routing;
+pub mod geometry_context;
 mod native_render;
 mod native_bake;
 pub use native_bake::NativeBake;
@@ -79,7 +80,7 @@ pub use nine_slice::symbol_box;
 pub use rich_text::{BaselineShift, CharStyle, MAX_TEXT_RUNS, MAX_URL, ParagraphStyle, StyleSummary, TextFill, TextRun, safe_url};
 pub use armature::{Armature, Bone, BoneId, JointAngle, Limits, Pose};
 pub use layer_rig::LayerRig;
-pub use eval::{DisplayItem, DisplayList, Group, MAX_EVAL_ELEMENTS, MAX_SYMBOL_DEPTH, evaluate, evaluate_guided, evaluate_layer_elements, evaluate_shown, evaluate_player, evaluate_scene, evaluate_scene_camera, evaluate_scene_fractional, evaluate_scene_camera_fractional, evaluate_timeline, evaluate_timeline_at, guide_walk, instance_start};
+pub use eval::{DisplayItem, DisplayList, Group, MAX_EVAL_ELEMENTS, MAX_SYMBOL_DEPTH, evaluate, evaluate_guided, evaluate_layer_elements, evaluate_shown, evaluate_player, evaluate_scene, evaluate_scene_camera, evaluate_scene_fractional, evaluate_scene_camera_fractional, evaluate_timeline, evaluate_timeline_at, guide_walk, instance_start, layer_rig_pose};
 pub use actions::{Action, ButtonEvent, EventHandler, FrameScript, Language, PluginScript, SourceScript};
 
 use anicraft_geom::{Affine, FillRule, Path, Rect, Vec2};
@@ -1314,6 +1315,12 @@ fn element_bounds(doc: &Document, el: &Element, xf: &Affine, depth: usize, work:
             r
         }
         ElementKind::Symbol { symbol, .. } => {
+            // A referenced scene MovieClip represents the entire source Stage,
+            // not just the visible artwork (or the first layer) at this frame.
+            if let Some(source) = doc.resolved_scene_sources.iter().find(|source| source.symbol == *symbol) {
+                return Rect::new(0.0, 0.0, source.document.stage.width.max(1) as f32,
+                    source.document.stage.height.max(1) as f32).transformed(xf);
+            }
             let Some(sym) = work.symbol(doc, *symbol) else {
                 return if !work.ran_out() && doc.references.linked_symbol(*symbol).is_some() {
                     Rect::new(-25.0, -25.0, 50.0, 50.0).transformed(xf)
@@ -1572,6 +1579,11 @@ pub struct Layer {
     pub parent: Option<LayerId>,
     #[serde(default = "yes")]
     pub visible: bool,
+    /// Scene authoring controls only: completely excluded from rendering, export,
+    /// FX, motion blur, playback, scripts and audio. Drawn as guides in the editor
+    /// above ordinary artwork. Set on automatically created bone effector layers.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub editor_only: bool,
     /// Outside the first keyed frame: hidden, frozen, or visible with running symbols.
     /// Gaps between authored keyframes are never filled.
     #[serde(default, skip_serializing_if = "OutsideFrameMode::is_off")]
@@ -1725,7 +1737,7 @@ pub const MAX_LAYER_HEIGHT: u8 = 3;
 impl PartialEq for Layer {
     fn eq(&self, o: &Layer) -> bool {
         // Every field is named, so a new one cannot be left out (as in `Shape::eq`).
-        let Layer { id, name, description, pre_visibility, post_visibility, motion_blur, fx_stack, kind, parent, visible, locked, outline, color, onion, height_rows, keyframes, depth, depth_keys, attached, volume, muted, armature, layer_rig, mask_mode, opacity, rig_parent, video } = self;
+        let Layer { id, name, description, pre_visibility, post_visibility, motion_blur, fx_stack, kind, parent, visible, editor_only, locked, outline, color, onion, height_rows, keyframes, depth, depth_keys, attached, volume, muted, armature, layer_rig, mask_mode, opacity, rig_parent, video } = self;
         *id == o.id
             && *name == o.name
             && *description == o.description
@@ -1736,6 +1748,7 @@ impl PartialEq for Layer {
             && *kind == o.kind
             && *parent == o.parent
             && *visible == o.visible
+            && *editor_only == o.editor_only
             && *locked == o.locked
             && *outline == o.outline
             && *color == o.color
@@ -1792,6 +1805,7 @@ impl Layer {
             kind: LayerKind::Normal,
             parent: None,
             visible: true,
+            editor_only: false,
             pre_visibility: OutsideFrameMode::Off,
             post_visibility: OutsideFrameMode::Off,
             motion_blur: MotionBlur::default(),
@@ -1976,6 +1990,11 @@ impl Timeline {
 
     /// The modern LayerRig-only sublayer of a drawable layer, if one exists. The
     /// source layer keeps all its artwork, and the child keeps only bones/poses.
+    /// Authoring-only controls beneath the corresponding Bones layer.
+    pub fn effector_sublayer(&self, bones: LayerId) -> Option<&Layer> {
+        self.layers.iter().find(|l| l.parent == Some(bones) && l.editor_only && l.kind == LayerKind::Normal).map(|l| &**l)
+    }
+
     pub fn bone_sublayer(&self, host: LayerId) -> Option<&Layer> {
         self.layers.iter().find(|l| l.kind == LayerKind::Armature && l.parent == Some(host) && l.layer_rig.is_some()).map(|l| &**l)
     }
@@ -2094,6 +2113,12 @@ impl Timeline {
         match self.layer(p).filter(|_| self.index_of(p).is_some_and(|pi| pi < i)).map(|x| x.kind) {
             Some(LayerKind::Folder) => above.is_some_and(|a| a.id == p || self.is_inside(i - 1, p)) && self.depth_of_parent(p) + 1 < MAX_LAYER_DEPTH,
             Some(LayerKind::Mask | LayerKind::Guide) => l.kind == LayerKind::Normal && above.is_some_and(|a| a.id == p || a.parent == Some(p) || (a.kind == LayerKind::Armature && self.is_inside(i - 1, p))),
+            // A normal, authoring-only Effectors row sits immediately beneath Bones.
+            // It must not be treated as a regular mask/guide or a sibling of artwork.
+            Some(LayerKind::Armature) => l.editor_only && l.kind == LayerKind::Normal
+                && self.layer(p).is_some_and(Layer::is_layer_rig)
+                && above.is_some_and(|a| a.id == p)
+                && self.depth_of_parent(p) + 1 < MAX_LAYER_DEPTH,
             // A layer skeleton is a real child row, not an independent drawing layer.
             // It must immediately follow its host in the timeline stack.
             Some(LayerKind::Normal) => l.kind == LayerKind::Armature && l.layer_rig.is_some() && above.is_some_and(|a| a.id == p) && self.depth_of_parent(p) + 1 < MAX_LAYER_DEPTH,
@@ -2234,8 +2259,67 @@ fn clamp_frames(l: &mut Layer) {
     }
 }
 
-/// A scene: one part of the movie with its own main timeline. Scenes play in order.
+/// A local scene extends a source scene without duplicating its authored layers.
+/// `Scene.timeline` stores only local overlays. `resolved_timeline` is assembled
+/// transiently from the source and the overlays for Stage, export and Timeline.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SceneExtension {
+    pub source: SceneSource,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub insertions: Vec<SceneLayerInsertion>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub overrides: Vec<SceneInheritedSwitch>,
+    /// Local camera and renderer settings for referenced USD symbols. Source files are untouched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usd_views: Vec<SceneUsdViewOverride>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SceneUsdViewOverride {
+    pub symbol: SymbolId,
+    pub spec: UsdHydraSpec,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub view_keys: Vec<usd_hydra::UsdViewKey>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneLayerInsertion {
+    pub layer: LayerId,
+    /// Place the local layer immediately above this inherited source layer.
+    /// None places the overlay at the top of the extended scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<LayerId>,
+    /// True when the overlay belongs below every inherited row. Older files
+    /// omit this field and retain the original top-of-stack behaviour.
+    #[serde(default)]
+    pub after_all: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneInheritedSwitch {
+    pub layer: LayerId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fx: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub motion_blur: Option<bool>,
+    /// Individual existing FX instance switches, source values untouched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub instances: Vec<(u64, bool)>,
+}
+
+
+impl SceneInheritedSwitch {
+    /// Override record bound to an existing inherited source layer.
+    /// No fictitious LayerId is required for construction.
+    pub fn new(layer: LayerId) -> Self {
+        Self { layer, visible: None, fx: None, motion_blur: None, instances: Vec::new() }
+    }
+}
+
+/// A scene: one part of the movie with its own main timeline. Scenes play in order.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Scene {
     pub name: String,
     /// Scene-level text notes, independent from every layer.
@@ -2247,6 +2331,16 @@ pub struct Scene {
     pub duration_frames: u32,
     #[serde(default)]
     pub timeline: Timeline,
+    /// Optional non-destructive scene-layer inheritance. The source is either a
+    /// preceding scene in this document or a named external reference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension: Option<SceneExtension>,
+    /// Computed scene used for rendering and Timeline. Never written to disk.
+    #[serde(skip)]
+    pub resolved_timeline: Option<Timeline>,
+    /// External source layer tree, refreshed from its referenced file.
+    #[serde(skip)]
+    pub inherited_source: Option<Timeline>,
     /// The scene's guides (View › Guides, ADR 0076), in stage pixels. Animate keeps guides per
     /// scene too; they show on the stage only, never in a picture or an export.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -2255,15 +2349,38 @@ pub struct Scene {
 
 fn is_zero_u32(value: &u32) -> bool { *value == 0 }
 
+// Preview caches and external base copies must not enter history/dirty state.
+impl PartialEq for Scene {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name && self.description == other.description
+            && self.duration_frames == other.duration_frames && self.timeline == other.timeline
+            && self.extension == other.extension && self.guides == other.guides
+    }
+}
+
 impl Scene {
     pub fn new(name: impl Into<String>) -> Scene {
-        Scene { name: name.into(), description: String::new(), duration_frames: 0, timeline: Timeline::default(), guides: Vec::new() }
+        Scene { name: name.into(), description: String::new(), duration_frames: 0, timeline: Timeline::default(), extension: None, resolved_timeline: None, inherited_source: None, guides: Vec::new() }
     }
 
     /// Duration of the scene for every output: stage, player, and all export formats.
     pub fn frame_count(&self) -> u32 {
-        self.timeline.frame_count().max(self.duration_frames).max(1)
+        self.resolved_timeline.as_ref().unwrap_or(&self.timeline).frame_count().max(self.duration_frames).max(1)
     }
+}
+
+/// An external source scene resolved for a linked MovieClip. Its own Timeline,
+/// Native NURBS and FX remain intact; only the host's reference overrides alter
+/// the in-memory copy. Never serialized into the receiving document.
+#[derive(Clone, Debug)]
+pub struct ResolvedSceneSource {
+    pub symbol: SymbolId,
+    pub document: Arc<Document>,
+    pub scene: usize,
+    /// Foreign USD symbol ID -> transient host USD symbol ID. Linked scene clips
+    /// evaluate their original document, so live local camera/image changes must
+    /// be projected into that document before rendering. Never serialized.
+    pub usd_symbols: Vec<(SymbolId, SymbolId)>,
 }
 
 /// Most scenes in a document.
@@ -2293,6 +2410,13 @@ pub struct Document {
     /// Transient bitmaps referenced by resolved external symbols.
     #[serde(skip)]
     pub resolved_bitmaps: Vec<Arc<Bitmap>>,
+    /// Source documents for linked scene MovieClips. Rendered at the source's
+    /// native resolution with its own complete per-layer FX and native curves.
+    #[serde(skip)]
+    pub resolved_scene_sources: Vec<ResolvedSceneSource>,
+    /// Linked Native NURBS owned by inherited external layers; never saved.
+    #[serde(skip)]
+    pub resolved_native_objects: Vec<NativeNurbsObject>,
     /// External libraries and scenes; kept by namespace and source file.
     #[serde(default, skip_serializing_if = "references_is_empty")]
     pub references: References,
@@ -2337,7 +2461,7 @@ pub struct Document {
 
 fn native_objects_are_empty(objects: &Arc<Vec<NativeNurbsObject>>) -> bool { objects.is_empty() }
 
-fn references_is_empty(refs: &References) -> bool { refs.symbol_libraries.is_empty() && refs.scenes.is_empty() && refs.linked_symbols.is_empty() && refs.scene_visibility.is_empty() && refs.scene_motion_blur.is_empty() }
+fn references_is_empty(refs: &References) -> bool { refs.symbol_libraries.is_empty() && refs.scenes.is_empty() && refs.linked_symbols.is_empty() && refs.scene_visibility.is_empty() && refs.scene_motion_blur.is_empty() && refs.scene_fx.is_empty() && refs.scene_blur.is_empty() }
 
 fn sequence_is_empty(sequence: &Sequence) -> bool { sequence.name.is_empty() && sequence.clips.is_empty() }
 
@@ -2396,9 +2520,9 @@ impl From<DocumentFile> for Document {
     fn from(f: DocumentFile) -> Document {
         let mut scenes = f.scenes;
         if let Some(tl) = f.timeline {
-            scenes.insert(0, Arc::new(Scene { name: "Scene 1".into(), description: String::new(), duration_frames: 0, timeline: tl, guides: Vec::new() }));
+            scenes.insert(0, Arc::new(Scene { name: "Scene 1".into(), description: String::new(), duration_frames: 0, timeline: tl, extension: None, resolved_timeline: None, inherited_source: None, guides: Vec::new() }));
         }
-        Document { stage: f.stage, scenes, library: f.library, native_objects: f.native_objects, native_routing: f.native_routing, resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), references: f.references, sequence: f.sequence, bitmaps: f.bitmaps, sounds: f.sounds, library_tree: f.library_tree, document_class: f.document_class, user_metadata: f.user_metadata, publish: f.publish, aids: f.aids, swatches: f.swatches, eases: f.eases, data: f.data, next_id: f.next_id }
+        Document { stage: f.stage, scenes, library: f.library, native_objects: f.native_objects, native_routing: f.native_routing, resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), resolved_scene_sources: Vec::new(), resolved_native_objects: Vec::new(), references: f.references, sequence: f.sequence, bitmaps: f.bitmaps, sounds: f.sounds, library_tree: f.library_tree, document_class: f.document_class, user_metadata: f.user_metadata, publish: f.publish, aids: f.aids, swatches: f.swatches, eases: f.eases, data: f.data, next_id: f.next_id }
     }
 }
 
@@ -2432,14 +2556,14 @@ static NO_TIMELINE: Timeline = Timeline { layers: Vec::new() };
 impl PartialEq for Document {
     fn eq(&self, o: &Document) -> bool {
         // Every field is named, so a new one cannot be left out (as in `Shape::eq`).
-        let Document { stage, scenes, library, native_objects, native_routing, resolved_symbols: _, resolved_bitmaps: _, references, sequence, user_metadata, bitmaps, sounds, library_tree, document_class, publish, swatches, aids, eases, data, next_id } = self;
+        let Document { stage, scenes, library, native_objects, native_routing, resolved_symbols: _, resolved_bitmaps: _, resolved_scene_sources: _, resolved_native_objects: _, references, sequence, user_metadata, bitmaps, sounds, library_tree, document_class, publish, swatches, aids, eases, data, next_id } = self;
         *stage == o.stage && arc_eq(native_objects, &o.native_objects) && *native_routing == o.native_routing && *references == o.references && *sequence == o.sequence && *user_metadata == o.user_metadata && *next_id == o.next_id && *document_class == o.document_class && arcs_eq(scenes, &o.scenes) && arcs_eq(library, &o.library) && arcs_eq(bitmaps, &o.bitmaps) && arcs_eq(sounds, &o.sounds) && arc_eq(library_tree, &o.library_tree) && arc_eq(publish, &o.publish) && arc_eq(aids, &o.aids) && arc_eq(swatches, &o.swatches) && arc_eq(eases, &o.eases) && arc_eq(data, &o.data)
     }
 }
 
 impl Default for Document {
     fn default() -> Self {
-        let mut d = Document { stage: Stage::default(), scenes: vec![Arc::new(Scene::new("Scene 1"))], library: Vec::new(), native_objects: Arc::default(), native_routing: NativeRouting::default(), resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), references: References::default(), sequence: Sequence::default(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Arc::default(), document_class: String::new(), user_metadata: serde_json::Value::Null, publish: Arc::default(), aids: Arc::default(), swatches: default_swatches(), eases: Arc::default(), data: Arc::default(), next_id: 1 };
+        let mut d = Document { stage: Stage::default(), scenes: vec![Arc::new(Scene::new("Scene 1"))], library: Vec::new(), native_objects: Arc::default(), native_routing: NativeRouting::default(), resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), resolved_scene_sources: Vec::new(), resolved_native_objects: Vec::new(), references: References::default(), sequence: Sequence::default(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Arc::default(), document_class: String::new(), user_metadata: serde_json::Value::Null, publish: Arc::default(), aids: Arc::default(), swatches: default_swatches(), eases: Arc::default(), data: Arc::default(), next_id: 1 };
         let id = LayerId(d.alloc_id());
         d.timeline_mut(0).layers.push(Arc::new(Layer::new(id, "Layer 1")));
         d
@@ -2467,7 +2591,85 @@ impl Document {
     }
     /// Scene `i`'s main timeline (an empty one when there is no such scene).
     pub fn timeline(&self, i: usize) -> &Timeline {
-        self.scenes.get(i).map_or(&NO_TIMELINE, |s| &s.timeline)
+        self.scenes.get(i).map_or(&NO_TIMELINE, |s| s.resolved_timeline.as_ref().unwrap_or(&s.timeline))
+    }
+    /// Find the evaluated timeline for an FX layer, including inherited layers
+    /// that exist only in a scene's transient resolved timeline. Do not include
+    /// them in `timelines()`: that iterator is also used by editing commands.
+    pub fn fx_evaluation_timeline(&self, layer: LayerId) -> Option<&Timeline> {
+        // FX may execute on inherited external layers and on virtual linked symbols.
+        // Neither appears in the authored-timeline iterator used by editing commands.
+        let mut timelines: Vec<&Timeline> = self.scenes.iter()
+            .map(|scene| scene.resolved_timeline.as_ref().unwrap_or(&scene.timeline))
+            .chain(self.library.iter().chain(self.resolved_symbols.iter()).map(|symbol| &symbol.timeline))
+            .chain(self.resolved_scene_sources.iter().map(|source| source.document.timeline(source.scene)))
+            .collect();
+        let roots = timelines.clone();
+        for timeline in roots { group_timelines(timeline, 0, &mut timelines); }
+        timelines.into_iter().find(|timeline| timeline.layer(layer).is_some())
+    }
+    /// Authored and transient linked native curves as one read-only evaluation stream.
+    pub fn native_objects_iter(&self) -> impl Iterator<Item = &NativeNurbsObject> {
+        self.native_objects.iter().chain(self.resolved_native_objects.iter())
+    }
+    /// Assemble every extended scene. Local scenes must extend earlier local
+    /// scenes, which prevents cycles and makes propagation deterministic.
+    pub fn rebuild_scene_extensions(&mut self) {
+        for index in 0..self.scenes.len() {
+            let extension = self.scenes[index].extension.clone();
+            let Some(extension) = extension else { continue };
+            let base = match &extension.source {
+                SceneSource::Local { scene } if *scene < index => Some(self.timeline(*scene).clone()),
+                SceneSource::Referenced { .. } => self.scenes[index].inherited_source.clone(),
+                _ => None,
+            };
+            let merged = base.map(|base| {
+                let own = &self.scenes[index].timeline;
+                let mut layers = Vec::with_capacity(base.layers.len() + own.layers.len());
+                let mut placed = std::collections::BTreeSet::new();
+                // Unanchored overlays are always above all base layers.
+                for local in &own.layers {
+                    // A locally editable Effectors shadow retains its inherited ID and
+                    // occupies the original layer's position, never a top overlay slot.
+                    if base.layer(local.id).is_some() { continue; }
+                    if !extension.insertions.iter().any(|entry| entry.layer == local.id && (entry.before.is_some() || entry.after_all)) {
+                        layers.push(local.clone());
+                        placed.insert(local.id);
+                    }
+                }
+                for inherited in &base.layers {
+                    for local in &own.layers {
+                        if !placed.contains(&local.id) && extension.insertions.iter().any(|entry| entry.layer == local.id && entry.before == Some(inherited.id)) {
+                            layers.push(local.clone());
+                            placed.insert(local.id);
+                        }
+                    }
+                    let mut copy = own.layer(inherited.id).cloned().unwrap_or_else(|| (**inherited).clone());
+                    // Locally shadowed Effectors can be edited without mutating the source.
+                    let effector_shadow = own.layer(inherited.id).is_some_and(|layer| layer.editor_only);
+                    // An inherited layer can be selected but never modified/deleted
+                    // through the normal local-layer editor commands.
+                    copy.locked = !effector_shadow;
+                    if let Some(choice) = extension.overrides.iter().find(|item| item.layer == inherited.id) {
+                        if let Some(value) = choice.visible { copy.visible = value; }
+                        if let Some(value) = choice.motion_blur { copy.motion_blur.enabled = value; }
+                        if let Some(value) = choice.fx {
+                            for fx in &mut copy.fx_stack { fx.enabled = value && fx.enabled; }
+                        }
+                        for (id, enabled) in &choice.instances {
+                            if let Some(fx) = copy.fx_stack.iter_mut().find(|fx| fx.instance_id == *id) { fx.enabled = *enabled; }
+                        }
+                    }
+                    layers.push(Arc::new(copy));
+                    placed.insert(inherited.id);
+                }
+                for local in &own.layers {
+                    if !placed.contains(&local.id) { layers.push(local.clone()); }
+                }
+                Timeline { layers }
+            });
+            Arc::make_mut(&mut self.scenes[index]).resolved_timeline = merged;
+        }
     }
     /// Scene `i`'s main timeline, copy-on-write; the last scene when `i` is out of range (and a
     /// first scene is created if there is none).
@@ -2519,6 +2721,44 @@ impl Document {
     pub fn has_mixed_armatures(&self) -> bool {
         self.timelines().flat_map(|tl| &tl.layers).any(|l| l.kind == LayerKind::Armature && l.armature.as_ref().is_some_and(|a| a.is_mixed()))
     }
+    /// An instance name belongs to the stable ElementId, never to a keyframe.
+    /// Update all authored copies without changing their individual transforms or poses.
+    /// Also works for symbol timelines and instances nested inside groups.
+    pub fn set_element_name(&mut self, id: ElementId, name: &str) -> usize {
+        let names = std::collections::HashMap::from([(id, name.to_owned())]);
+        let mut changed = 0;
+        for scene in &mut self.scenes {
+            changed += replace_element_names(&mut Arc::make_mut(scene).timeline, &names, 0);
+        }
+        for symbol in &mut self.library {
+            changed += replace_element_names(&mut Arc::make_mut(symbol).timeline, &names, 0);
+        }
+        changed
+    }
+
+    /// Repair older documents where the same instance was renamed on only one
+    /// keyframe. The earliest nonempty authored name becomes the canonical name.
+    pub fn unify_element_names(&mut self) {
+        let mut names: std::collections::HashMap<ElementId, String> = std::collections::HashMap::new();
+        for tl in self.timelines() {
+            for layer in &tl.layers {
+                for key in &layer.keyframes {
+                    for element in &key.elements {
+                        if !element.name.is_empty() {
+                            names.entry(element.id).or_insert_with(|| element.name.clone());
+                        }
+                    }
+                }
+            }
+        }
+        for scene in &mut self.scenes {
+            replace_element_names(&mut Arc::make_mut(scene).timeline, &names, 0);
+        }
+        for symbol in &mut self.library {
+            replace_element_names(&mut Arc::make_mut(symbol).timeline, &names, 0);
+        }
+    }
+
     /// Repairs a loaded document: ids, sizes and keyframe order.
     pub fn sanitize(&mut self) {
         let s = &mut self.stage;
@@ -2567,6 +2807,7 @@ impl Document {
             if scene.guides.len() > MAX_GUIDES || scene.guides.iter().any(|g| !(g.at.is_finite() && g.at.abs() <= GUIDE_REACH)) {
                 aids::sanitize_guides(&mut Arc::make_mut(scene).guides);
             }
+            let is_extended_scene = scene.extension.is_some();
             let tl = &mut Arc::make_mut(scene).timeline;
             for l in &mut tl.layers {
                 clamp_frames(Arc::make_mut(l));
@@ -2579,7 +2820,16 @@ impl Document {
                 scan(l, &mut max_id);
                 sanitize_groups(l, 0, &mut max_id);
             }
+            // A local Effectors shadow can reference a Bones layer supplied by the
+            // extended source. That parent is intentionally absent from this authored
+            // overlay timeline, so the ordinary repair pass must not erase its link.
+            let inherited_effector_parents: Vec<_> = if is_extended_scene {
+                tl.layers.iter().filter(|layer| layer.editor_only).filter_map(|layer| layer.parent.map(|parent| (layer.id, parent))).collect()
+            } else { Vec::new() };
             tl.repair_masks();
+            for (id, parent) in inherited_effector_parents {
+                if let Some(layer) = tl.layer_mut(id) { layer.parent = Some(parent); }
+            }
         }
         // Script class names are text nothing runs yet; ones that aren't names are dropped.
         if !self.document_class.is_empty() && !actions::valid_class_name(&self.document_class) {
@@ -2671,6 +2921,9 @@ impl Document {
         for clip in &self.sequence.clips { max_id = max_id.max(clip.id); }
         for binding in &self.references.linked_symbols { max_id = max_id.max(binding.id.0); }
         self.sanitize_data(&mut max_id);
+        // Keyframed element.name was permitted in older releases; collapse it
+        // to one identity-scoped name on load. Geometry and animation are untouched.
+        self.unify_element_names();
         self.next_id = self.next_id.max(max_id.saturating_add(1));
     }
 }
@@ -2683,6 +2936,29 @@ fn sanitize_video(layer: &mut Arc<Layer>) {
     if fixed.as_ref() != Some(&**v) {
         Arc::make_mut(layer).video = fixed.map(Arc::new);
     }
+}
+
+/// Synchronizes instance names across authored frames, including group contents.
+/// Only instances with a changed name are unshared via Arc::make_mut.
+fn replace_element_names(tl: &mut Timeline, names: &std::collections::HashMap<ElementId, String>, depth: usize) -> usize {
+    if depth > MAX_GROUP_DEPTH || names.is_empty() { return 0; }
+    let mut changed = 0;
+    for layer in &mut tl.layers {
+        if !layer.keyframes.iter().any(|k| k.elements.iter().any(|e| names.get(&e.id).is_some_and(|name| name != &e.name) || matches!(e.kind, ElementKind::Group { .. }))) { continue; }
+        for key in &mut Arc::make_mut(layer).keyframes {
+            if !key.elements.iter().any(|e| names.get(&e.id).is_some_and(|name| name != &e.name) || matches!(e.kind, ElementKind::Group { .. })) { continue; }
+            for element in &mut Arc::make_mut(key).elements {
+                let rename = names.get(&element.id).filter(|name| *name != &element.name);
+                if rename.is_none() && !matches!(element.kind, ElementKind::Group { .. }) { continue; }
+                let element = Arc::make_mut(element);
+                if let Some(name) = rename { element.name.clone_from(name); changed += 1; }
+                if let ElementKind::Group { members } = &mut element.kind {
+                    changed += replace_element_names(members, names, depth + 1);
+                }
+            }
+        }
+    }
+    changed
 }
 
 /// The members' timelines of every group on `tl`'s keyframes, and of the groups inside them, in
@@ -3059,5 +3335,105 @@ mod tests {
                 assert_eq!(timeline.frame_count(), MAX_FRAME + 1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod scene_extension_tests {
+    use super::*;
+
+    #[test]
+    fn local_inheritance_preserves_fx_and_updates_after_base_edits() {
+        let mut doc = Document::default();
+        let base = doc.timeline(0).layers[0].id;
+        let mut second = Layer::new(LayerId(doc.alloc_id()), "Second source");
+        second.fx_stack.push(LayerFx { instance_id: 11, package: COMPOSECRAFT_FX_PACKAGE.into(),
+            enabled: true, parameters: Default::default() });
+        doc.timeline_mut(0).layers.push(Arc::new(second));
+        let mut derived = Scene::new("Extended");
+        derived.extension = Some(SceneExtension { source: SceneSource::Local { scene: 0 },
+            insertions: Vec::new(), overrides: vec![SceneInheritedSwitch { layer: base,
+                visible: Some(false), ..SceneInheritedSwitch::new(base) }] , usd_views: Vec::new() });
+        doc.scenes.push(Arc::new(derived));
+        doc.rebuild_scene_extensions();
+        assert_eq!(doc.timeline(1).layers.len(), 2);
+        assert!(!doc.timeline(1).layers[0].visible);
+        assert!(doc.timeline(1).layers[1].fx_stack[0].enabled);
+        let own = LayerId(doc.alloc_id());
+        Arc::make_mut(&mut doc.scenes[1]).timeline.layers.push(Arc::new(Layer::new(own, "Local")));
+        Arc::make_mut(&mut doc.scenes[1]).extension.as_mut().unwrap().insertions.push(SceneLayerInsertion {
+            layer: own, before: Some(base), after_all: false,
+        });
+        doc.rebuild_scene_extensions();
+        assert_eq!(doc.timeline(1).layers.iter().map(|layer|layer.id).collect::<Vec<_>>(),
+            vec![own, base, doc.timeline(0).layers[1].id]);
+        Arc::make_mut(&mut doc.timeline_mut(0).layers[1]).name = "Source renamed".into();
+        doc.rebuild_scene_extensions();
+        assert_eq!(doc.timeline(1).layers[2].name, "Source renamed");
+        assert_eq!(doc.scenes[1].timeline.layers.len(), 1);
+    }
+
+    #[test]
+    fn local_effectors_shadow_replaces_source_in_place_without_duplicating_ids() {
+        let mut doc = Document::default();
+        let mut controllers = Layer::new(LayerId(doc.alloc_id()), "Effectors");
+        controllers.editor_only = true;
+        let effectors = controllers.id;
+        doc.timeline_mut(0).layers.push(Arc::new(controllers));
+        let mut derived = Scene::new("Extended");
+        derived.extension = Some(SceneExtension { source: SceneSource::Local { scene: 0 }, insertions: Vec::new(), overrides: Vec::new() , usd_views: Vec::new() });
+        doc.scenes.push(Arc::new(derived));
+        doc.rebuild_scene_extensions();
+        let mut shadow = doc.timeline(1).layer(effectors).unwrap().clone();
+        shadow.locked = false;
+        Arc::make_mut(&mut doc.scenes[1]).timeline.layers.push(Arc::new(shadow));
+        doc.rebuild_scene_extensions();
+        assert_eq!(doc.timeline(1).layers.iter().filter(|l| l.id == effectors).count(), 1);
+        assert!(!doc.timeline(1).layer(effectors).unwrap().locked);
+        assert!(doc.timeline(0).layer(effectors).unwrap().editor_only);
+        let copy = serde_json::to_value(&doc).unwrap();
+        let mut loaded: Document = serde_json::from_value(copy).unwrap();
+        loaded.rebuild_scene_extensions();
+        assert_eq!(loaded.timeline(1).layers.iter().filter(|l| l.id == effectors).count(), 1);
+        assert!(!loaded.timeline(1).layer(effectors).unwrap().locked);
+    }
+
+    #[test]
+    fn inherited_scene_serializes_only_overlays_and_local_switches() {
+        let mut doc = Document::default();
+        let base = doc.timeline(0).layers[0].id;
+        let mut derived = Scene::new("Derived");
+        derived.extension = Some(SceneExtension { source: SceneSource::Local {scene: 0},
+            insertions: Vec::new(), overrides: vec![SceneInheritedSwitch {
+                layer: base, motion_blur: Some(false), fx: Some(false), ..SceneInheritedSwitch::new(base)
+            }] , usd_views: Vec::new() });
+        doc.scenes.push(Arc::new(derived));
+        doc.rebuild_scene_extensions();
+        let saved = serde_json::to_value(&doc).unwrap();
+        let scene = &saved["scenes"][1];
+        assert!(scene.get("resolved_timeline").is_none());
+        assert!(scene.get("inherited_source").is_none());
+        assert!(scene["timeline"]["layers"].as_array().unwrap().is_empty());
+        assert_eq!(scene["extension"]["source"]["kind"], "local");
+        assert_eq!(scene["extension"]["overrides"][0]["fx"], false);
+        let mut loaded: Document = serde_json::from_value(saved).unwrap();
+        loaded.rebuild_scene_extensions();
+        assert_eq!(loaded.timeline(1).layers[0].id, base);
+    }
+
+    #[test]
+    fn unresolved_external_inheritance_does_not_duplicate_its_base() {
+        let mut doc = Document::default();
+        let mut derived = Scene::new("External extension");
+        derived.extension = Some(SceneExtension { source: SceneSource::Referenced {
+            namespace: "city".into(), scene: "Main".into(),
+        }, insertions: Vec::new(), overrides: Vec::new() , usd_views: Vec::new() });
+        let base_layer = Layer::new(LayerId(777), "Foreign");
+        derived.inherited_source = Some(Timeline { layers: vec![Arc::new(base_layer)] });
+        doc.scenes.push(Arc::new(derived));
+        doc.rebuild_scene_extensions();
+        assert_eq!(doc.timeline(1).layers.len(), 1);
+        assert_eq!(doc.scenes[1].timeline.layers.len(), 0);
+        assert!(doc.timeline(1).layers[0].locked);
     }
 }

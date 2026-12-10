@@ -535,6 +535,9 @@ pub fn preview_effect_buttons(app: &mut App, ui: &mut egui::Ui) {
 /// The timeline panel's body: layers and frames (its header is in the dock's tab row).
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if app.reference_scene.is_some() { crate::reference_scene_view::show_timeline(app, ui); return; }
+    if let Some(origin) = crate::reference_scene_view::extension_origin_label(app) {
+        ui.label(text(Type::Caption, format!("↳ {origin}")).color(T.text_dim)).on_hover_text(tr!("Extended from {source}", source = origin));
+    }
     show_body(app, ui);
 }
 
@@ -770,9 +773,29 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
             gp.line_segment([pos2(cx, ruler.bottom() - 3.0), pos2(cx, ruler.bottom())], Stroke::new(1.0, T.border));
         }
     }
+    // Dark-green marks are the *currently resident, fully completed* Stage view,
+    // not a stale record of something rendered earlier. Cache misses/evictions remove them.
+    let cached_frames = if app.reference_scene.is_none() {
+        app.stage_cache.timeline_cache_set
+            .filter(|(state, scene, _)| *state == app.s.state && *scene == app.s.scene)
+            .and_then(|(_, _, set)| app.stage_cache.service.as_ref().map(|svc| svc.ready_frames(set, first, first.saturating_add(visible_cols + 1))))
+            .unwrap_or_default()
+    } else { Vec::new() };
+    for &frame in &cached_frames {
+        let center = frame_center(x_of(frame), cell_w);
+        if center >= ruler.left() && center <= ruler.right() {
+            gp.circle_filled(pos2(center, ruler.bottom() - 3.0), 2.4, Color32::from_rgb(18, 116, 52));
+        }
+    }
     let ruler_resp = ui.interact(ruler, ui.scope_id().with("ruler"), a11y::pointer_only());
     let playhead = f64::from(app.s.frame + 1);
     ruler_resp.widget_info(|| egui::WidgetInfo::slider(true, playhead, tr!("Playhead (frame ruler)")));
+    if let Some(pos) = ui.input(|i| i.pointer.hover_pos()).filter(|p| ruler.contains(*p)) {
+        let f = frame_at(pos.x);
+        if cached_frames.contains(&f) {
+            ruler_resp.clone().on_hover_text(tr!("Stage frame {frame} is in the image cache", frame = f + 1));
+        }
+    }
     if (ruler_resp.clicked() || ruler_resp.dragged())
         && app.onion_ui.drag.is_none()
         && let Some(p) = ruler_resp.interact_pointer_pos() {
@@ -850,7 +873,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
         // disclosure chevron and a folder glyph; masks a stencil; masked layers its inside.
         let is_folder = layer.kind == LayerKind::Folder;
         let is_skeleton_host = layer.kind == LayerKind::Normal && tl_now.bone_sublayer(layer.id).is_some();
-        let has_children = is_folder || is_skeleton_host;
+        let has_children = is_folder || is_skeleton_host || (layer.kind == LayerKind::Armature && layer.is_layer_rig() && tl_now.effector_sublayer(layer.id).is_some());
         let masked = layer.parent.is_some_and(|p| tl_now.layer(p).is_some_and(|m| m.kind == LayerKind::Mask));
         let guided = layer.parent.is_some_and(|p| tl_now.layer(p).is_some_and(|m| m.kind == LayerKind::Guide));
         let hidden = !layer.visible || tl_now.hidden_by_folder(i);
@@ -865,6 +888,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
         let (icon_x, name_x, icon) = match layer.kind {
             LayerKind::Folder => (x0 + 24.0, x0 + 37.0, if open { Icon::FolderOpen } else { Icon::Folder }),
             LayerKind::Mask => (x0 + 7.0, x0 + 20.0, Icon::Mask),
+            LayerKind::Normal if layer.editor_only => (x0 + 7.0, x0 + 20.0, Icon::Guide),
             LayerKind::Normal if masked => (x0 + 7.0, x0 + 20.0, Icon::Masked),
             LayerKind::Guide => (x0 + 7.0, x0 + 20.0, Icon::Guide),
             LayerKind::Camera => (x0 + 7.0, x0 + 20.0, Icon::Camera),
@@ -885,7 +909,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
         // The camera has no artwork to outline or onion-skin: its row has the eye (camera on or
         // off) and lock. A folder has no frames to onion-skin.
         let is_camera = layer.kind == LayerKind::Camera;
-        let supports_fx = matches!(layer.kind, LayerKind::Normal | LayerKind::Folder);
+        let supports_fx = !layer.editor_only && matches!(layer.kind, LayerKind::Normal | LayerKind::Folder);
         let rig_t_pose = layer.kind == LayerKind::Armature && layer.is_layer_rig();
         let t_pose_t = rig_t_pose.then(|| toggle(3.0));
         let motion_t = supports_fx.then(|| toggle(3.0));
@@ -955,7 +979,15 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
         // The name stops before the row's toggles, with an ellipsis when it is longer than the
         // room (#440: a long name, such as an imported sound's file name, ran under them).
         let mark_room = if has_selection { SEL_MARK + 14.0 } else { 0.0 };
-        let name_galley = elided_name(&painter, &layer.name, name_color, name_room(name_x, name_rect.right(), mark_room));
+        let inherited = app.s.editing.is_empty() && app.s.doc.scenes.get(app.s.scene).is_some_and(|scene| {
+            if scene.extension.is_none() { return false; }
+            match &scene.extension.as_ref().unwrap().source {
+                anicraft_engine::doc::SceneSource::Local { scene: source } => app.s.doc.scenes.get(*source).is_some_and(|base| base.resolved_timeline.as_ref().unwrap_or(&base.timeline).layer(layer.id).is_some()),
+                anicraft_engine::doc::SceneSource::Referenced { .. } => scene.inherited_source.as_ref().is_some_and(|base| base.layer(layer.id).is_some()),
+            }
+        });
+        let display_name = if inherited { format!("*{}", layer.name) } else { layer.name.clone() };
+        let name_galley = elided_name(&painter, &display_name, name_color, name_room(name_x, name_rect.right(), mark_room));
         let name_right = name_x + name_galley.rect.width();
         painter.galley(pos2(name_x, left.center().y - name_galley.rect.height() / 2.0), name_galley, name_color);
         if has_selection {
@@ -971,8 +1003,8 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
         }
         // The name is the row's handle too: drag it to move the layer (#407). The camera stays
         // on top.
-        let nr = ui.interact(name_rect, ui.scope_id().with(("lname", layer.id.0)), if read_only || layer.kind == LayerKind::Camera { Sense::click() } else { Sense::click_and_drag() });
-        if !read_only && nr.drag_started_by(egui::PointerButton::Primary) && layer.kind != LayerKind::Camera {
+        let nr = ui.interact(name_rect, ui.scope_id().with(("lname", layer.id.0)), if read_only || inherited || layer.kind == LayerKind::Camera { Sense::click() } else { Sense::click_and_drag() });
+        if !read_only && !inherited && nr.drag_started_by(egui::PointerButton::Primary) && layer.kind != LayerKind::Camera {
             app.tl_layer_drag = Some(layer.id);
             // A drag that starts on one of several selected layers takes them all.
             if !is_picked {
@@ -991,6 +1023,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
             LayerKind::Camera => tr!("{name} · camera layer", name = name),
             LayerKind::Armature if layer.is_layer_rig() => tr!("{name} · layer rig", name = name),
             LayerKind::Armature => tr!("{name} · legacy armature", name = name),
+            LayerKind::Normal if layer.editor_only => tr!("{name} · editor-only, excluded from rendering", name = name),
             LayerKind::Normal if masked => tr!("{name} · masked layer", name = name),
             LayerKind::Normal => tr!("{name} · layer", name = name),
         };
@@ -1014,12 +1047,18 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
                 nr.request_focus();
             }
         }
+        let is_inherited = app.s.editing.is_empty() && app.s.doc.scenes.get(app.s.scene).is_some_and(|scene|
+            scene.extension.is_some() && scene.timeline.layer(layer.id).is_none());
         for (r, id, salt, label, on) in [(eye, "layer.toggle_visible", "eye", tr!("Show {name}", name = name), layer.visible), (lock, "layer.toggle_lock", "lock", tr!("Lock {name}", name = name), layer.locked), (outl, "layer.toggle_outline", "outline", tr!("Outline {name}", name = name), layer.outline)].into_iter().take(if is_camera { 2 } else { 3 }) {
             let rr = ui.interact(r, ui.scope_id().with((salt, layer.id.0)), Sense::click());
             a11y::control(ui, &rr, Role::CheckBox, &label, Some(on));
             let rr = if salt == "outline" { rr.on_hover_text(tr!("View as outlines in the layer's colour (on the stage only)")) } else { rr };
             if rr.clicked() {
-                app.run(id, json!({"layer": layer.id.0}));
+                if is_inherited && salt == "eye" {
+                    app.run("scene.inherit_override", json!({"layer":layer.id.0,"visible":!layer.visible}));
+                } else if !is_inherited {
+                    app.run(id, json!({"layer": layer.id.0}));
+                }
             }
         }
         if let Some(rect) = t_pose_t {
@@ -1036,15 +1075,25 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
             if rr.on_hover_text(tr!("Enable / disable Motion Blur for this layer (saved in document)")).clicked() {
                 let mut settings = layer.motion_blur.clone();
                 settings.enabled = !settings.enabled;
-                app.run("layer.set_properties", json!({"layer": layer.id.0, "motion_blur": settings}));
+                if is_inherited {
+                    app.run("scene.inherit_override", json!({"layer":layer.id.0,"motion_blur":settings.enabled}));
+                } else {
+                    app.run("layer.set_properties", json!({"layer": layer.id.0, "motion_blur": settings}));
+                }
             }
         }
         if let Some(rect) = fx_t {
             let rr = ui.interact(rect, ui.scope_id().with(("layerfx", layer.id.0)), Sense::click());
             a11y::control(ui, &rr, Role::Button, &tr!("Edit FX stack on {name}", name = name), None);
-            if rr.on_hover_text(tr!("Open non-modal FX editor for this layer")).clicked() {
-                app.run("layer.select", json!({"layer": layer.id.0}));
-                crate::fx_panel::open(app);
+            if rr.on_hover_text(if is_inherited { "Toggle inherited FX; use Inherited layers for individual FX".to_string() }
+                else { tr!("Open non-modal FX editor for this layer").to_string() }).clicked() {
+                if is_inherited {
+                    let enabled = layer.fx_stack.iter().any(|fx|fx.enabled);
+                    app.run("scene.inherit_override", json!({"layer":layer.id.0,"fx":!enabled}));
+                } else {
+                    app.run("layer.select", json!({"layer": layer.id.0}));
+                    crate::fx_panel::open(app);
+                }
             }
         }
         if let Some(at) = attach_t {
@@ -1690,7 +1739,11 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
         let (pointer, down, cancel) = ui.input(|i| (i.pointer.latest_pos(), i.pointer.primary_down(), i.key_pressed(egui::Key::Escape)));
         let index_of = |id: LayerId| tl_now.layers.iter().position(|l| l.id == id);
         // One of several selected layers takes the others along (#512).
-        let moving: Vec<LayerId> = if picked.contains(&dragged) { picked.clone() } else { vec![dragged] };
+        let moving: Vec<LayerId> = if app.s.editing.is_empty() && app.s.doc.scenes[app.s.scene].extension.is_some() {
+            // In an extended scene a drag reorders one local overlay, never any
+            // imported row that happens to be selected beside it.
+            vec![dragged]
+        } else if picked.contains(&dragged) { picked.clone() } else { vec![dragged] };
         let targets: Vec<DropRow> = drop_rows
             .iter()
             .enumerate()
@@ -1708,7 +1761,12 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
             })
             .collect();
         let over = pointer.filter(|p| p.x >= body.left() && p.x < grid.left() && p.y >= ruler.top() && p.y <= body.bottom());
-        let target = over.and_then(|p| layer_drop(&targets, p.y));
+        let target = over.and_then(|p| layer_drop(&targets, p.y)).map(|target| {
+            if app.s.editing.is_empty() && app.s.doc.scenes[app.s.scene].extension.is_some() {
+                // Inherited folders are drop boundaries, never editable parents.
+                if let LayerDrop::Into(folder) = target { LayerDrop::Before(folder) } else { target }
+            } else { target }
+        });
         if cancel || index_of(dragged).is_none() {
             app.tl_layer_drag = None;
         } else if !down {
@@ -1883,7 +1941,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
             if footer_button(&mut child, Icon::Plus, tr!("New layer"), true) {
                 app.run("layer.new", json!({}));
             }
-            if footer_button(&mut child, Icon::Trash, tr!("Delete layer"), layers.len() > 1) {
+            if footer_button(&mut child, Icon::Trash, tr!("Delete layer"), layers.len() > 1 && crate::menus::can_delete_selected_layer(app)) {
                 app.request("layer.delete", json!({}));
             }
             child.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

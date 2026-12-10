@@ -355,6 +355,21 @@ pub fn unique_bytes(old: &Document, new: &Document) -> usize {
 
 /// Estimated total bytes of a document (as if nothing were shared). Used for reporting.
 pub fn document_bytes(doc: &Document) -> usize {
-    let empty = Document { stage: doc.stage, scenes: Vec::new(), library: Vec::new(), native_objects: Default::default(), native_routing: Default::default(), resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), references: Default::default(), sequence: Default::default(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Default::default(), document_class: String::new(), user_metadata: serde_json::Value::Null, publish: Default::default(), aids: doc.aids.clone(), swatches: doc.swatches.clone(), eases: doc.eases.clone(), data: Default::default(), next_id: doc.next_id };
+    let empty = Document { stage: doc.stage, scenes: Vec::new(), library: Vec::new(), native_objects: Default::default(), native_routing: Default::default(), resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), resolved_scene_sources: Vec::new(), resolved_native_objects: Vec::new(), references: Default::default(), sequence: Default::default(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Default::default(), document_class: String::new(), user_metadata: serde_json::Value::Null, publish: Default::default(), aids: doc.aids.clone(), swatches: doc.swatches.clone(), eases: doc.eases.clone(), data: Default::default(), next_id: doc.next_id };
     unique_bytes(doc, &empty)
+}
+
+
+#[cfg(test)]
+mod resolved_scene_history_tests {
+    use super::document_bytes;
+    use anicraft_doc::Document;
+
+    #[test]
+    fn memory_estimator_accepts_transient_resolved_scene_fields() {
+        let doc = Document::default();
+        assert!(doc.resolved_scene_sources.is_empty());
+        assert!(doc.resolved_native_objects.is_empty());
+        assert!(document_bytes(&doc) > 0);
+    }
 }

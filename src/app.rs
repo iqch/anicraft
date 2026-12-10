@@ -346,6 +346,8 @@ pub enum Drag {
     JointPose { layer: anicraft_engine::doc::LayerId, joint: anicraft_engine::doc::ElementId, offset: egui::Vec2 },
     /// Rotate a LayerRig bone by dragging its body, without moving the starting joint.
     BoneRotate { bone: anicraft_engine::doc::BoneId, pivot: egui::Pos2, last: egui::Pos2 },
+    /// Drag the selected joint's rotation handle, in pose or T-pose mode.
+    JointRotate { layer: anicraft_engine::doc::LayerId, joint: anicraft_engine::doc::ElementId, pivot: egui::Pos2, last: egui::Pos2 },
     /// Moving a whole armature by its root, from stage point `last` last frame.
     ArmatureMove { layer: anicraft_engine::doc::LayerId, last: egui::Pos2 },
     /// Asset Warp (ADR 0079): pin `pin` of `element` follows the pointer.
@@ -801,9 +803,11 @@ pub struct App {
     fonts_rx: Option<std::sync::mpsc::Receiver<prefs::SystemFonts>>,
     /// Re-check which glyphs the active fonts have (after fonts change).
     glyph_check: bool,
-    /// A copy or cut ran: the system clipboard gets a note at the end of the frame, so the next
-    /// Ctrl/⌘+V reaches the app (egui-winit sends a paste only when the clipboard holds text).
+    /// A successful Stage/Timeline Copy or Cut publishes its actual content to
+    /// the OS clipboard at frame end. `owned_clipboard_text` also detects when
+    /// another application has replaced our last copy.
     copied: bool,
+    owned_clipboard_text: Option<String>,
     /// Paste looks at the system clipboard for a picture from another app (#263). Off in
     /// screenshot runs and tests, which must not depend on what this computer last copied.
     system_clipboard: bool,
@@ -879,11 +883,19 @@ const SYSTEM_LOOK_EVERY: f64 = 4.0;
 /// How finished this version is, shown next to the version number (docs/release.md). English:
 /// translated where the interface shows it (`--version` prints it as is).
 pub const RELEASE_STAGE: &str = tr_noop!("early alpha");
-/// Internal revision, displayed only when explicitly enabled.
-pub const SOURCE_REVISION: &str = "AC-R168";
+/// Internal source revision, stamped by build.rs from the root REVISION file.
+/// This is independent of the application version and the compositor runtime revision.
+pub const SOURCE_REVISION: &str = env!("ANICRAFT_SOURCE_REVISION");
 pub fn displayed_revision() -> Option<&'static str> {
     static SHOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    (*SHOW.get_or_init(|| std::env::var("ANICRAFT_REVISION").is_ok_and(|value| value.trim().eq_ignore_ascii_case("ON")))).then_some(SOURCE_REVISION)
+    let show = SHOW.get_or_init(|| {
+        // The modern flag wins when both are set. Keep the original flag as a
+        // compatibility fallback for already deployed Windows build scripts.
+        std::env::var("ANICRAFT_SHOW_REVISION")
+            .or_else(|_| std::env::var("ANICRAFT_REVISION"))
+            .is_ok_and(|value| value.trim().eq_ignore_ascii_case("ON"))
+    });
+    (*show).then_some(SOURCE_REVISION)
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub const CRAFT_COMPOSITOR_REVISION: &str = composecraft_runtime::SOURCE_REVISION;
@@ -1154,6 +1166,7 @@ impl App {
             fonts_rx: None,
             glyph_check: true,
             copied: false,
+            owned_clipboard_text: None,
             system_clipboard: !shot_mode && !platform::WEB,
             swallowed_paste: platform::SwallowedPaste::default(),
             last_revision: 0,
@@ -1291,7 +1304,12 @@ impl App {
                     crate::bone_tool::invalidate_binding_preview();
                 }
                 if matches!(id, "edit.copy" | "edit.cut" | "timeline.copy_frames" | "timeline.cut_frames" | "frames.copy" | "frames.cut") {
-                    self.copied = true;
+                    let frames = matches!(id, "timeline.copy_frames" | "timeline.cut_frames");
+                    self.owned_clipboard_text = self.s.system_clipboard_text(frames);
+                    self.copied = self.owned_clipboard_text.is_some();
+                    if self.owned_clipboard_text.is_none() {
+                        self.status_err(tr!("Could not publish copied artwork to the system clipboard."));
+                    }
                 }
                 if matches!(id, "edit.paste" | "edit.paste_in_place" | "edit.duplicate") {
                     let key = if id == "edit.duplicate" { "native_created" } else { "native_pasted" };
@@ -4066,6 +4084,16 @@ impl App {
     /// Invokes a command from a menu, shortcut, palette or context menu, asking for a path or
     /// name first when it needs one.
     pub fn invoke(&mut self, id: &'static str) {
+        // A frame copy made by another AniCraft process must be imported before
+        // routing the shared Edit > Paste shortcut to Paste Frames.
+        if id == "edit.paste" && self.timeline_focus && self.system_clipboard
+            && let Some(text) = platform::clipboard_text()
+            && self.owned_clipboard_text.as_deref() != Some(text.as_str())
+            && Session::is_system_clipboard_text(&text)
+            && self.s.import_system_clipboard_text(&text) == Some("frames")
+        {
+            self.owned_clipboard_text = Some(text);
+        }
         // Ctrl+X/C/V act on frames when the timeline was used last and has frames to act on
         // (Animate's Ctrl+Alt+X/C/V work anywhere).
         let id: &'static str = match id {
@@ -4219,6 +4247,20 @@ impl App {
         // when it is the newest thing copied (#263).
         if matches!(id, "edit.paste" | "edit.paste_in_place") && self.paste_from_system() {
             return;
+        }
+        if id == "timeline.paste_frames" && self.system_clipboard {
+            if let Some(text) = platform::clipboard_text()
+                && self.owned_clipboard_text.as_deref() != Some(text.as_str())
+            {
+                if Session::is_system_clipboard_text(&text)
+                    && self.s.import_system_clipboard_text(&text) == Some("frames")
+                {
+                    self.owned_clipboard_text = Some(text);
+                } else {
+                    self.status_err(tr!("The clipboard does not contain AniCraft frames."));
+                    return;
+                }
+            }
         }
         // Pasted raw artwork floats, selected, until it is deselected (as in Animate), so it
         // can be dragged off what it landed on before the two join (#391).
@@ -4379,20 +4421,33 @@ impl App {
     }
 
     /// The stage point at the centre of the visible canvas.
-    /// Pastes the system clipboard's picture, when it is newer than what AniCraft copied.
-    /// AniCraft's own Copy leaves a note as text on the system clipboard, so while that note is
-    /// still there the artwork copied here is the newest thing.
+    /// The OS clipboard is authoritative when it differs from the most recent
+    /// AniCraft copy. Import another AniCraft instance's JSON; accept external
+    /// images; never paste stale internal artwork over newly copied plain text.
+    /// Returns `true` only when the paste was handled or refused here.
     fn paste_from_system(&mut self) -> bool {
-        if !self.system_clipboard {
-            return false;
+        if !self.system_clipboard { return false; }
+        let system = platform::clipboard_text();
+        if let Some(text) = system.as_deref() {
+            if self.owned_clipboard_text.as_deref() == Some(text) { return false; }
+            if Session::is_system_clipboard_text(text) {
+                if self.s.import_system_clipboard_text(text) == Some("artwork") {
+                    self.owned_clipboard_text = Some(text.to_owned());
+                    return false;
+                }
+                self.status_err(tr!("The clipboard does not contain usable AniCraft artwork."));
+                return true;
+            }
         }
-        let own = !self.s.clipboard.is_empty() && platform::clipboard_text().is_some_and(|t| t == tr!("Copied from AniCraft"));
-        if own {
-            return false;
+        if let Some(image) = platform::clipboard_image() {
+            self.paste_image(&image);
+            return true;
         }
-        let Some(image) = platform::clipboard_image() else { return false };
-        self.paste_image(&image);
-        true
+        if system.is_some() {
+            self.status_err(tr!("The clipboard contains text, not artwork. Use the Text tool to paste it."));
+            return true;
+        }
+        false
     }
 
     /// Places `image` in the middle of the view as a bitmap, in the Library too (as an image
@@ -5497,11 +5552,12 @@ impl App {
         crate::brushtool::sync(self, pointer_down);
         // A browser asks before leaving a page with unsaved work (its close guard).
         platform::set_unsaved(crate::tabs::any_dirty(self));
-        // Copied artwork or frames: the system clipboard says so, as any copy replaces what it
-        // held, and so the next Ctrl/⌘+V comes through (issue #197). A browser sends that key
-        // press whatever its clipboard holds.
-        if std::mem::take(&mut self.copied) && !platform::WEB {
-            ctx.copy_text(tr!("Copied from AniCraft").to_string());
+        // Publish the *actual* copied artwork/frames, not a fixed placeholder.
+        // A separate Ctrl+C in a focused text editor keeps egui's own clipboard.
+        if std::mem::take(&mut self.copied) && !platform::WEB
+            && let Some(text) = &self.owned_clipboard_text
+        {
+            ctx.copy_text(text.clone());
         }
 
         // An edit late in this frame (after the stage drew) must be shown without waiting for
@@ -5645,7 +5701,7 @@ mod clipboard_key_tests {
         // reaches the app even when the clipboard held no text before.
         let copied = frame(&ctx, &mut app, input(ctrl(), vec![Event::Copy]));
         assert!(!app.s.clipboard.is_empty(), "Ctrl+C copied the selection");
-        assert!(copied.iter().any(|t| !t.is_empty()), "the system clipboard holds text: {copied:?}");
+        assert!(copied.iter().any(|t| t.starts_with("AniCraft clipboard v1\n") && t.contains("Artwork")), "the system clipboard holds actual artwork, not a fixed marker: {copied:?}");
         assert_eq!(elements(&app), before, "copying changes nothing");
         // Ctrl+V pastes a copy (whatever text the system clipboard holds).
         let steps = app.s.history().undo_len();
@@ -5660,6 +5716,21 @@ mod clipboard_key_tests {
         let now = elements(&app);
         frame(&ctx, &mut app, input(ctrl(), vec![Event::Cut]));
         assert!(elements(&app) < now, "Ctrl+X cut the selection");
+    }
+
+    #[test]
+    fn successive_copies_publish_different_system_clipboard_payloads() {
+        let ctx = egui::Context::default();
+        let mut app = App::with_context(&ctx, anicraft_engine::Session::default(), Some(std::path::PathBuf::from("unused.png")));
+        app.run("draw.rect", serde_json::json!({"x":5,"y":5,"w":20,"h":25,"object":true}));
+        app.run("edit.copy", serde_json::json!({}));
+        let first = app.owned_clipboard_text.clone().expect("first selection copied");
+        assert!(first.contains("Artwork"));
+        app.run("draw.rect", serde_json::json!({"x":130,"y":140,"w":31,"h":37,"object":true}));
+        app.run("edit.copy", serde_json::json!({}));
+        let second = app.owned_clipboard_text.clone().expect("second selection copied");
+        assert_ne!(first, second, "copying new artwork must replace the OS clipboard payload");
+        assert!(app.copied, "an actual clipboard write is pending for this frame");
     }
 
     #[test]

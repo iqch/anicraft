@@ -301,6 +301,26 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                             }).response.set_name(tr!("Layer type"));
                     }
                 });
+                if let Some(saved_opacity) = app.s.timeline().layer(d.layer).and_then(|l| l.bone_data()).map(|a| a.display_opacity * 100.0) {
+                    let mut opacity = saved_opacity;
+                    form_row(ui, FORM_LABEL_DIALOG, tr!("Skeleton opacity"), |ui| {
+                        ui.add(egui::Slider::new(&mut opacity, 0.0..=100.0).suffix(" %")).named(tr!("Skeleton overlay opacity"))
+                            .on_hover_text(tr!("Controls only the on-stage bone and spring guides, not the rendered artwork or animation"));
+                    });
+                    if (opacity - saved_opacity).abs() > f32::EPSILON {
+                        app.run("bone.set_display_opacity", json!({"layer":d.layer.0,"opacity":opacity}));
+                    }
+                }
+                if let Some(saved_width) = app.s.timeline().layer(d.layer).and_then(|l| l.bone_data()).map(|a| a.display_width * 100.0) {
+                    let mut width = saved_width;
+                    form_row(ui, FORM_LABEL_DIALOG, tr!("Bone width"), |ui| {
+                        ui.add(egui::Slider::new(&mut width, 50.0..=300.0).suffix(" %")).named(tr!("Skeleton bone overlay width"))
+                            .on_hover_text(tr!("Scales only the drawn bone thickness; hit testing follows the displayed width. Does not change joints, skinning, or animation"));
+                    });
+                    if (width - saved_width).abs() > f32::EPSILON {
+                        app.run("bone.set_display_width", json!({"layer":d.layer.0,"width":width}));
+                    }
+                }
                 if let Some((saved_method, saved_iterations, saved_width)) = app.s.timeline().layer(d.layer).and_then(|l| l.bone_data()).filter(|a| a.is_layer_rig()).map(|a| (a.skinning_method, a.harmonic_iterations, a.harmonic_open_width)) {
                     // This UI belongs to the Armature child layer, not to a bone or joint.
                     let mut method = saved_method;

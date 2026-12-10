@@ -42,6 +42,7 @@ pub struct SourceRaster {
     layer_bounds: [u32; 4],
     content_bounds: [u32; 4],
     context: Value,
+    authored_context: Value,
     native_curves: Vec<craft_nurbs::CurveFile>,
 }
 
@@ -55,6 +56,7 @@ impl SourceRaster {
             "layer_bounds": self.layer_bounds,
             "content_bounds": self.content_bounds,
             "context": self.context,
+            "context_selectors": self.authored_context,
             "native_curve_count": self.native_curves.len(),
         }).to_string()
     }
@@ -122,7 +124,11 @@ fn editor_executable() -> Result<PathBuf, String> {
 fn source_document(doc: &anicraft_engine::doc::Document, scene: usize, layer: u64, instance: u64) -> Result<anicraft_engine::doc::Document, String> {
     if scene >= doc.scenes.len() { return Err(tr!("source scene no longer exists").into()); }
     let mut source = doc.clone();
-    let timeline = source.timeline_mut(scene);
+    // An extended or referenced scene renders its resolved timeline, not the
+    // authored one returned by timeline_mut(). Filtering the authored layers
+    // alone left *all* inherited art visible in the external FX source.
+    let scene_state = Arc::make_mut(&mut source.scenes[scene]);
+    let timeline = scene_state.resolved_timeline.as_mut().unwrap_or(&mut scene_state.timeline);
     let target = timeline.layer_mut(anicraft_engine::doc::LayerId(layer)).ok_or(tr!("source layer no longer exists"))?;
     let fx_position = target.fx_stack.iter().position(|effect| effect.instance_id == instance && effect.package == anicraft_engine::doc::COMPOSECRAFT_FX_PACKAGE).ok_or(tr!("source FX no longer exists"))?;
     target.fx_stack.truncate(fx_position);
@@ -178,10 +184,11 @@ pub fn source_raster(doc: &anicraft_engine::doc::Document, scene: usize, local_f
     let png = image.encode_png().map_err(|error| tr!("source PNG encoding: {error}", error = error))?;
     let float_raster = composecraft_runtime::encode_float_raster(image.width, image.height, i32::try_from(absolute_frame).unwrap_or(i32::MAX).saturating_add(1), &image.data)?;
     let (_, local) = source.locate(absolute_frame);
-    let context = composecraft_runtime::ContextNode::from_json(i32::try_from(local).unwrap_or(i32::MAX).saturating_add(1), f64::from(local) + 1.0, &fields)?;
+    let evaluated = anicraft_engine::doc::geometry_context::resolve_composecraft_geometry_context_for_scene(doc, scene, anicraft_engine::doc::LayerId(layer), local, &fields)?;
+    let context = composecraft_runtime::ContextNode::from_json(i32::try_from(local).unwrap_or(i32::MAX).saturating_add(1), f64::from(local) + 1.0, &evaluated)?;
     let context = serde_json::to_value(context.parameters()).map_err(|error| error.to_string())?;
-    let native_curves = doc.fx_curve_files(anicraft_engine::doc::LayerId(layer), instance, local_frame as f32 + 1.0)?;
-    Ok(SourceRaster { native_curves, png, float_raster, canvas: [image.width, image.height], layer_bounds: [0, 0, image.width, image.height], content_bounds, context })
+    let native_curves = anicraft_engine::doc::geometry_context::composecraft_curve_files(doc, anicraft_engine::doc::LayerId(layer), instance, local_frame as f32 + 1.0, &fields)?;
+    Ok(SourceRaster { native_curves, png, float_raster, canvas: [image.width, image.height], layer_bounds: [0, 0, image.width, image.height], content_bounds, context, authored_context: fields })
 }
 
 impl Editors {
@@ -197,9 +204,7 @@ impl Editors {
             }
         }
         self.active.remove(&key);
-        let mut fields = raster.context.as_object().cloned().unwrap_or_default();
-        fields.remove("frame"); fields.remove("time");
-        let fields = Value::Object(fields);
+        let fields = raster.authored_context.clone();
         anicraft_engine::doc::validate_composecraft_context(&fields)?;
         composecraft_runtime::validate_script(&script)?;
         if let Some(graph) = script.get_mut("graph").and_then(Value::as_object_mut) { graph.insert("context_fields".into(),fields.clone()); }
@@ -489,6 +494,39 @@ mod tests {
         assert_eq!(document, original, "the original document must not be modified");
         assert_eq!(document.timeline(0).layer(target_id).expect("original target").fx_stack.len(), 2);
         assert!(document.timeline(0).layer(other_id).expect("original unrelated layer").visible);
+    }
+
+    #[test]
+    fn inherited_empty_fx_layer_does_not_pull_unrelated_resolved_layers() {
+        use anicraft_engine::doc::{Layer, LayerFx, LayerId, Timeline, COMPOSECRAFT_FX_PACKAGE};
+        let mut document = anicraft_engine::doc::Document::default();
+        document.stage.width = 8;
+        document.stage.height = 4;
+        let inherited_id = LayerId(document.alloc_id());
+        let unrelated_id = LayerId(document.alloc_id());
+        let mut inherited = Layer::new(inherited_id, "Layer 4");
+        inherited.fx_stack.push(LayerFx { instance_id: 77, package: COMPOSECRAFT_FX_PACKAGE.into(), enabled: true, parameters: Default::default() });
+        let mut unrelated = Layer::new(unrelated_id, "OBJ");
+        unrelated.keyframe_mut(0).unwrap().elements.push(Arc::new(anicraft_engine::doc::Element {
+            id: anicraft_engine::doc::ElementId(document.alloc_id()), name: "visible elsewhere".into(),
+            transform: anicraft_geom::Affine::IDENTITY, color: anicraft_engine::doc::ColorEffect::default(),
+            kind: anicraft_engine::doc::ElementKind::Shape(anicraft_engine::doc::Shape::filled(
+                anicraft_geom::Path::rect(0.0, 0.0, 8.0, 4.0),
+                anicraft_engine::doc::Paint::Solid(anicraft_engine::doc::Rgba::new(1.0, 0.0, 0.0, 1.0)),
+            )),
+        }));
+        // The inherited effect does not exist in the authored timeline.
+        Arc::make_mut(&mut document.scenes[0]).resolved_timeline = Some(Timeline { layers: vec![Arc::new(inherited), Arc::new(unrelated)] });
+        let original = document.clone();
+        let isolated = source_document(&document, 0, inherited_id.0, 77).expect("resolved source layer");
+        assert!(!isolated.timeline(0).layer(unrelated_id).unwrap().visible);
+        assert!(isolated.timeline(0).layer(inherited_id).unwrap().fx_stack.is_empty());
+        assert!(document.timeline(0).layer(unrelated_id).unwrap().visible);
+        assert_eq!(document, original, "source isolation must not edit the document");
+        let whole_scene = anicraft_render::render_frame_with_background(&document, 0, 1.0, None).unwrap();
+        assert!(whole_scene.data.iter().any(|pixel| pixel[3] > 0.0), "other visible layer has artwork");
+        let raster = source_raster(&document, 0, 0, inherited_id.0, 77).expect("empty inherited layer raster");
+        assert_eq!(raster.content_bounds, [0, 0, 0, 0], "the FX must not receive the whole scene");
     }
 
     #[test]

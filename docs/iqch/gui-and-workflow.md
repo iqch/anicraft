@@ -1,6 +1,6 @@
 # Desktop GUI and workflow refinements
 
-> **Last updated:** 2026-11-30 (R76 source). **Status:** Fork-specific additions layered on top of upstream AniCraft 0.3.0.
+> **Document reviewed:** 2026-12-08 (AC-R173 source label). **Status:** Fork-specific additions layered on top of upstream AniCraft 0.3.0; some workflow details describe earlier development stages.
 
 This page groups smaller workflow changes that are important for integration but do not justify changing upstream feature design documents. Larger topics have dedicated pages.
 
@@ -49,12 +49,12 @@ The Layer Properties dialog includes distinct **Before first frame** / **After l
 
 ## Build-time and release workflow
 
-The local Windows Release process (`scripts/build/build.cmd`) builds desktop with the `python` feature and eight jobs, stamps the executable build time, and stages Python runtime files/scripts alongside the executable. The working fork was merged from a tested integration branch into the dated `stable_16112026` checkpoint and then into `main`.
+The locally maintained Windows Release process (`scripts/build/build.cmd`) is described as building the Python-enabled desktop, stamping build time and staging runtime files. Its exact job count and script behavior must be checked against the local script: it is **not included** in the supplied R172 source snapshot. The working fork was merged from a tested integration branch into the dated `stable_16112026` checkpoint and then into `main`.
 
 - `target/_cargo_cache`: permanent Cargo target; `target/_cargo_build`: staged publication; `target/release`: published executable(s) and runtime files. Compilation does not remove the currently published application. A successful publication removes staging; if a file is busy or replacement fails, the staged build remains for retry and the transaction attempts rollback.
 - `build.cmd publish` retries an already staged update without rebuilding. A normal invocation also attempts any pending publication first. `build.cmd resume` skips dependency update and clean and uses `--locked`; use it only when the lock already matches the intended sources. A normal build updates shared library dependencies and cleans local release crates, retaining the dependency cache.
 - Reports go to `scripts/build/reports`. The desktop build does not update the CLI; use the separate CLI command in [verification.md](verification.md).
-- `ANICRAFT_SHOW_REVISION=ON` shows the internal revision in the start page/title/About; `ANICRAFT_REVISION` is obsolete. The current source label is AC-R76; a documentation-only change does not change the binary label.
+- `ANICRAFT_SHOW_REVISION=ON` shows the internal source revision in the start page, title and About; `ANICRAFT_REVISION=ON` remains a compatibility alias for older local launch scripts. When both variables are set, `ANICRAFT_SHOW_REVISION` takes precedence. The source revision is built from root [`REVISION`](../../REVISION) by `build.rs`; update that file for **every new AniCraft delta**, including non-Rust revisions. The current source label is **AC-R176**; it does not certify a successful build or a tested executable. The embedded Craft-Compositor revision is reported separately from its compiled runtime.
 
 For agent automation, see [agent-object-api.md](agent-object-api.md).
 

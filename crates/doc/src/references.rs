@@ -66,6 +66,13 @@ pub struct References {
     /// Host-only motion blur switches for externally referenced layers; source is unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scene_motion_blur: Vec<SceneLayerMotionBlur>,
+    /// Host-only FX gates and per-instance switches. Omitted layer = whole scene;
+    /// omitted instance = whole layer. Source stacks and parameters stay untouched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scene_fx: Vec<SceneFxOverride>,
+    /// Master Motion Blur bypass for a referenced scene; layer settings remain intact.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scene_blur: Vec<SceneBlurOverride>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +89,58 @@ pub struct SceneLayerMotionBlur {
     pub scene: String,
     pub layer: crate::LayerId,
     pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneFxOverride {
+    pub namespace: String,
+    pub scene: String,
+    /// None targets the entire referenced scene.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<crate::LayerId>,
+    /// None targets the complete layer FX stack (or all stacks for scene scope).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance: Option<u64>,
+    pub enabled: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SceneBlurOverride {
+    pub namespace: String,
+    pub scene: String,
+    pub enabled: bool,
+}
+
+/// The scene/layer switches are *gates*: unmuting does not enable FX intentionally
+/// disabled in the source. An individual instance switch may override source state,
+/// but it remains subject to the enclosing layer/scene gates.
+pub fn apply_scene_fx(timeline: &mut crate::Timeline, overrides: &[SceneFxOverride], namespace: &str, scene: &str) {
+    let scoped: Vec<&SceneFxOverride> = overrides.iter().filter(|entry| entry.namespace == namespace && entry.scene == scene).collect();
+    let scene_gate = scoped.iter().find(|entry| entry.layer.is_none()).is_none_or(|entry| entry.enabled);
+    for layer in &mut timeline.layers {
+        let gate = scene_gate && scoped.iter().find(|entry| entry.layer == Some(layer.id) && entry.instance.is_none()).is_none_or(|entry| entry.enabled);
+        let layer = std::sync::Arc::make_mut(layer);
+        for fx in &mut layer.fx_stack {
+            let source = fx.enabled;
+            let enabled = scoped.iter().find(|entry| entry.layer == Some(layer.id) && entry.instance == Some(fx.instance_id)).map_or(source, |entry| entry.enabled);
+            fx.enabled = enabled && gate;
+        }
+    }
+}
+
+pub fn apply_scene_blur(timeline: &mut crate::Timeline, overrides: &[SceneBlurOverride], namespace: &str, scene: &str) {
+    if overrides.iter().any(|entry| entry.namespace == namespace && entry.scene == scene && !entry.enabled) {
+        for layer in &mut timeline.layers { std::sync::Arc::make_mut(layer).motion_blur.enabled = false; }
+    }
+}
+
+/// Apply all host-only instructions in a predictable order. Layer/instance switches
+/// precede the master gates; no copy is written back to the referenced file.
+pub fn apply_scene_overrides(timeline: &mut crate::Timeline, refs: &References, namespace: &str, scene: &str) {
+    apply_scene_visibility(timeline, &refs.scene_visibility, namespace, scene);
+    apply_scene_motion_blur(timeline, &refs.scene_motion_blur, namespace, scene);
+    apply_scene_fx(timeline, &refs.scene_fx, namespace, scene);
+    apply_scene_blur(timeline, &refs.scene_blur, namespace, scene);
 }
 
 /// Apply host-level switches to a transient copy, never the referenced source file.
@@ -171,6 +230,22 @@ impl References {
             if item.scene.is_empty() || item.scene.len() > 256 || item.layer.0 == 0
                 || !blur_keys.insert((item.namespace.as_str(), item.scene.as_str(), item.layer)) {
                 return Err("invalid or duplicated scene motion blur override".into());
+            }
+        }
+        let mut fx_keys = BTreeSet::new();
+        for item in &self.scene_fx {
+            validate_namespace(&item.namespace)?;
+            if item.scene.is_empty() || item.scene.len() > 256 || item.layer.is_some_and(|id| id.0 == 0)
+                || item.instance.is_some_and(|id| id == 0 || item.layer.is_none())
+                || !fx_keys.insert((item.namespace.as_str(), item.scene.as_str(), item.layer, item.instance)) {
+                return Err("invalid or duplicate referenced FX override".into());
+            }
+        }
+        let mut scene_blur_keys = BTreeSet::new();
+        for item in &self.scene_blur {
+            validate_namespace(&item.namespace)?;
+            if item.scene.is_empty() || item.scene.len() > 256 || !scene_blur_keys.insert((item.namespace.as_str(), item.scene.as_str())) {
+                return Err("invalid or duplicate referenced scene blur override".into());
             }
         }
         let mut ids = BTreeSet::new();
@@ -385,11 +460,11 @@ mod tests {
     #[test]
     fn namespaces_are_independent() {
         let r = FileReference { namespace: "characters".into(), path: "assets/characters.anicraft".into(), enabled: true, symbols: Vec::new(), scenes: Vec::new(), folders: Vec::new(), symbol_entries: Vec::new(), refresh_revision: 0 };
-        let refs = References { symbol_libraries: vec![r.clone()], scenes: vec![r], scene_visibility: Vec::new(), scene_motion_blur: Vec::new(), linked_symbols: Vec::new() };
+        let refs = References { symbol_libraries: vec![r.clone()], scenes: vec![r], scene_visibility: Vec::new(), scene_motion_blur: Vec::new(), scene_fx: Vec::new(), scene_blur: Vec::new(), linked_symbols: Vec::new() };
         assert!(refs.check().is_ok());
         assert!(validate_namespace("shots::intro").is_ok());
         assert!(validate_namespace("bad/name").is_err());
-        assert!(References { symbol_libraries: refs.symbol_libraries.clone(), scenes: vec![refs.scenes[0].clone(), refs.scenes[0].clone()], scene_visibility: Vec::new(), scene_motion_blur: Vec::new(), linked_symbols: Vec::new() }.check().is_err());
+        assert!(References { symbol_libraries: refs.symbol_libraries.clone(), scenes: vec![refs.scenes[0].clone(), refs.scenes[0].clone()], scene_visibility: Vec::new(), scene_motion_blur: Vec::new(), scene_fx: Vec::new(), scene_blur: Vec::new(), linked_symbols: Vec::new() }.check().is_err());
     }
 
     #[test]
@@ -467,5 +542,83 @@ mod visibility_application_tests {
         apply_scene_visibility(&mut selected, &[item], "shots", "Scene 1");
         assert!(!selected.layers[0].visible);
         assert!(original.layers[0].visible, "source document may never be changed");
+    }
+}
+
+#[cfg(test)]
+mod host_scene_override_tests {
+    use super::*;
+    use crate::LayerFx;
+
+    #[test]
+    fn inherited_visibility_and_fx_are_restored_from_source_on_refresh() {
+        let source = crate::sample::demo();
+        let mut timeline = source.timeline(0).clone();
+        let layer_id = timeline.layers[0].id;
+        std::sync::Arc::make_mut(&mut timeline.layers[0]).fx_stack = vec![
+            LayerFx { instance_id: 1, package: "anicraft.builtin.tint".into(), enabled: true, parameters: Default::default() },
+            LayerFx { instance_id: 2, package: crate::COMPOSECRAFT_FX_PACKAGE.into(), enabled: true, parameters: Default::default() },
+        ];
+        let source_timeline = timeline.clone();
+        let mut refs = References::default();
+        refs.scene_visibility.push(SceneLayerVisibility { namespace: "shots".into(), scene: "Take".into(), layer: layer_id, visible: false });
+        refs.scene_fx.push(SceneFxOverride { namespace: "shots".into(), scene: "Take".into(), layer: None, instance: None, enabled: false });
+        refs.scene_motion_blur.push(SceneLayerMotionBlur { namespace: "shots".into(), scene: "Take".into(), layer: layer_id, enabled: true });
+        refs.scene_blur.push(SceneBlurOverride { namespace: "shots".into(), scene: "Take".into(), enabled: false });
+        assert!(refs.check().is_ok());
+        apply_scene_overrides(&mut timeline, &refs, "shots", "Take");
+        assert!(!timeline.layers[0].visible);
+        assert!(timeline.layers[0].fx_stack.iter().all(|fx| !fx.enabled));
+        assert!(!timeline.layers[0].motion_blur.enabled);
+        assert!(source_timeline.layers[0].visible);
+        assert!(source_timeline.layers[0].fx_stack.iter().all(|fx| fx.enabled));
+        assert!(!timeline.layers[0].motion_blur.enabled);
+        // The caller applies host instructions to a fresh source clone after a toggle.
+        refs.scene_visibility[0].visible = true;
+        refs.scene_fx[0].enabled = true;
+        refs.scene_blur[0].enabled = true;
+        let mut restored = source_timeline.clone();
+        apply_scene_overrides(&mut restored, &refs, "shots", "Take");
+        assert!(restored.layers[0].visible);
+        assert!(restored.layers[0].fx_stack.iter().all(|fx| fx.enabled));
+        assert!(restored.layers[0].motion_blur.enabled);
+    }
+
+    #[test]
+    fn individual_fx_and_layer_gate_do_not_leak_between_namespaces() {
+        let source = crate::sample::demo();
+        let mut timeline = source.timeline(0).clone();
+        let id = timeline.layers[0].id;
+        std::sync::Arc::make_mut(&mut timeline.layers[0]).fx_stack = vec![
+            LayerFx { instance_id: 17, package: "anicraft.builtin.tint".into(), enabled: true, parameters: Default::default() },
+            LayerFx { instance_id: 23, package: crate::COMPOSECRAFT_FX_PACKAGE.into(), enabled: true, parameters: Default::default() },
+        ];
+        let original = timeline.clone();
+        let mut refs = References::default();
+        refs.scene_fx.push(SceneFxOverride { namespace: "shots".into(), scene: "Take".into(), layer: Some(id), instance: Some(23), enabled: false });
+        apply_scene_overrides(&mut timeline, &refs, "shots", "Take");
+        assert!(timeline.layers[0].fx_stack[0].enabled);
+        assert!(!timeline.layers[0].fx_stack[1].enabled);
+        let mut untouched = original.clone();
+        apply_scene_overrides(&mut untouched, &refs, "another", "Take");
+        assert!(untouched.layers[0].fx_stack.iter().all(|fx| fx.enabled));
+        refs.scene_fx.push(SceneFxOverride { namespace: "shots".into(), scene: "Take".into(), layer: Some(id), instance: None, enabled: false });
+        let mut layer_muted = original.clone();
+        apply_scene_overrides(&mut layer_muted, &refs, "shots", "Take");
+        assert!(layer_muted.layers[0].fx_stack.iter().all(|fx| !fx.enabled));
+    }
+
+    #[test]
+    fn fx_and_layer_visibility_in_host_document_round_trip_without_source_edit() {
+        let mut refs = References::default();
+        refs.scene_visibility.push(SceneLayerVisibility { namespace: "shots".into(), scene: "Take".into(), layer: crate::LayerId(3), visible: false });
+        refs.scene_fx.push(SceneFxOverride { namespace: "shots".into(), scene: "Take".into(), layer: Some(crate::LayerId(3)), instance: Some(5), enabled: false });
+        refs.scene_blur.push(SceneBlurOverride { namespace: "shots".into(), scene: "Take".into(), enabled: false });
+        assert!(refs.check().is_ok());
+        let payload = serde_json::to_string(&refs).unwrap();
+        assert_eq!(serde_json::from_str::<References>(&payload).unwrap(), refs);
+        let legacy: References = serde_json::from_str(r#"{"scene_visibility": []}"#).unwrap();
+        assert!(legacy.scene_fx.is_empty());
+        assert!(legacy.scene_blur.is_empty());
     }
 }

@@ -16,6 +16,8 @@ pub fn specs() -> Vec<CommandSpec> {
         c("reference.scene_catalog", "List Referenced Scenes", "{namespace} → scenes and frame counts", false, catalog_scenes),
         c("reference.scene_visibility", "Referenced Scene Layer Visibility", "{namespace,scene,layer,visible}; host override applied to every linked use of scene", true, scene_visibility),
         c("reference.scene_motion_blur", "Referenced Scene Layer Motion Blur", "{namespace,scene,layer,enabled}; host override applied to linked MovieClips and render", true, scene_motion_blur),
+        c("reference.scene_fx", "Referenced Scene FX Switch", "{namespace,scene,layer?,instance?,enabled}; scene/layer gate or FX instance override in host document", true, scene_fx),
+        c("reference.scene_blur", "Referenced Scene Motion Blur Master", "{namespace,scene,enabled}; host-only scene-wide Motion Blur gate", true, scene_blur),
         c("reference.scene_place", "Place Referenced Scene MovieClip", "{namespace,scene,x?,y?}; linked MovieClip on active local keyframe", true, place_scene_movieclip),
         c("reference.refresh", "Refresh All References", "{} → warnings; updates source catalogs (undoable when changed)", true, refresh),
         c("reference.set_enabled", "Enable or Disable Reference", "{kind,namespace,enabled}; preserves the link and source catalogue", true, set_enabled),
@@ -122,6 +124,12 @@ fn update_reference(s: &mut Session, p: &Value) -> Result<Value> {
                 if item.namespace == old { item.namespace = new.clone(); }
             }
             for item in &mut s.doc.references.scene_motion_blur {
+                if item.namespace == old { item.namespace = new.clone(); }
+            }
+            for item in &mut s.doc.references.scene_fx {
+                if item.namespace == old { item.namespace = new.clone(); }
+            }
+            for item in &mut s.doc.references.scene_blur {
                 if item.namespace == old { item.namespace = new.clone(); }
             }
         }
@@ -312,6 +320,18 @@ fn rename_reference(s: &mut Session, p: &Value) -> Result<Value> {
                 if *namespace == old { *namespace = new.clone(); }
             }
         }
+        for item in &mut s.doc.references.scene_visibility {
+            if item.namespace == old { item.namespace = new.clone(); }
+        }
+        for item in &mut s.doc.references.scene_motion_blur {
+            if item.namespace == old { item.namespace = new.clone(); }
+        }
+        for item in &mut s.doc.references.scene_fx {
+            if item.namespace == old { item.namespace = new.clone(); }
+        }
+        for item in &mut s.doc.references.scene_blur {
+            if item.namespace == old { item.namespace = new.clone(); }
+        }
     }
     s.doc.references.check().map_err(EngineError::Param)?;
     crate::reference_symbols::refresh(&mut s.doc, s.path.as_deref());
@@ -429,6 +449,46 @@ fn scene_motion_blur(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"enabled":enabled,"layer":id.0}))
 }
 
+/// Switch one source FX, mute a layer's entire stack, or mute the scene's FX.
+/// The host stores the instruction; source files and effect parameters are never edited.
+fn scene_fx(s: &mut Session, p: &Value) -> Result<Value> {
+    let namespace = string(p, "namespace")?.to_owned();
+    let scene = string(p, "scene")?.to_owned();
+    let layer = p.get("layer").filter(|v| !v.is_null()).map(|v| v.as_u64().filter(|id| *id > 0).map(LayerId).ok_or_else(|| EngineError::Param("'layer' must be a positive id".into()))).transpose()?;
+    let instance = p.get("instance").filter(|v| !v.is_null()).map(|v| v.as_u64().filter(|id| *id > 0).ok_or_else(|| EngineError::Param("'instance' must be a positive id".into()))).transpose()?;
+    let enabled = p.get("enabled").and_then(Value::as_bool).ok_or_else(|| EngineError::Param("'enabled' must be boolean".into()))?;
+    if scene.is_empty() || s.doc.references.scene_source(&namespace).is_none() || (instance.is_some() && layer.is_none()) {
+        return Err(EngineError::Param("invalid referenced FX target".into()));
+    }
+    let overrides = &mut s.doc.references.scene_fx;
+    if let Some(found) = overrides.iter_mut().find(|entry| entry.namespace == namespace && entry.scene == scene && entry.layer == layer && entry.instance == instance) {
+        found.enabled = enabled;
+    } else {
+        overrides.push(anicraft_doc::references::SceneFxOverride { namespace, scene, layer, instance, enabled });
+    }
+    s.doc.references.check().map_err(EngineError::Param)?;
+    crate::reference_symbols::refresh(&mut s.doc, s.path.as_deref());
+    Ok(json!({"layer":layer.map(|id| id.0),"instance":instance,"enabled":enabled}))
+}
+
+fn scene_blur(s: &mut Session, p: &Value) -> Result<Value> {
+    let namespace = string(p, "namespace")?.to_owned();
+    let scene = string(p, "scene")?.to_owned();
+    let enabled = p.get("enabled").and_then(Value::as_bool).ok_or_else(|| EngineError::Param("'enabled' must be boolean".into()))?;
+    if scene.is_empty() || s.doc.references.scene_source(&namespace).is_none() {
+        return Err(EngineError::Param("invalid scene reference".into()));
+    }
+    let overrides = &mut s.doc.references.scene_blur;
+    if let Some(found) = overrides.iter_mut().find(|entry| entry.namespace == namespace && entry.scene == scene) {
+        found.enabled = enabled;
+    } else {
+        overrides.push(anicraft_doc::references::SceneBlurOverride { namespace, scene, enabled });
+    }
+    s.doc.references.check().map_err(EngineError::Param)?;
+    crate::reference_symbols::refresh(&mut s.doc, s.path.as_deref());
+    Ok(json!({"enabled":enabled}))
+}
+
 /// Creates a *linked* MovieClip proxy on the active local scene's keyframe. The scene's
 /// source layers are resolved transiently whenever its reference is reloaded.
 fn place_scene_movieclip(s: &mut Session, p: &Value) -> Result<Value> {
@@ -444,10 +504,20 @@ fn place_scene_movieclip(s: &mut Session, p: &Value) -> Result<Value> {
     let x = real(p, "x", 0.0)?;
     let y = real(p, "y", 0.0)?;
     if x.abs() > 1.0e6 || y.abs() > 1.0e6 { return Err(EngineError::Param("placement outside stage limits".into())); }
+    // The reference identity keeps its original namespace and scene separately.
+    // Instance names are document identifiers and cannot contain a colon.
+    let base_name = format!("{namespace}_{scene}").replace(':', "_");
+    let names: std::collections::HashSet<_> = s.editable_keyframe()?.elements.iter().map(|element| element.name.as_str().to_owned()).collect();
+    let mut instance_name = base_name.clone();
+    let mut serial = 2u32;
+    while names.contains(&instance_name) {
+        instance_name = format!("{base_name}_{serial}");
+        serial += 1;
+    }
     let handle = SymbolId(s.doc.alloc_id());
     let id = ElementId(s.doc.alloc_id());
     let instance = Element {
-        id, name: format!("{namespace}:{scene}"), transform: Affine::translate(x as f32, y as f32),
+        id, name: instance_name, transform: Affine::translate(x as f32, y as f32),
         color: ColorEffect::default(),
         kind: ElementKind::Symbol { symbol: handle, loop_mode: LoopMode::Loop, first_frame: 0,
             blend: Default::default(), filters: Vec::new(), events: Vec::new() , playback: Default::default(), pivot: None },
@@ -522,6 +592,109 @@ fn remove_clip(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use anicraft_doc::Document;
+
+    #[test]
+    fn linked_scene_clip_has_safe_identifier_stage_bounds_and_editable_numeric_transform() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let folder = std::env::temp_dir().join(format!("anicraft-linked-clip-bounds-{}-{}",
+            std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut source = Document::default();
+        source.stage.width = 512;
+        source.stage.height = 384;
+        let scene = source.scenes[0].name.clone();
+        crate::format::save(&source, &folder.join("source.anicraft")).unwrap();
+        let mut session = Session::new(Document::default());
+        session.path = Some(folder.join("host.anicraft"));
+        session.execute("reference.add", &json!({"kind":"scenes","namespace":"shots", "path":"source.anicraft"})).unwrap();
+        let first = session.execute("reference.scene_place", &json!({"namespace":"shots", "scene":scene, "x":24.0,"y":35.0})).unwrap();
+        let first_id = ElementId(first["element"].as_u64().unwrap());
+        let placed = session.selected_elements();
+        assert_eq!(placed.len(), 1);
+        assert!(!placed[0].1.name.contains(':'), "a reference namespace cannot leak into an instance identifier");
+        assert_eq!(session.doc.references.linked_symbol(SymbolId(first["handle"].as_u64().unwrap())).unwrap().namespace, "shots");
+        let bounds = session.selection_bounds();
+        assert!((bounds.max.x - bounds.min.x - 512.0).abs() < 0.01);
+        assert!((bounds.max.y - bounds.min.y - 384.0).abs() < 0.01);
+        session.execute("element.set_transform", &json!({"x":100.0,"y":120.0,"rotation":30.0,"sx":1.5})).unwrap();
+        let moved = session.selected_elements();
+        let transform = moved[0].1.transform.decompose();
+        assert!((transform.tx - 100.0).abs() < 0.01);
+        assert!((transform.ty - 120.0).abs() < 0.01);
+        assert!((transform.rotation.to_degrees() - 30.0).abs() < 0.01);
+        assert!((transform.sx - 1.5).abs() < 0.01);
+        let second = session.execute("reference.scene_place", &json!({"namespace":"shots", "scene":scene})).unwrap();
+        let other = session.selected_elements();
+        assert_ne!(other[0].1.name, moved[0].1.name, "multiple linked scene clips require distinct instance identifiers");
+        assert!(!other[0].1.name.contains(':'));
+        let host_path = folder.join("host.anicraft");
+        crate::format::save(&session.doc, &host_path).unwrap();
+        let reopened = crate::format::load(&host_path).unwrap();
+        let first_saved = reopened.timeline(0).layers.iter().flat_map(|layer| layer.keyframes.iter())
+            .flat_map(|key| key.elements.iter()).find(|element| element.id == first_id).unwrap();
+        assert_eq!(first_saved.name, moved[0].1.name);
+        assert!((first_saved.transform.decompose().tx - 100.0).abs() < 0.01);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn linked_scene_movieclip_picks_painted_geometry_and_transforms_full_stage() {
+        use anicraft_geom::{Affine, Rect, Vec2};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let folder = std::env::temp_dir().join(format!("anicraft-r205-linked-scene-pick-{}-{}",
+            std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut source = Session::new(Document::default());
+        source.doc.stage.width = 512;
+        source.doc.stage.height = 384;
+        source.execute("draw.rect", &json!({"x":80.0,"y":60.0,"w":100.0,"h":90.0,
+            "object":true,"stroke":null})).unwrap();
+        source.execute("layer.new", &json!({"name":"Upper artwork"})).unwrap();
+        source.execute("draw.rect", &json!({"x":310.0,"y":70.0,"w":90.0,"h":80.0,
+            "object":true,"stroke":null})).unwrap();
+        let scene = source.doc.scenes[0].name.clone();
+        crate::format::save(&source.doc, &folder.join("source.anicraft")).unwrap();
+
+        let mut host = Session::new(Document::default());
+        host.path = Some(folder.join("host.anicraft"));
+        host.execute("reference.add", &json!({"kind":"scenes","namespace":"shots",
+            "path":"source.anicraft"})).unwrap();
+        let clip = host.execute("reference.scene_place", &json!({"namespace":"shots",
+            "scene":scene,"x":24.0,"y":35.0})).unwrap();
+        let id = ElementId(clip["element"].as_u64().unwrap());
+        let layer = host.layer;
+        // Pick the shape inside the linked MovieClip, not only its rubberband.
+        host.selection.clear();
+        assert_eq!(host.hit_test(Vec2::new(130.0, 125.0), 1.0), Some((layer, id)));
+        assert_eq!(host.hit_test(Vec2::new(364.0, 135.0), 1.0), Some((layer, id)),
+            "geometry on the source's upper layer must pick the linked instance");
+        assert_eq!(host.hit_test(Vec2::new(25.0, 36.0), 1.0), None,
+            "the stage's unused area must not catch a geometric click");
+        host.execute("element.pick", &json!({"x":130.0,"y":125.0})).unwrap();
+        assert!(host.selection.contains(layer, id));
+        let (xf, own) = host.transform_frame().unwrap();
+        assert_eq!(own, Rect::new(0.0,0.0,512.0,384.0));
+        assert_eq!(xf, Affine::translate(24.0,35.0));
+
+        host.execute("element.translate", &json!({"dx":20.0,"dy":10.0})).unwrap();
+        assert_eq!(host.hit_test(Vec2::new(150.0, 135.0), 1.0), Some((layer,id)));
+        assert_eq!(host.hit_test(Vec2::new(384.0, 145.0), 1.0), Some((layer,id)),
+            "an upper-layer hit must follow the full source-stage transform");
+        let (xf, own) = host.transform_frame().unwrap();
+        assert_eq!(own, Rect::new(0.0,0.0,512.0,384.0));
+        assert_eq!(xf, Affine::translate(44.0,45.0));
+        host.execute("element.set_transform", &json!({"rotation":30.0,"sx":1.5})).unwrap();
+        let (xf, own) = host.transform_frame().unwrap();
+        assert_eq!(own, Rect::new(0.0,0.0,512.0,384.0));
+        assert!(xf.m.iter().zip(Affine::translate(44.0,45.0).m).any(|(a,b)| (a-b).abs()>1.0e-3));
+        let full_bounds = own.transformed(&xf);
+        let shown_bounds = host.selection_bounds();
+        assert!((full_bounds.min - shown_bounds.min).length() < 0.01);
+        assert!((full_bounds.max - shown_bounds.max).length() < 0.01);
+        let _ = std::fs::remove_dir_all(folder);
+    }
 
     #[test]
     fn linked_symbol_round_trip_relink_and_missing_marker() {

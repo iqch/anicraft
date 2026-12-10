@@ -302,13 +302,14 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
 fn pick(s: &mut Session, p: &Value) -> Result<Value> {
     let pt = Vec2::new(f32_req(p, "x")?, f32_req(p, "y")?);
     let add = opt_bool(p, "add")?.unwrap_or(false);
+    let slop = opt_f32(p, "slop")?.unwrap_or(2.0).clamp(0.0, 100.0);
     // `view: "camera"`: the point is on the movie's picture, seen through the camera (ADR 0082).
     let through = match opt_str(p, "view")? {
         None | Some("stage") => false,
         Some("camera") => true,
         Some(v) => return Err(EngineError::Param(format!("unknown view '{v}' (stage or camera)"))),
     };
-    match if through { s.hit_test_camera(pt, 2.0) } else { s.hit_test(pt, 2.0) } {
+    match if through { s.hit_test_camera(pt, slop) } else { s.hit_test(pt, slop) } {
         Some((layer, el)) => {
             // Shift adds it to (or takes it from) the selection, whichever layers that is on.
             if add {
@@ -818,9 +819,15 @@ fn set_movieclip_timing(s: &mut Session, p: &Value) -> Result<Value> {
     if in_time.is_none() && out_time.is_none() && speed.is_none() && before.is_none() && after.is_none() && puppet.is_none() {
         return Err(EngineError::Param("pass at least one MovieClip playback parameter".into()));
     }
-    let ids: std::collections::HashSet<_> = s.doc.library.iter().filter(|sym| sym.kind == SymbolKind::MovieClip).map(|sym| sym.id).collect();
+    // Linked scene MovieClips and linked Library symbols are transient resolved
+    // definitions, not entries in the authored Library. Properties and playback
+    // must consult the same symbol set that the Stage renderer consults.
+    let ids: std::collections::HashSet<_> = s.doc.library.iter().chain(s.doc.resolved_symbols.iter())
+        .filter(|sym| sym.kind == SymbolKind::MovieClip).map(|sym| sym.id).collect();
     let mut changed = 0;
-    for el in s.selected_elements_mut()? {
+    // An armature poses the same instances on several keys. Their playback
+    // settings belong to the instance, and must not be lost at the next pose.
+    for el in s.selected_props_mut()? {
         if let ElementKind::Symbol { symbol, playback, .. } = &mut el.kind {
             if !ids.contains(symbol) { continue; }
             let mut next = playback.clone();
@@ -935,9 +942,8 @@ fn set_scale_grid(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     let name: String = str_req(p, "name")?.chars().take(128).collect();
-    for e in s.selected_elements_mut()? {
-        e.name = name.clone();
-    }
+    let ids: Vec<ElementId> = s.selected_elements_mut()?.iter().map(|e| e.id).collect();
+    for id in ids { s.doc.set_element_name(id, &name); }
     Ok(json!({"name": name}))
 }
 
@@ -1307,7 +1313,10 @@ fn break_apart(s: &mut Session, _: &Value) -> Result<Value> {
     if sel.is_empty() {
         return Err(EngineError::State("nothing is selected".into()));
     }
-    let library = s.doc.library.clone();
+    // Linked USD proxies live in resolved_symbols rather than the authored
+    // Library. Break Apart must still bake their private image into a *normal*
+    // document Bitmap that survives source reloads and appears in the Library.
+    let library: Vec<_> = s.doc.library.iter().chain(&s.doc.resolved_symbols).cloned().collect();
     let mut baked_usd: std::collections::HashMap<SymbolId, anicraft_doc::BitmapId> = std::collections::HashMap::new();
     let mut fresh_ids = Vec::new();
     let kf_elements: Vec<Arc<Element>> = s.editable_keyframe()?.elements.clone();
@@ -1371,6 +1380,12 @@ fn break_apart(s: &mut Session, _: &Value) -> Result<Value> {
             out.push(e);
             continue;
         };
+        // A foreign scene MovieClip needs its own explicit baking operation;
+        // expanding its proxy timeline here would create broken asset IDs.
+        if sym.usd.is_none() && !s.doc.library.iter().any(|own| own.id == *symbol) {
+            out.push(e);
+            continue;
+        }
         // USD remains hermetic until Break Apart. This is the only point where its one
         // embedded image becomes an ordinary, user-visible Library bitmap.
         let baked=if let Some(hydra)=&sym.usd {
@@ -1543,4 +1558,80 @@ fn place_bitmap(s: &mut Session, bitmap: anicraft_doc::BitmapId, x: f32, y: f32)
     };
     s.editable_keyframe()?.elements.push(Arc::new(el));
     Ok(id)
+}
+
+#[cfg(test)]
+mod movieclip_speed_command_tests {
+    use super::*;
+    use anicraft_doc::{LayerKind, MovieClipTiming, Timeline};
+
+    fn selected_clip(resolved: bool, armature: bool) -> (Session, ElementId) {
+        let mut session = Session::default();
+        let symbol_id = SymbolId(session.doc.alloc_id());
+        let instance_id = ElementId(session.doc.alloc_id());
+        let definition = Arc::new(Symbol {
+            id: symbol_id, name: "Test MovieClip".into(), kind: SymbolKind::MovieClip,
+            linkage: None, scale_grid: None, scale_grid_kept: None,
+            timeline: Timeline::default(), usd: None,
+        });
+        if resolved {
+            // Linked scene/Library symbols are deliberately absent from doc.library.
+            session.doc.resolved_symbols.push(definition);
+        } else {
+            session.doc.library.push(definition);
+        }
+        session.editable_keyframe().unwrap().elements.push(Arc::new(Element {
+            id: instance_id, name: "clock".into(), transform: Affine::IDENTITY,
+            color: ColorEffect::default(),
+            kind: ElementKind::Symbol {
+                symbol: symbol_id, loop_mode: LoopMode::Loop, first_frame: 0,
+                playback: MovieClipTiming::default(), blend: Default::default(),
+                filters: Vec::new(), events: Vec::new(), pivot: None,
+            },
+        }));
+        if armature {
+            let layer = session.layer;
+            session.doc.timeline_mut(0).layer_mut(layer).unwrap().kind = LayerKind::Armature;
+        }
+        session.select_only([instance_id]);
+        (session, instance_id)
+    }
+
+    fn playback(session: &Session, id: ElementId) -> MovieClipTiming {
+        let element = session.elements_on(session.layer).into_iter().find(|el| el.id == id).unwrap();
+        let ElementKind::Symbol { playback, .. } = &element.kind else { panic!("expected MovieClip") };
+        playback.clone()
+    }
+
+    #[test]
+    fn local_movieclip_speed_changes_through_the_registered_command() {
+        let (mut session, id) = selected_clip(false, false);
+        session.execute("element.set_movieclip_timing", &json!({"playing_speed": 0.5})).unwrap();
+        assert_eq!(playback(&session, id).playing_speed, 0.5);
+        assert_eq!(playback(&session, id).sample(4.0, 12), Some(2.0));
+    }
+
+    #[test]
+    fn linked_scene_movieclip_speed_is_editable_without_copying_the_source_definition() {
+        let (mut session, id) = selected_clip(true, false);
+        assert!(session.doc.library.is_empty());
+        session.execute("element.set_movieclip_timing", &json!({"playing_speed": 2.0})).unwrap();
+        assert_eq!(playback(&session, id).playing_speed, 2.0);
+        assert_eq!(playback(&session, id).sample(2.0, 16), Some(4.0));
+        assert!(session.doc.library.is_empty(), "linked source stays transient");
+        // Only the instance's timing, not a resolved Library definition, is serialized.
+        let saved = serde_json::to_value(&session.doc).unwrap();
+        let restored: anicraft_doc::Document = serde_json::from_value(saved).unwrap();
+        let restored_layer = restored.timeline(0).layers.first().unwrap();
+        let restored_instance = restored_layer.keyframes[0].elements.iter().find(|e| e.id == id).unwrap();
+        let ElementKind::Symbol { playback, .. } = &restored_instance.kind else { panic!("expected MovieClip") };
+        assert_eq!(playback.playing_speed, 2.0);
+    }
+
+    #[test]
+    fn armature_movieclip_speed_updates_instance_without_requiring_artwork_keyframe() {
+        let (mut session, id) = selected_clip(false, true);
+        set_movieclip_timing(&mut session, &json!({"playing_speed": -1.0})).unwrap();
+        assert_eq!(playback(&session, id).playing_speed, -1.0);
+    }
 }

@@ -1,3 +1,5 @@
+> **Historical Native NURBS/bone-anchor development note.** This page captures the original pre-LayerRig integration: its statement that a native NURBS object cannot be rigged directly does **not** describe the later R148–R172 layered bone system. Do not implement new constraints from this old limitation. Refer to the current source and [upstream proposal](../../UPSTREAM_PROPOSAL.md) for later LayerRig behavior; new validation is still required.
+
 # Native NURBS: frame states, one-time import, and bone anchors
 
 ## Frame isolation
@@ -21,3 +23,12 @@ AniCraft already supports `native.bind_anchor` and frame-evaluated native deform
 ## Verification
 
 Source-level inspection and tests added: later-frame style isolation, frame-scoped CurveFile import/refusal of incompatible topology, and bind/unbind through the existing bone API. Rust/Cargo and Windows UI execution were unavailable in the patch-authoring environment. Run the repository's normal checks and exercise these operations in AniCraft before accepting the revision.
+
+
+### Layer FX while editing CV (AC-R183)
+
+In **Edit NURBS**, CVs always refer to the source geometry, not the post-FX output. If a layer has built-in/ComposeCraft FX or motion blur, AniCraft temporarily bypasses these effects in the **interactive Stage preview while dragging** a native CV or curve, then restores them on mouse release. This prevents full-stage FX renders from blocking pointer input. The effect list, parameters, authored NURBS, animation keys and exported image are unaffected. When an FX visually distorts a curve, editing the source is deliberate; the processed result returns after the gesture. Windows GUI verification is pending.
+
+### AC-R184: Colored NURBS gradient preview
+
+The **Gradient** strip in the Native NURBS Properties panel previews the authored control-point colors, taking the effective stroke multiplier and opacity profiles into account. `Paint::None` means there is no additional stroke paint; it must **not** suppress the colored NURBS control-point gradient. This editor preview is separate from the final renderer and does not modify keyed colors, control points, or Layer FX. The R184 source fix requires GUI verification on Windows.

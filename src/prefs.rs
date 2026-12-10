@@ -141,6 +141,8 @@ pub struct Prefs {
     pub render_mode: RenderMode,
     /// Interactive playback only; distinct from the immediate/background edit renderer.
     pub playback_display: PlaybackDisplayMode,
+    /// Memory budget for completed Stage frame pictures, in MiB (not disk cache).
+    pub stage_cache_mb: u32,
     /// Stored as `stage` since the GPU became the default (ADR 0032): every build before wrote
     /// the old `stage_renderer` key as `Cpu` without anyone choosing it (no released build had
     /// the choice), so that key is not read.
@@ -268,6 +270,7 @@ impl Default for Prefs {
             ui_scale: 1.0,
             render_mode: RenderMode::Auto,
             playback_display: PlaybackDisplayMode::Realtime,
+            stage_cache_mb: 768,
             stage_renderer: StageRenderer::Gpu,
             window_backend: WindowBackend::Auto,
             native_dialogs: true,
@@ -393,6 +396,7 @@ impl Prefs {
         // A file name, not a path: nothing outside the themes folder is ever named here.
         self.theme_file = self.theme_file.take().filter(|f| !f.is_empty() && f.chars().count() <= 128 && !f.chars().any(|c| c.is_control() || matches!(c, '/' | '\\')));
         self.ui_scale = if self.ui_scale.is_finite() { self.ui_scale.clamp(*SCALE_RANGE.start(), *SCALE_RANGE.end()) } else { 1.0 };
+        self.stage_cache_mb = self.stage_cache_mb.clamp(128, 4096);
         self.timeline_start_gap = if self.timeline_start_gap.is_finite() { self.timeline_start_gap.clamp(*GAP_RANGE.start(), *GAP_RANGE.end()) } else { 0.0 };
         self.timeline_layer_w = if self.timeline_layer_w.is_finite() { self.timeline_layer_w.clamp(*LAYER_W_RANGE.start(), *LAYER_W_RANGE.end()) } else { LAYER_W_DEFAULT };
         for f in [&mut self.ui_font, &mut self.data_font] {

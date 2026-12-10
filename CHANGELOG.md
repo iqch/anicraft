@@ -1,3 +1,149 @@
+# AC-R218 — 2026-12-10 — MovieClip instance playback speed in Properties
+
+- Fix `element.set_movieclip_timing`: the command now accepts instances of linked scene MovieClips and linked Library MovieClips, whose definitions live in `resolved_symbols`, just like the renderer and Properties panel. Source/reference files are never rewritten: only the host instance's `MovieClipTiming` changes.
+- Use per-instance property editing for MovieClips on armature layers, preserving timing across armature poses, and expose In Time, Out Time and Playing Speed in those Properties as well.
+- Reuse one set of time-editing controls for ordinary Stage clips, linked-scene clips and clips on armature layers. MovieClip Puppet mode intentionally retains its fixed phase instead of an advancing clock.
+- Regression tests cover changing speed on a local MovieClip and a transient linked-scene proxy, persisted playback on the host instance, and armature instances. Running these tests on Windows is still required.
+- No new file format or Craft Compositor dependency.
+
+# AC-R217 — 2026-12-10 — Stage image cache and MovieClip Tint points
+
+- Display **dark-green cache-resident frame markers** in the Timeline ruler when every requested Stage tile is still resident; removed or incomplete images never retain a green marker. Markers are not saved into documents.
+- Expose the existing Stage cache memory budget in **View → Stage Rendering** (128–4096 MiB, default 768 MiB, subject to platform cap) together with its approximate usage.
+- Reuse completed Stage tiles across adjacent frames **only when the whole rendered scene is a static hold**. Mixed animated scenes remain independently keyed; held/source tiles receive lower eviction priority than ordinary frames. Editing and changing document/view invalidate the appropriate cached set.
+- `geometry:points` may carry the authored **MovieClip Tint RGB and Tint amount** as `[x, y, r, g, b, a]` with alpha = amount / 100. No Tint retains the legacy `[x, y]` form. Both forms keep `x/y` component bindings unchanged. ComposeCraft ExternalSource requires CORE-R73 for typed `PointRgba`; without it, the six-value form will not expose the coloured channel correctly.
+- This revision contains regression tests for cache readiness, hold reuse, eviction priority, and colored context; no compiled Windows test results available in this environment. See [progress](docs/progress/2026-12-10-ac-r217-stage-cache-tint-point.md).
+
+# AC-R216 — 2026-12-10 — ComposeCraft layer isolation and named MovieClip points
+
+- Fix the FX source snapshot on extended/referenced scenes: isolate the selected layer in the **resolved** scene timeline, preserve prior FX and its ancestor/descendant structure, and hide unrelated layers. An empty Layer 4 must not receive the whole scene in `AC_LAYER`.
+- Resolve `geometry:points`/`geometry:frames` against the actual scene's resolved timeline, including inherited layers: `OBJ.emitter` means MovieClip `emitter` on the `OBJ` layer. Do not accidentally pick another scene when layer IDs are reused.
+- Allow a ComposeCraft effect on an otherwise empty layer to execute as a generator and render its own output; do not skip it just because the input display list has no shapes.
+- Tests cover inherited empty-layer isolation, an independently visible sibling, and scene-qualified point coordinates. Source-level checks only; Windows GUI and Cargo tests pending.
+
+# AC-R215 — 2026-12-10 — Hydra clipboard reliability and RenderMan XPU diagnostics
+
+- Fix **Copy log** and **Copy path** in the USD Hydra dock: use the actual desktop OS clipboard via `arboard` instead of relying only on egui's deferred `copy_text` platform output. Show successful copy or an explicit failure message.
+- **Copy log** copies the complete persisted diagnostic file (up to a 16 MiB safety limit), not the last-64-KiB UI preview; oversized logs report an error and remain available on disk.
+- Interpret two independent RenderMan 28 XPU errors in the log: ONNX Runtime requested API newer than the loaded ORT DLL, and NVIDIA CUDA device/driver unavailability. Distinguish the failing XPU GPU loader from the confirmed-working regular CPU delegate; a GPU driver is not required for CPU rendering. Show diagnostic suggestions in the panel without guessing the location of a compatible binary.
+- Update the default fallback Houdini SDK path to **22.0.508** (the explicit `ANICRAFT_HYDRA_SDK` variable and SDK field still win). Do not alter the helper binary, its protocol, plug-in registration, or an existing user's environment settings.
+- Add tests for copying an entire log beyond preview size, propagating clipboard failures, and identifying both independent XPU warnings; these are source-level tests and have not been run with Windows Cargo.
+- AniCraft still uses the external VectorCraft-supplied `hydra-render.exe`; rebuilding that binary for Houdini 22.0.508 is a **separate VectorCraft task**. No `hydra-render.exe` is bundled in this delta. [Progress](docs/progress/2026-12-10-ac-r215-hydra-clipboard-xpu.md).
+
+# AC-R214 — 2026-12-10 — resilient Hydra delegate selector and last-attempt diagnostic log
+
+- Replace the long horizontally scrolling USD/Hydra renderer button row with a compact Renderer combo box; retain the selected delegate ID and settings serialization.
+- Preserve the last successful render-delegate discovery list across failed renders, failed `inspect` operations, new selections and incomplete metadata. A successful nonempty discovery may replace the saved list; no document format change.
+- Add `anicraft-hydra-last.log` beside the AniCraft executable. Each new Hydra request truncates and reopens it, writes request context, and captures new native helper stdout/stderr (even with a reused helper process). On success, cancellation or worker exit, save the outcome and close the file. This permanent log is not part of the `.anicraft` document and is not deleted with the helper's temporary session.
+- Add an expandable **Last Hydra attempt / error log** area in the USD Hydra panel, bounded to the final 64 KiB with copy actions. Keep errors readable in the existing status line. Do not change plugin environment variables, native delegate ABI, rendering protocol or the standalone helper binary.
+- Add regression tests for delegate-list preservation and per-attempt truncation; source/static verification only, Windows build and actual helper crashes are not confirmed. [Progress](docs/progress/2026-12-10-ac-r214-hydra-delegate-diagnostics.md).
+
+# AC-R213 — 2026-12-10 — thinner on-stage bone guides
+
+- Correct the R212 visual adjustment: the Stage bone wedge is now **thinner than before R212**, not thicker. Both the tapered fill and its outline are reduced; the selection outline remains visible but slimmer. The interior fill is also lighter.
+- Retain the R212 **Bone width** slider: at its unchanged 100% value the new slim geometry is used, while users can choose a higher percentage when preferred. Bone hit-testing follows the new width.
+- No changes to joint radii, spring arcs, layer opacity, saved width values, rig geometry, animation, skinning or exported artwork.
+- This is source-level only; Windows build and GUI checks are pending. See [R213 progress](docs/progress/2026-12-10-ac-r213-thinner-bone-guides.md).
+
+# AC-R212 — 2026-12-10 — bone limits and skeleton overlay controls
+
+- Bone Properties numeric rotation limits now offer right-click **Use current angle as minimum/maximum**; the existing `bone.set_limits` command applies and persists the result without forcing a posed bone back to ±90° when constraints are switched on.
+- Angle springs use small selectable arcs centered on the common joint, at **25% of the shorter posed bone's length** for both endpoints, with smoothly interpolated colors derived from the two bones' joint-midpoint colors.
+- Bone guides are slightly thicker and less saturated by default. Bones Layer Properties now exposes persistent **Skeleton opacity** (0–100%) and **Bone width** (50–300%) controls, using registered engine commands and backward-compatible defaults. Only Stage guides change; animation, skinning and export remain unaffected.
+- Added unit and serialization tests. **Source-level revision only; Windows build and interactive UI acceptance are pending.** See [R212 progress](docs/progress/2026-12-10-ac-r212-skeleton-overlay-and-spring-arcs.md).
+
+# AC-R211 — 2026-12-10 — developer handoff documentation
+
+Documentation-only review over the provided **AC-R210 runtime source**. Align the upstream proposal, fork README, Reference Editor workflow, Hydra/linked-scene notes, engineering index, verification matrix, and historical MCP transport caveat. Introduce a developer-facing source/evidence/acceptance map and record requirements before any public release. Root `REVISION` is `AC-R211`; there is **no runtime logic change and no new Windows build/test result**. See [handoff](docs/iqch/developer-handoff-r211.md) and [proposal](UPSTREAM_PROPOSAL.md).
+
+## AC-R201–R210 — current source-line highlights (historical implementations)
+
+- **R201/R203–R207 — USD/Hydra and linked scene Stage:** reuse a private cached image for transform gestures, retain a clean underlay to avoid ghosting, make resolved Hydra Break Apart produce an ordinary Library bitmap, and keep Stage selection/Free Transform for linked scene MovieClips tied to the host instance with source-Stage bounds and hits across source layers.
+- **R206 — rendering and layer caching:** native-resolution linked-scene source image reuse, independent flat-layer and eligible built-in FX surface caches, bounded Rayon preparation with ordered alpha blending. Complex groups/masks and stateful/external effects follow conservative paths. Performance and Windows visual acceptance not supplied here.
+- **R208 — Reference Editor:** File → Create Reference…, permanent list with per-item unload/load and confirmed deletion, selected-source properties, individual reload; no Refresh All button.
+- **R209 — reference creation:** file selection now creates/selects a source immediately; new links import scenes by default; namespace collisions receive a unique suffix.
+- **R210 — layout:** remove self-amplifying scroll-area minimum widths, constrain path captions and Reference Editor maximum dimensions while allowing manual resize.
+
+All R201–R210 statements above describe **source changes**, not a blanket current release certification. Their original dated fragments remain under `docs/progress/`.
+
+## AC-R188 — Restore transient linked-scene fields in history document estimator (2026-12-08)
+
+- Fix release build E0063 in `crates/engine/src/history.rs`: the full `Document` initializer in `document_bytes()` now supplies `resolved_scene_sources: Vec::new()` and `resolved_native_objects: Vec::new()`.
+- Both fields are transient and excluded from serialization. This is only a constructor-completeness fix; the undo memory-estimation algorithm and scene-extension behavior are unchanged.
+- Audit full `Document` initializers after the R187 overlay; no additional omitted transient fields were found in the accessible snapshot.
+- Add a small engine regression test that exercises `document_bytes()` on a document with empty session-only reference collections.
+- Update `REVISION` to `AC-R188`. Source-level validation only; Cargo unavailable in this environment.
+
+## AC-R187 — Restore document constructors and inherited override initialization (2026-12-08)
+
+- Fix the AC-R186 Windows release build errors E0063 in `crates/doc/src/sample.rs`: each complete `Document` initializer now includes the two session-only resolved scene/native NURBS fields as empty vectors. They remain transient and are never serialized.
+- Fix E0277 by removing the inappropriate `Default` derive from `SceneInheritedSwitch` (a valid source `LayerId` must be explicit). Add `SceneInheritedSwitch::new(layer)` and use it in the engine command and scene-extension tests; no dummy or global `LayerId::default()` is introduced.
+- Update root `REVISION` to `AC-R187`. No changes to scene-extension semantics, referenced rendering, FX, Cargo dependencies, or document format. Source-only validation; Windows Rust compilation still pending.
+
+## AC-R186 — Nested referenced scene FX and non-destructive Scene Extension (2026-12-08)
+
+Repair the linked Scene-as-MovieClip stage/export path by retaining source documents for native NURBS and Layer FX, then rendering the complete source at native resolution into a transient host bitmap before applying clip transforms. Add genuine linked scene inheritance for **local and external scenes**: source layers stay read-only, local overlays can be inserted between them, and inherited visibility, MB and individual existing FX are persisted only as destination metadata. Expose **+ Extend** in the scene selector, the **Inherited layers** controls and engine commands `scene.extend`, `scene.inherit_override`, `scene.insert_local_layer`. Add derived-layer mutation protections, source index remapping on scene insertion/deletion/reordering, a protective format v10 for extended documents, and doc/engine tests. Update proposal and docs; `REVISION = AC-R186`. **Source-level candidate, not compiled or GUI-verified**. Nested GPU-only WGSL, per-instance differing source times, and external recursive references remain limitations. [Documentation](docs/iqch/scene-extension.md).
+
+## AC-R185 — referenced scene FX parity and override controls (2026-12-08)
+
+- Referenced ComposeCraft FX now use the same native-resolution Stage raster as normal Stage, instead of running the graph on the zoom-sized reference image.
+- When the regular Stage uses a GPU, the reference inspector can use GPU FX readback for non-ComposeCraft stacks and visibly reports GPU fallbacks.
+- The read-only reference Timeline now has active Eye/MB/FX host-override controls; right-click FX opens the per-instance reference FX inspector.
+- Added manual Reload source and automatic on-disk inspector refresh, preserving source read-only isolation.
+- Updated regression tests and docs. Nested linked-MovieClip FX on the host Stage still need a separate compositing implementation.
+
+## AC-R184 — Restore Colored NURBS gradient ramp in Properties (2026-12-08)
+
+Fix the Native NURBS Properties **Gradient** preview when the authored colored stroke has no additional stroke paint. The preview previously treated `Paint::None` as completely transparent, although the real Colored NURBS renderer preserves per-control-point RGBA. Mirror the renderer's vertex-color fallback and non-fatal color-evaluation behavior. Add a regression test against the white-multiplier case. No changes to authored CV colors, curve geometry, FX, or actual rendering. Root revision: `AC-R184`. Source-only verification; Windows Rust build and GUI acceptance pending.
+
+## AC-R183 — Native NURBS CV interaction while Layer FX is enabled (2026-12-08)
+
+Keep direct CV/curve dragging responsive on layers with built-in or ComposeCraft effects: while a Native NURBS drag is active, the editor Stage temporarily presents the source geometry without FX or motion blur; the original FX stack and full-quality output remain unchanged, and the FX preview is restored after releasing the drag. This avoids running expensive fixed-resolution full-stage composition at pointer frequency and keeps the authored control overlay aligned to the editable geometry. Add a regression for hit-testing and editing a keyed CV with both types of FX present, and a Stage drag-mode guard test. **Source-level fix pending user GUI verification; full Rust build/tests not executed in this environment.** Root revision `AC-R183`.
+
+## AC-R182 — Named FX geometry Context (2026-12-08)
+
+Add per-effect `geometry:points` / `geometry:frames` / `geometry:curves` selectors resolved in local scene/layer scope; typed stage-space MovieClip origins, complete matrices and filtered native NURBS CurveFiles, with zero/identity/four-point fallback and transient missing-name diagnostics. Keep authored names separate from runtime values in external ComposeCraft editor exchange. Pass the actual source layer ID through Layer FX execution so same-numbered FX instances on different layers cannot alias. Uses Craft-Compositor GitHub `main`; no fixed release revision. Source and static validation only; Rust compilation/GUI verification pending. Root REVISION: AC-R182. [Contract](docs/iqch/composecraft-context.md#r182-named-geometry-selectors-source-candidate).
+
+## AC-R181 — Effector attachment continuity and non-keyed instance names (2026-12-08)
+
+Keep the **Create New Joint Effector…** action as the final item of the joint Properties `Effector clip` selector, invoking `bone.create_joint_effector` rather than selecting a synthetic clip. Improve LayerRig clip-driven pose evaluation by applying controller rotations before positional IK, refining controller-target accuracy and allowing a controlled free-root displacement only for a single unpinned controller. Preserve stable controller transforms past their final authored frame instead of silently dropping the binding; pinned joints and conflicting effectors remain constrained.
+
+An element/instance's display name is now a **non-keyable identity property** of its stable `ElementId`: renaming via Properties, `instance.set_name`, `element.rename`, object API or Find/Replace updates all of that instance's keyed copies. Loader sanitation reconciles legacy files with inconsistent per-frame names, choosing the first nonempty authored name without altering animation values. This is compatible with the existing on-disk `Element` representation, which still repeats the canonical name for old readers; it does not add a name-animation channel. Regression tests cover later-key rename, Undo, file round trip, legacy mismatches, keyed alpha independence and effector evaluation. Root `REVISION` is `AC-R181`. Full Windows compilation and GUI animation verification are pending.
+
+## AC-R180 — Fix engine build errors in joint-effector commands (2026-12-08)
+
+Fix two compiler errors discovered in the R179 Windows release build (`build-R67-20261208_160726_467176-7944.log`). The LayerRig `Effectors` creator now obtains its layer position from the public timeline layer list rather than calling the private `Timeline::index_of` (E0624). After `insert_keyframe_at`, it resolves the new keyframe by its **start-frame index**, rather than incorrectly passing a `u32` frame number as the `usize` ordinal to `keyframe_mut` (E0308). A regression test covers creating a joint effector at frame 12; merely casting frame to `usize` would compile but break this case. Root `REVISION` is `AC-R180`. No format/API/IK/render changes. Full Rust compilation and GUI verification remain pending.
+
+## AC-R179 — Fix missing Bone rest-rotation initializer (2026-12-08)
+
+Repair the R177 constructor regression found in the first Windows release build after R178: `crates/doc/src/armature.rs` `Bone::new` now explicitly initializes the newly added `rest_rotation` field to `0.0` (neutral). `Bone::in_shape` and other constructor callers inherit that value via `Bone::new`; no serialized format, IK behavior, FX, or compositor dependency is changed. Source revision stamp is `AC-R179`. The submitted build log failed at E0063 before later crates finished; a full Windows build is still required to determine whether other issues remain.
+
+## AC-R178 — LayerRig effector and joint documentation (2026-12-08)
+
+Document the R177 joint-rotation channel, named bones and joints, generated Locator/fallback MovieClip effectors, and permanently editor-only `Effectors` child layer in the upstream proposal, fork README, engineering index, LayerRig workflow notes and the legacy-armature guide. Distinguish keyed Bones Timeline pose values from the **not yet implemented** Motion Editor joint-rotation curve lane, and preserve the separate legacy-armature documentation. Update the verification matrix and mark source features as not yet compiled/GUI-accepted. No engine, renderer, format or runtime behavior changes; root `REVISION` is `AC-R178`.
+
+## AC-R177 — LayerRig joint rotation and editor-only Effectors (2026-12-08)
+
+Add separate animated joint rotation and T-pose rest-subtree rotation, an on-stage joint-rotation handle, joint/bone names, and a first-action Create Joint Effector command. Each new rig receives an editor-only Normal `Effectors` child layer with generated Locator MovieClip instances; any existing MovieClip on any scene layer can still drive a joint. Locator position/rotation controls its joint. The output evaluator, movie/temporal renderers, FX input, playback and sound explicitly exclude this editor-only layer while the edit Stage draws its guides over regular geometry. The authored pose rotation interpolates on the existing Bones Timeline; a standalone Motion Editor curve lane is **not yet integrated**. Static verification only; Windows Rust build and interactive/renderer tests are pending. [Architecture and API](docs/iqch/layer-rig-joint-effectors.md). Root `REVISION` updated to `AC-R177`.
+
+## AC-R176 — Source revision stamp (2026-12-08)
+
+Fix the stale AC-R173 source label shown by R174/R175 builds. The single root `REVISION` file now carries `AC-R176`, and `build.rs` stamps it into the executable and reruns whenever it changes. The application title, start page, About and diagnostics share the same revision. `ANICRAFT_SHOW_REVISION=ON` is the documented flag; `ANICRAFT_REVISION=ON` remains a compatible fallback. The revision file **must be updated in every future AniCraft source delta**, even if no app code changes. The embedded Craft-Compositor revision stays independent. No IK, reference rendering, document format or other runtime feature is changed by this revision. Build and smoke test pending.
+
+## AC-R175 — Referenced scene overrides and FX previews (2026-12-08)
+
+Source delta for host-only layer visibility, FX and motion blur overrides on referenced scenes, plus reference inspector/Sequence Editor CPU FX previews. Nested MovieClip Stage FX remained a stated limitation. Original source revision label was inadvertently left at AC-R173; corrected in R176.
+
+## AC-R174 — Continuity-aware LayerRig IK (2026-12-08)
+
+Source delta for preserving joint/segment directions when solving neighboring-frame IK poses, with candidate search and regression tests. The legacy armature solver was not changed. Original source revision label was inadvertently left at AC-R173; corrected in R176.
+
+## AC-R173 — Documentation dependency cleanup (2026-12-08)
+
+Reconcile current AniCraft compositor build instructions with `iqch/craft-compositor` `main`, not historical CORE-Rxx or ComposeCraft R12.xx releases. Explain Cargo.lock's reproducible SHA versus a fresh upstream HEAD and add a self-locating Windows dependency-refresh helper. Mark dated integration notes as historical, update fork source labels, and record remaining documentation/source policy conflicts. No renderer, document format or editor protocol behavior is changed. The updater and Rust build were not run in the audit environment. See [current dependency policy](docs/iqch/current-compositor-dependency.md).
+
+> **Reading this changelog:** Older entries describe the build and compatibility requirements **at the time of those revisions**. They are not instructions for the current R173 checkout. For the present library source/lockfile policy, use the link above.
+
 # AC-FX-R22 — 2026-11-28
 
 Integrate published craft-compositor CORE-R18 ROI scheduling into AniCraft. Auto Stage FX use the background coordinator, with small native-stage tile groups and visible requests ahead of look-ahead. Parallelize FX boundary copies/color conversions and tile presentation; keep ordered movie-frame coordination for embedded FX exports and frame-parallel ordinary exports. Refresh editor source rasters from immutable CPU snapshots with state/frame/session checks; retain the Stage join on close. Add ROI pool diagnostics and regression tests. See `docs/composecraft-parallel-rendering.md` for the build/update procedure, limits and unverified status.

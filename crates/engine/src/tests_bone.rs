@@ -52,6 +52,27 @@ pub(crate) fn rigged() -> (Session, u64, u64) {
     (s, b1, b2)
 }
 
+#[test]
+fn skeleton_width_is_layer_setting_and_validated_by_command() {
+    let (mut session, _, _) = rigged();
+    let layer = session.layer;
+    run(&mut session, "bone.set_display_width", json!({"layer":layer.0,"width":175.0}));
+    let rig = session.doc.timeline(session.scene).layer(layer).unwrap().bone_data().unwrap();
+    assert_eq!(rig.display_width, 1.75);
+    assert_eq!(run(&mut session, "bone.info", json!({"layer":layer.0}))["armatures"][0]["display_width"], 175.0);
+    for invalid in [0.0, 301.0, -1.0] {
+        assert!(session.execute("bone.set_display_width", &json!({"layer":layer.0,"width":invalid})).is_err());
+    }
+    assert_eq!(session.doc.timeline(session.scene).layer(layer).unwrap().bone_data().unwrap().display_width, 1.75);
+    run(&mut session, "bone.set_display_opacity", json!({"layer":layer.0,"opacity":35.0}));
+    assert_eq!(session.doc.timeline(session.scene).layer(layer).unwrap().bone_data().unwrap().display_opacity, 0.35);
+    assert_eq!(run(&mut session, "bone.info", json!({"layer":layer.0}))["armatures"][0]["display_opacity"], 35.0);
+    for invalid in [-1.0, 101.0] {
+        assert!(session.execute("bone.set_display_opacity", &json!({"layer":layer.0,"opacity":invalid})).is_err());
+    }
+    assert_eq!(session.doc.timeline(session.scene).layer(layer).unwrap().bone_data().unwrap().display_opacity, 0.35);
+}
+
 fn bone_at(s: &mut Session, frame: u32, bone: u64) -> Value {
     let v = run(s, "bone.info", json!({"frame": frame}));
     v["armatures"][0]["bones"].as_array().unwrap().iter().find(|b| b["id"] == bone).cloned().unwrap()

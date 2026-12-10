@@ -7,7 +7,7 @@ use anicraft_engine::geom::{Affine, Vec2};
 use anicraft_engine::doc::Pixels;
 use egui::{DragValue, Ui, TextureHandle, ColorImage, TextureOptions, Sense};
 use serde_json::{json, Value};
-use std::{collections::{HashMap, HashSet}, fs, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc,atomic::{AtomicBool, Ordering},mpsc::{channel, Receiver, Sender}},time::{Duration, Instant}};
+use std::{collections::{HashMap, HashSet}, fs, io::{self, Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc,atomic::{AtomicBool, Ordering},mpsc::{channel, Receiver, Sender}},time::{Duration, Instant}};
 
 #[derive(Default)]
 pub struct Runtime {
@@ -15,7 +15,9 @@ pub struct Runtime {
     pub sdk: String,
     pub plugins: String,
     pub message: String,
+    clipboard_status: String,
     pub info: Value,
+    renderer_choices: Vec<RendererChoice>,
     pub(crate) info_source: Option<(SymbolId,String,String)>,
     pub tab: usize,
     pub live: bool,
@@ -28,6 +30,7 @@ pub struct Runtime {
     next_playback_render: Option<Instant>,
     last_background_symbol: Option<SymbolId>,
     preview: Option<TextureHandle>,
+    stage_drag_texture: Option<(SymbolId, u64, TextureHandle)>,
     draft: Option<(SymbolId, String, UsdHydraSpec)>,
     worker: Option<Worker>,
     running: Option<Job>,
@@ -35,6 +38,103 @@ pub struct Runtime {
     camera_gesture_active: bool,
 }
 impl Runtime { pub fn new_live() -> Self { let mut runtime = Self::default(); runtime.live = true; runtime } }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RendererChoice { id: String, label: String }
+
+/// Render delegate discovery is a session capability, not a render result.
+/// A failed delegate render/inspection must not remove previously discovered options.
+fn remember_renderer_choices(saved: &mut Vec<RendererChoice>, info: &Value) {
+    let Some(items)=info.get("renderers").and_then(Value::as_array) else {return};
+    let mut next=Vec::new();
+    for item in items {
+        let Some(id)=item.get("id").and_then(Value::as_str).or_else(||item.as_str()) else {continue};
+        if id.is_empty() || next.iter().any(|entry: &RendererChoice|entry.id==id) {continue};
+        let label=item.get("label").and_then(Value::as_str)
+            .unwrap_or_else(||id.strip_suffix("RendererPlugin").unwrap_or(id).trim_start_matches("Hd"));
+        next.push(RendererChoice {id:id.into(),label:label.into()});
+    }
+    if !next.is_empty() {*saved=next;}
+}
+
+const LAST_HYDRA_LOG: &str="anicraft-hydra-last.log";
+fn last_hydra_log_path(helper: &Path) -> PathBuf {
+    helper.parent().unwrap_or_else(||Path::new(".")).join(LAST_HYDRA_LOG)
+}
+
+fn begin_last_hydra_log(path: &Path, request: &Value, sdk: &Path, helper: &Path) -> Result<fs::File,String> {
+    let mut log=fs::File::create(path)
+        .map_err(|e|format!("Cannot write Hydra diagnostic log {}: {e}",path.display()))?;
+    let operation=request.get("operation").and_then(Value::as_str).unwrap_or("unknown");
+    let renderer=request.get("renderer").and_then(Value::as_str).unwrap_or("(automatic)");
+    let scene=request.get("scene").and_then(Value::as_str).unwrap_or("(none)");
+    writeln!(log,"AniCraft Hydra — latest attempt\nOperation: {operation}\nRenderer: {renderer}\nScene: {scene}\nSDK: {}\nHelper: {}\n--- Native output ---",sdk.display(),helper.display())
+        .and_then(|()|log.flush()).map_err(|e|format!("Cannot initialize Hydra log: {e}"))?;
+    Ok(log)
+}
+
+/// Copy the worker's output since the start of this request; the helper process
+/// may be reused, so earlier requests must never leak into the current log.
+fn copy_worker_output(client: &Client, destination: &mut fs::File, position: &mut u64) -> io::Result<()> {
+    let mut source=fs::File::open(client.folder.join("worker.log"))?;
+    let length=source.metadata()?.len();
+    if length<*position {*position=0;}
+    source.seek(SeekFrom::Start(*position))?;
+    let copied=io::copy(&mut source.take(8*1024*1024),destination)?;
+    *position+=copied;
+    destination.flush()
+}
+
+/// Keep log browsing bounded: a native delegate may write megabytes of output.
+fn read_last_hydra_log(path: &Path, maximum: u64) -> io::Result<String> {
+    let mut file=fs::File::open(path)?;
+    let length=file.metadata()?.len();
+    file.seek(SeekFrom::Start(length.saturating_sub(maximum)))?;
+    let mut bytes=Vec::new();
+    file.read_to_end(&mut bytes)?;
+    let prefix=if length>maximum {"[Showing the last part of the log]\n"} else {""};
+    Ok(format!("{prefix}{}",String::from_utf8_lossy(&bytes)))
+}
+
+/// The preview is intentionally bounded, but Copy log must copy the actual file,
+/// not the 64-KiB tail shown in the dock.
+fn full_log_for_clipboard(path: &Path) -> Result<String, String> {
+    const MAX_CLIPBOARD_LOG: u64=16*1024*1024;
+    let len=fs::metadata(path).map_err(|e|format!("Cannot read Hydra log: {e}"))?.len();
+    if len>MAX_CLIPBOARD_LOG {
+        return Err(format!("Hydra log is too large for clipboard ({len} bytes); open the file to read it"));
+    }
+    fs::read(path).map(|bytes|String::from_utf8_lossy(&bytes).into_owned())
+        .map_err(|e|format!("Cannot read Hydra log: {e}"))
+}
+
+/// Egui's queued clipboard output can be lost when the host processes other
+/// platform output in the same frame. On desktop, use the OS clipboard directly
+/// and return any failure to the UI instead of claiming a successful copy.
+fn copy_text_through(text: &str, writer: impl FnOnce(&str) -> Result<(), String>) -> Result<usize, String> {
+    writer(text)?;
+    Ok(text.chars().count())
+}
+
+fn copy_to_system_clipboard(text: &str) -> Result<usize, String> {
+    copy_text_through(text, |value| {
+        let mut clipboard=arboard::Clipboard::new().map_err(|e|format!("Cannot access system clipboard: {e}"))?;
+        clipboard.set_text(value.to_owned()).map_err(|e|format!("Cannot copy to system clipboard: {e}"))
+    })
+}
+
+fn hydra_problem_hints(report: &str) -> Vec<&'static str> {
+    let lower=report.to_ascii_lowercase();
+    let mut hints=Vec::new();
+    if lower.contains("requested api version") && lower.contains("ort version") {
+        hints.push("ONNX Runtime mismatch in a loaded native plugin: API 20 was requested but the installed ORT offers only API 1-17. Check the actual onnxruntime.dll used by the failing delegate. This does not imply that the regular RenderMan CPU delegate is broken or that hydra-render.exe must be replaced.");
+    }
+    if lower.contains("cuda 0.0") || lower.contains("w12014") {
+        hints.push("RenderMan XPU GPU cannot initialize a suitable CUDA device/driver (W12014). This applies to XPU GPU, not the normal RenderMan CPU delegate: if CPU rendering works, keep using it. For XPU GPU check GPU support, NVIDIA driver and CUDA compatibility; rebuilding hydra-render.exe alone will not fix this warning.");
+    }
+    hints
+}
+
 struct Work {
     helper: PathBuf,
     sdk: PathBuf,
@@ -159,6 +259,60 @@ pub fn stage_drag_hit(app: &App, point: Vec2) -> Option<SymbolId> {
     None
 }
 
+/// Ordinary Stage moves do not change the Hydra render signature: the private
+/// embedded image is already a complete raster. Show that image directly while
+/// the normal composited tiles wait for the end of the gesture.
+pub fn fast_drag_active(app: &App) -> bool {
+    if !matches!(app.drag, crate::app::Drag::Move { .. } | crate::app::Drag::SnapMove { .. } | crate::app::Drag::Transform { .. }) {
+        return false;
+    }
+    let chosen = app.s.selected_elements();
+    if chosen.len() != 1 { return false; }
+    let ElementKind::Symbol { symbol, .. } = &chosen[0].1.kind else { return false; };
+    app.s.doc.symbol(*symbol).and_then(|def| def.usd.as_ref()).and_then(|usd| usd.embedded_image.as_ref()).is_some()
+}
+
+/// Lightweight GPU preview of the *same* pixels as the USD symbol; this does
+/// not introduce an ordinary bitmap resource and does not invoke Hydra.
+pub fn paint_fast_drag_preview(app: &mut App, painter: &egui::Painter, origin: egui::Pos2, zoom: f32) {
+    let chosen = app.s.selected_elements();
+    if chosen.len() != 1 { return; }
+    let ElementKind::Symbol { symbol, .. } = &chosen[0].1.kind else { return; };
+    let Some(hydra) = app.s.doc.symbol(*symbol).and_then(|def| def.usd.as_ref()) else { return; };
+    let generation = hydra.cache_generation;
+    let element_id = chosen[0].1.id;
+    let display = app.s.display_list();
+    let Some(item) = display.items.iter().rev().find(|item| item.element == element_id && item.image.is_some() && item.masks.is_none() && item.clip.is_none() && item.warp.is_none()) else { return; };
+    let (Some(Paint::Bitmap { matrix, .. }), Some(image)) = (&item.fill, item.image.as_ref()) else { return; };
+    if app.usd_rt.stage_drag_texture.as_ref().is_none_or(|(id, rev, _)| *id != *symbol || *rev != generation) {
+        let Some(pixels) = hydra.embedded_image.as_ref().and_then(|bitmap| bitmap.pixels()) else { return; };
+        let stride = (pixels.width.max(pixels.height)/1024).max(1) as usize;
+        let w = (pixels.width as usize).div_ceil(stride);
+        let h = (pixels.height as usize).div_ceil(stride);
+        let mut bytes = Vec::with_capacity(w.saturating_mul(h).saturating_mul(4));
+        for y in 0..h { for x in 0..w {
+            let index = ((y*stride*pixels.width as usize)+(x*stride))*4;
+            bytes.extend_from_slice(pixels.rgba.get(index..index+4).unwrap_or(&[0,0,0,0]));
+        }}
+        let texture = painter.ctx().load_texture(format!("usd-drag-{}-{generation}", symbol.0), ColorImage::from_rgba_unmultiplied([w,h],&bytes), TextureOptions::LINEAR);
+        app.usd_rt.stage_drag_texture = Some((*symbol,generation,texture));
+    }
+    let Some((_, _, texture)) = app.usd_rt.stage_drag_texture.as_ref() else { return; };
+    let transform = Affine::translate(origin.x, origin.y).mul(&Affine::scale(zoom, zoom)).mul(&item.transform).mul(matrix);
+    let width = image.width as f32;
+    let height = image.height as f32;
+    let corners = [(0.0,0.0),(width,0.0),(width,height),(0.0,height)];
+    let uvs = [(0.0,0.0),(1.0,0.0),(1.0,1.0),(0.0,1.0)];
+    let mut mesh = egui::Mesh::with_texture(texture.id());
+    for (corner,uv) in corners.into_iter().zip(uvs) {
+        let position = transform.apply(Vec2::new(corner.0,corner.1));
+        if !position.is_finite() { return; }
+        mesh.vertices.push(egui::epaint::Vertex { pos: egui::pos2(position.x,position.y), uv: egui::pos2(uv.0,uv.1), color: egui::Color32::WHITE });
+    }
+    mesh.indices.extend_from_slice(&[0,1,2,0,2,3]);
+    painter.add(egui::Shape::mesh(mesh));
+}
+
 /// The renderer's rectangle is only a hit candidate, not a drawable-alpha hit.
 /// Prevent a failed modified Hydra drag from falling through to normal symbol move.
 pub fn stage_transparent_drag_candidate(app: &App, point: Vec2) -> bool {
@@ -258,10 +412,24 @@ fn spawn_client(helper: &Path, sdk: &Path, plugins: &str) -> Result<Client, Stri
     }
 }
 fn run_worker(helper: &Path, sdk: &Path, plugins: &str, request: &Value, cancel: &AtomicBool, client: &mut Option<Client>) -> Result<(Value,Vec<u8>),String> {
+    let log_path=last_hydra_log_path(helper);
+    // Creating the file truncates the previous attempt. It is never deleted on
+    // success, cancellation, worker crash or application shutdown.
+    let mut log=begin_last_hydra_log(&log_path,request,sdk,helper)?;
+    let operation=request.get("operation").and_then(Value::as_str).unwrap_or("unknown");
+    let renderer=request.get("renderer").and_then(Value::as_str).unwrap_or("(automatic)");
+
     let key=(helper.to_owned(),sdk.to_owned(),plugins.into());
     let reusable=client.as_mut().is_some_and(|c|c.key==key && matches!(c.process.try_wait(),Ok(None)));
-    if !reusable { *client=None; *client=Some(spawn_client(helper,sdk,plugins)?); }
-    let run=(|| {
+    let preparation=if reusable {Ok(())} else {
+        *client=None;
+        spawn_client(helper,sdk,plugins).map(|new_client| {*client=Some(new_client);})
+    };
+    let mut log_position=if reusable {
+        client.as_ref().and_then(|c|fs::metadata(c.folder.join("worker.log")).ok()).map_or(0,|m|m.len())
+    } else {0};
+    let first_position=log_position;
+    let run=preparation.and_then(|()| {
         let c=client.as_mut().ok_or("Hydra worker unavailable")?;
         let response=c.folder.join("response.json");
         if response.exists() { fs::remove_file(&response).map_err(|e|e.to_string())?; }
@@ -271,8 +439,9 @@ fn run_worker(helper: &Path, sdk: &Path, plugins: &str, request: &Value, cancel:
         let started=Instant::now();
         let timeout=Duration::from_secs(request.get("timeout").and_then(Value::as_u64).unwrap_or(60).saturating_add(15));
         loop {
+            copy_worker_output(c,&mut log,&mut log_position).map_err(|e|format!("Cannot capture Hydra output: {e}"))?;
             if cancel.load(Ordering::Relaxed) { return Err("Hydra cancelled".into()); }
-            if started.elapsed()>timeout || fs::metadata(c.folder.join("worker.log")).is_ok_and(|m|m.len()>8*1024*1024) { return Err("Hydra timed out or exceeded log limit".into()); }
+            if started.elapsed()>timeout || log_position.saturating_sub(first_position)>8*1024*1024 { return Err("Hydra timed out or exceeded log limit".into()); }
             if response.exists() { break; }
             if let Some(status)=c.process.try_wait().map_err(|e|e.to_string())? { return Err(format!("hydra-render.exe exited: {status}")); }
             std::thread::sleep(Duration::from_millis(10));
@@ -289,8 +458,20 @@ fn run_worker(helper: &Path, sdk: &Path, plugins: &str, request: &Value, cancel:
         if fs::metadata(&raw).map_err(|e|e.to_string())?.len()!=w*h*4 { return Err("incomplete straight RGBA8 pixels".into()); }
         let pixels=fs::read(raw).map_err(|e|e.to_string())?;
         Ok((info,pixels))
-    })();
-    if run.is_err() { *client=None; }
+    });
+    // Drain the final stderr/stdout even when the helper has already crashed.
+    // This must happen BEFORE dropping Client (its transient worker.log is removed).
+    if let Some(c)=client.as_ref() {
+        if let Err(e)=copy_worker_output(c,&mut log,&mut log_position) {
+            let _=writeln!(log,"[Could not read native worker output: {e}]");
+        }
+    }
+    match &run {
+        Ok((info,_)) => {let _=writeln!(log,"--- Outcome ---\nSUCCESS: {operation}; delegate: {renderer}; response: {}",info.get("ok").and_then(Value::as_bool).unwrap_or(false));},
+        Err(e) => {let _=writeln!(log,"--- Outcome ---\nERROR: {e}");},
+    }
+    let _=log.flush();
+    if run.is_err() {*client=None;}
     run
 }
 fn start(app: &mut App, symbol: SymbolId, spec: UsdHydraSpec, operation: &str) -> Result<(),String> {
@@ -307,7 +488,7 @@ fn start(app: &mut App, symbol: SymbolId, spec: UsdHydraSpec, operation: &str) -
     let helper=std::env::current_exe().map_err(|e|e.to_string())?.parent().ok_or("cannot find application folder")?.join("hydra-render.exe");
     if !helper.is_file() { return Err(format!("hydra-render.exe is missing beside AniCraft: {}",helper.display())); }
     if app.usd_rt.sdk.is_empty() {
-        app.usd_rt.sdk=std::env::var("ANICRAFT_HYDRA_SDK").unwrap_or_else(|_|"C:/Program Files/Side Effects Software/Houdini 22.0.368".into());
+        app.usd_rt.sdk=std::env::var("ANICRAFT_HYDRA_SDK").unwrap_or_else(|_|"C:/Program Files/Side Effects Software/Houdini 22.0.508".into());
     }
     let sdk=PathBuf::from(&app.usd_rt.sdk);
     let plugins=if app.usd_rt.plugins.is_empty() { std::env::var("ANICRAFT_HYDRA_PLUGIN_PATH").unwrap_or_default() } else { app.usd_rt.plugins.clone() };
@@ -402,6 +583,7 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
                             // Inspection metadata belong to the selected object only.
                             // An invisible background job may not overwrite another
                             // selected object's camera list or preview texture.
+                            remember_renderer_choices(&mut app.usd_rt.renderer_choices,&info);
                             if selected(app).is_some_and(|(id,_,_)|id==job.symbol) {
                                 app.usd_rt.info=info.clone();
                                 app.usd_rt.preview_bitmap=None;
@@ -411,6 +593,13 @@ pub fn poll(app: &mut App, ctx: &egui::Context) {
                                 let result=fs::write(&temporary,pixels).map_err(|e|e.to_string())
                                     .and_then(|_|app.s.execute("usd.cache",&json!({"symbol":job.symbol.0,"at":job.frame,"signature":job.signature,"path":temporary.to_string_lossy()})).map(|_|()).map_err(|e|e.to_string()));
                                 let _=fs::remove_file(temporary);
+                                // USD cache is installed through Session::execute (a non-history
+                                // command). The stage owns a separate tile/render-service cache;
+                                // clearing only Session::dl_cache is not sufficient to replace
+                                // the previous camera image on the canvas.
+                                if result.is_ok() {
+                                    app.stage_cache.refresh_embedded_image();
+                                }
                                 app.usd_rt.message=match result {Ok(())=>"Hydra image updated".into(),Err(e)=>e};
                                 ctx.request_repaint();
                             } else {app.usd_rt.message="Hydra scene inspected".into();}
@@ -582,8 +771,34 @@ fn camera_vertical_sliders(ui: &mut Ui, spec: &mut UsdHydraSpec, height: f32) {
     });
 }
 
-fn controls(ui: &mut Ui, spec: &mut UsdHydraSpec, info: &Value, tab: usize, preview: Option<&TextureHandle>) {
+fn renderer_picker(ui: &mut Ui, spec: &mut UsdHydraSpec, choices: &[RendererChoice], max_width: f32) {
+    ui.label("Renderer");
+    let label=choices.iter().find(|choice|choice.id==spec.renderer)
+        .map_or(spec.renderer.as_str(),|choice|choice.label.as_str());
+    egui::ComboBox::from_id_salt("usd-renderer-delegate")
+        .width(max_width.clamp(56.0,240.0))
+        .selected_text(if label.is_empty() {"Choose renderer…"} else {label})
+        .show_ui(ui, |ui| {
+            for choice in choices {
+                if ui.selectable_label(spec.renderer==choice.id,&choice.label).on_hover_text(&choice.id).clicked() {
+                    spec.renderer=choice.id.clone();
+                    spec.renderer_settings.clear();
+                }
+            }
+            if choices.is_empty() {ui.label("No renderer discovered yet");}
+        });
+}
+fn controls(ui: &mut Ui, spec: &mut UsdHydraSpec, info: &Value, choices: &[RendererChoice], tab: usize, preview: Option<&TextureHandle>) {
     if tab==0 {
+        // Renderer and resolution are on one row above all camera controls.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let width = ui.available_width();
+            renderer_picker(ui, spec, choices, (width - 280.0).max(56.0));
+            ui.label("Resolution");
+            ui.add_sized([54.0, 20.0], DragValue::new(&mut spec.width).prefix("W ").range(1..=8192));
+            ui.add_sized([54.0, 20.0], DragValue::new(&mut spec.height).prefix("H ").range(1..=8192));
+        });
         camera_fields(ui,spec,info);
         ui.separator();
         let (preview_width,preview_height)=camera_preview_geometry(ui.available_width(),spec.width,spec.height);
@@ -612,9 +827,6 @@ fn controls(ui: &mut Ui, spec: &mut UsdHydraSpec, info: &Value, tab: usize, prev
         });
     } else {
         ui.horizontal(|ui| {ui.label("Scene");ui.text_edit_singleline(&mut spec.scene);});
-        ui.horizontal(|ui| {ui.label("Renderer");ui.text_edit_singleline(&mut spec.renderer);});
-        if let Some(renderers)=info.get("renderers").and_then(Value::as_array) { for item in renderers {if let Some(name)=item.get("id").and_then(Value::as_str).or_else(||item.as_str()) {if ui.small_button(item.get("label").and_then(Value::as_str).unwrap_or(name)).clicked() {spec.renderer=name.into();spec.renderer_settings.clear();}}} }
-        ui.horizontal(|ui| {ui.label("Width");ui.add(DragValue::new(&mut spec.width).range(1..=8192));ui.label("Height");ui.add(DragValue::new(&mut spec.height).range(1..=8192));});
         ui.horizontal(|ui| {ui.label("Samples");ui.add(DragValue::new(&mut spec.samples).range(1..=1_048_576));});
         ui.horizontal(|ui| {ui.label("Iterations");ui.add(DragValue::new(&mut spec.iterations).range(1..=4096));});
         ui.horizontal(|ui| {ui.label("Timeout (s)");ui.add(DragValue::new(&mut spec.timeout).range(1..=3600));});
@@ -688,7 +900,7 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         }
     });
     ui.separator();
-    controls(ui,&mut spec,&app.usd_rt.info,app.usd_rt.tab,app.usd_rt.preview.as_ref());
+    controls(ui,&mut spec,&app.usd_rt.info,&app.usd_rt.renderer_choices,app.usd_rt.tab,app.usd_rt.preview.as_ref());
     if app.usd_rt.tab==1 {
         ui.separator();
         ui.horizontal(|ui| {
@@ -733,7 +945,42 @@ pub fn panel(app: &mut App, ui: &mut Ui) {
         app.usd_rt.camera_gesture_active=false;
     }
     app.usd_rt.draft=Some((symbol,spec.signature().unwrap_or_default(),spec));
-    ui.separator();ui.label(&app.usd_rt.message);
+    ui.separator();
+    ui.label(&app.usd_rt.message);
+    hydra_log_panel(ui,&mut app.usd_rt.clipboard_status);
+}
+
+fn hydra_log_panel(ui: &mut Ui, clipboard_status: &mut String) {
+    let Ok(exe)=std::env::current_exe() else {return};
+    let path=last_hydra_log_path(&exe);
+    ui.collapsing("Last Hydra attempt / error log", |ui| {
+        ui.horizontal(|ui| {
+            if ui.small_button("Copy path").clicked() {
+                *clipboard_status=match copy_to_system_clipboard(&path.to_string_lossy()) {
+                    Ok(_)=>"Hydra log path copied to system clipboard".into(),
+                    Err(e)=>e,
+                };
+            }
+            ui.add(egui::Label::new(path.display().to_string()).truncate())
+                .on_hover_text(path.display().to_string());
+        });
+        match read_last_hydra_log(&path,64*1024) {
+            Ok(report) => {
+                if ui.small_button("Copy log").clicked() {
+                    *clipboard_status=match full_log_for_clipboard(&path).and_then(|text|copy_to_system_clipboard(&text)) {
+                        Ok(characters)=>format!("Complete Hydra log copied ({characters} characters)"),
+                        Err(e)=>e,
+                    };
+                }
+                for hint in hydra_problem_hints(&report) {ui.label(hint);}
+                let mut display=report;
+                ui.add_sized([ui.available_width().max(120.0),160.0],
+                    egui::TextEdit::multiline(&mut display).font(egui::TextStyle::Monospace).interactive(false));
+            },
+            Err(e) => {ui.label(format!("No Hydra log available: {e}"));},
+        }
+        if !clipboard_status.is_empty() {ui.label(clipboard_status.as_str());}
+    });
 }
 
 fn scene_tree(ui: &mut Ui, spec: &mut UsdHydraSpec, info: &Value, filter: &mut String, collapsed: &mut std::collections::HashSet<String>) {
@@ -890,5 +1137,83 @@ mod background_refresh_tests {
         let priority=refresh_order(candidates,Some(b));
         assert_eq!(priority.first(),Some(&b));
         assert!(priority.contains(&a));
+    }
+}
+
+
+#[cfg(test)]
+mod hydra_diagnostics_tests {
+    use super::{begin_last_hydra_log,copy_text_through,full_log_for_clipboard,hydra_problem_hints,last_hydra_log_path,read_last_hydra_log,remember_renderer_choices,RendererChoice};
+    use serde_json::json;
+    use std::{fs,io::Write,path::Path};
+
+    #[test]
+    fn copied_hydra_log_uses_complete_file_not_preview_and_propagates_errors() {
+        let dir=std::env::temp_dir().join(format!("anicraft-hydra-clipboard-test-{}-{:?}",std::process::id(),std::thread::current().id()));
+        fs::create_dir_all(&dir).expect("test folder");
+        let path=dir.join("hydra-last.log");
+        let expected=format!("initial diagnostic\n{}\nfinal failure", "X".repeat(70*1024));
+        fs::write(&path,&expected).expect("write full log");
+        let preview=read_last_hydra_log(&path,64*1024).expect("preview");
+        assert!(!preview.contains("initial diagnostic"));
+        let complete=full_log_for_clipboard(&path).expect("full log");
+        let mut copied=String::new();
+        let chars=copy_text_through(&complete,|value| {copied=value.to_owned();Ok(())}).expect("copied");
+        assert_eq!(chars,expected.chars().count());
+        assert_eq!(copied,expected);
+        assert_eq!(copy_text_through("test",|_|Err("clipboard unavailable".into())).unwrap_err(),"clipboard unavailable");
+        fs::remove_file(path).expect("remove log");
+        fs::remove_dir(dir).expect("remove folder");
+    }
+
+    #[test]
+    fn xpu_errors_explain_runtime_and_cuda_separately() {
+        let hints=hydra_problem_hints("The requested API version [20] is not available. Current ORT version is 1.17.1\nW12014: installed NVIDIA driver supports only CUDA 0.0");
+        assert_eq!(hints.len(),2);
+        assert!(hints[0].contains("ONNX Runtime"));
+        assert!(hints[1].contains("CUDA"));
+        assert!(hints[1].contains("CPU"));
+        assert!(hints[0].contains("CPU"));
+        assert!(hydra_problem_hints("render succeeded").is_empty());
+        assert!(hydra_problem_hints("Renderer: HdPrmanRendererPlugin\nRenderMan CPU render succeeded").is_empty());
+    }
+
+    #[test]
+    fn remembered_delegates_survive_failed_or_incomplete_inspection() {
+        let mut saved=Vec::new();
+        remember_renderer_choices(&mut saved,&json!({"renderers":[
+            {"id":"HdArnoldRendererPlugin","label":"Arnold"},
+            {"id":"HdPrmanRendererPlugin","label":"RenderMan"}
+        ]}));
+        assert_eq!(saved.len(),2);
+        remember_renderer_choices(&mut saved,&json!({"ok":false,"error":"delegate crashed"}));
+        remember_renderer_choices(&mut saved,&json!({"renderers":[]}));
+        assert_eq!(saved[0].label,"Arnold");
+        assert_eq!(saved[1].id,"HdPrmanRendererPlugin");
+        remember_renderer_choices(&mut saved,&json!({"renderers":[{"id":"Karma","label":"Karma"}]}));
+        assert_eq!(saved,[RendererChoice{id:"Karma".into(),label:"Karma".into()}]);
+    }
+
+    #[test]
+    fn last_attempt_log_is_truncated_and_retained_after_error() {
+        let dir=std::env::temp_dir().join(format!("anicraft-hydra-log-test-{}-{:?}",std::process::id(),std::thread::current().id()));
+        fs::create_dir_all(&dir).expect("test folder");
+        let helper=dir.join("hydra-render.exe");
+        let path=last_hydra_log_path(&helper);
+        {
+            let mut log=begin_last_hydra_log(&path,&json!({"operation":"render","renderer":"Arnold"}),Path::new("C:/SDK"),&helper).expect("first log");
+            writeln!(log,"ERROR: previous crash").expect("write first error");
+        }
+        {
+            let mut log=begin_last_hydra_log(&path,&json!({"operation":"render","renderer":"RenderMan"}),Path::new("C:/SDK"),&helper).expect("second log");
+            writeln!(log,"ERROR: latest crash").expect("write second error");
+        }
+        let content=read_last_hydra_log(&path,65536).expect("saved log");
+        assert!(content.contains("RenderMan"));
+        assert!(content.contains("latest crash"));
+        assert!(!content.contains("Arnold"));
+        assert!(!content.contains("previous crash"));
+        fs::remove_file(&path).expect("remove test log");
+        fs::remove_dir(&dir).expect("remove test folder");
     }
 }

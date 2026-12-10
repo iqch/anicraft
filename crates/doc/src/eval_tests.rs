@@ -1339,3 +1339,98 @@ fn movie_frame_coordinates_honor_explicit_first_scene_duration() {
     assert_eq!(d.locate(18), (1, 6));
     assert_eq!(d.scene_start(1), 12);
 }
+
+#[test]
+fn editor_only_effectors_are_stage_guides_but_never_movie_frames() {
+    let mut doc = Document::default();
+    let layer_id = LayerId(701);
+    let mut controller = Layer::new(layer_id, "Effectors");
+    controller.editor_only = true;
+    controller.keyframe_mut(0).unwrap().elements.push(Arc::new(shape_el(702, 25.0)));
+    doc.timeline_mut(0).layers.insert(0, Arc::new(controller));
+
+    let editor = evaluate_scene(&doc, 0, 0);
+    assert!(editor.items.iter().any(|item| item.layer == layer_id && item.guide));
+    let rendered = evaluate(&doc, 0);
+    assert!(rendered.items.iter().all(|item| item.layer != layer_id), "editor geometry leaked into export");
+    let data = serde_json::to_string(&doc).unwrap();
+    let decoded: Document = serde_json::from_str(&data).unwrap();
+    assert!(decoded.timeline(0).layer(layer_id).unwrap().editor_only);
+    assert!(evaluate(&decoded, 0).items.iter().all(|item| item.layer != layer_id));
+}
+
+fn effector_test_clip(id: ElementId, position: Vec2, radians: f32) -> Arc<Element> {
+    Arc::new(Element {
+        id,
+        name: format!("driver_{}", id.0),
+        transform: Affine::translate(position.x, position.y).mul(&Affine::rotate(radians)),
+        color: ColorEffect::default(),
+        kind: ElementKind::Symbol {
+            symbol: SymbolId(9900), loop_mode: crate::LoopMode::Loop, first_frame: 0,
+            playback: Default::default(), blend: Default::default(), filters: Vec::new(),
+            events: Vec::new(), pivot: None,
+        },
+    })
+}
+
+#[test]
+fn animated_clip_effector_follows_every_frame_even_past_original_reach() {
+    let mut doc = Document::default();
+    let host = doc.timeline(0).layers[0].id;
+    let mut driver_layer = Layer::new(LayerId(9910), "Effectors");
+    driver_layer.editor_only = true;
+    let mut first = Keyframe::new(0, 10);
+    first.elements.push(effector_test_clip(ElementId(9911), Vec2::new(60.0, 0.0), 0.0));
+    first.tween = Some(Tween { easing: Easing::Linear, ..Default::default() });
+    let mut last = Keyframe::new(10, 1);
+    last.elements.push(effector_test_clip(ElementId(9911), Vec2::new(140.0, 20.0), 0.0));
+    driver_layer.keyframes = vec![Arc::new(first), Arc::new(last)];
+    doc.timeline_mut(0).layers.push(Arc::new(driver_layer));
+    let mut bone = crate::armature::Bone::new(crate::armature::BoneId(9912), ElementId(9913), ElementId(9914), Vec2::ZERO, Vec2::new(60.0, 0.0), Affine::IDENTITY);
+    bone.layer_joint = true;
+    let rig = crate::armature::Armature {
+        bones: vec![bone],
+        joint_effectors: vec![crate::armature::JointEffector { joint: ElementId(9914), clip: ElementId(9911), strength: 1.0, rotation_offset: None }],
+        ..Default::default()
+    };
+    for frame in [0, 2, 5, 8, 10, 20] {
+        let pose = scene_effectored_pose(&doc, doc.timeline(0), &rig, &crate::armature::Pose::default(), host, frame);
+        let tip = crate::armature::bones_at(&rig, &[], &pose)[0].tail;
+        let sampled = frame.min(10);
+        let target = Vec2::new(60.0 + 8.0 * sampled as f32, 2.0 * sampled as f32);
+        assert!(tip.distance(target) < 0.75, "joint detached from the animated clip on frame {frame}: {}", tip.distance(target));
+    }
+}
+
+#[test]
+fn parent_effector_rotation_precedes_child_effector_position_solving() {
+    let mut doc = Document::default();
+    let host = doc.timeline(0).layers[0].id;
+    let mut drivers = Layer::new(LayerId(9920), "Effectors");
+    drivers.editor_only = true;
+    let mut first = Keyframe::new(0, 10);
+    first.elements.push(effector_test_clip(ElementId(9921), Vec2::ZERO, 0.0));
+    first.elements.push(effector_test_clip(ElementId(9922), Vec2::new(110.0, 30.0), 0.0));
+    first.tween = Some(Tween { easing: Easing::Linear, ..Default::default() });
+    let mut last = Keyframe::new(10, 1);
+    last.elements.push(effector_test_clip(ElementId(9921), Vec2::ZERO, std::f32::consts::FRAC_PI_2));
+    last.elements.push(effector_test_clip(ElementId(9922), Vec2::new(90.0, 90.0), 0.0));
+    drivers.keyframes = vec![Arc::new(first), Arc::new(last)];
+    doc.timeline_mut(0).layers.push(Arc::new(drivers));
+    let mut a = crate::armature::Bone::new(crate::armature::BoneId(9923), ElementId(9924), ElementId(9925), Vec2::ZERO, Vec2::new(70.0, 0.0), Affine::IDENTITY);
+    let mut b = crate::armature::Bone::new(crate::armature::BoneId(9926), ElementId(9925), ElementId(9927), Vec2::new(70.0, 0.0), Vec2::new(140.0, 0.0), Affine::IDENTITY);
+    a.layer_joint = true;
+    b.layer_joint = true;
+    let rig = crate::armature::Armature {
+        bones: vec![a, b],
+        joint_effectors: vec![
+            crate::armature::JointEffector { joint: ElementId(9924), clip: ElementId(9921), strength: 1.0, rotation_offset: Some(0.0) },
+            crate::armature::JointEffector { joint: ElementId(9927), clip: ElementId(9922), strength: 1.0, rotation_offset: None },
+        ],
+        ..Default::default()
+    };
+    let pose = scene_effectored_pose(&doc, doc.timeline(0), &rig, &crate::armature::Pose::default(), host, 10);
+    let tip = crate::armature::bones_at(&rig, &[], &pose).iter().find(|b| b.id == crate::armature::BoneId(9926)).unwrap().tail;
+    assert!(tip.distance(Vec2::new(90.0, 90.0)) < 3.0, "rotating the root effector displaced the child from its controller: {tip:?}");
+    assert!((pose.joint_rotation(&rig, ElementId(9924)) - std::f32::consts::FRAC_PI_2).abs() < 0.01);
+}

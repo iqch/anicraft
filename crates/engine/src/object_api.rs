@@ -1,5 +1,5 @@
 //! Transport-independent authored-object reads, file copies and FX schema validation.
-use crate::{Session, doc::{Document, Element, ElementKind, Layer, LayerId, LayerKind, Scene, Stage, Timeline, references::{apply_scene_visibility, apply_scene_motion_blur}}, format, cmds_template, sequence_eval::SequenceResolver};
+use crate::{Session, doc::{Document, Element, ElementKind, Layer, LayerId, LayerKind, Scene, Stage, Timeline, references::apply_scene_overrides}, format, cmds_template, sequence_eval::SequenceResolver};
 use serde_json::{Value, json};
 use std::{collections::HashMap, path::{Path, PathBuf}};
 
@@ -77,7 +77,7 @@ pub fn scene_params(s: &Scene, st: &Stage) -> Value {
     json!({"name":s.name,"description":s.description,"duration_frames":s.duration_frames,"frame_count":s.frame_count(),"stage":stage(st),"guides":s.guides})
 }
 pub fn scene_value(s: &Scene, st: &Stage, index: usize, reference: Option<&Value>) -> Value {
-    json!({"name":s.name,"index":index,"reference":reference,"read_only":reference.is_some(),"available":true,"parameters":scene_params(s,st),"timeline":tree_with_keys(&s.timeline,reference.is_some())})
+    json!({"name":s.name,"index":index,"reference":reference,"read_only":reference.is_some(),"available":true,"parameters":scene_params(s,st),"timeline":tree_with_keys(s.resolved_timeline.as_ref().unwrap_or(&s.timeline),reference.is_some())})
 }
 pub fn contents(s: &Session) -> Value {
     let mut scenes: Vec<_> = s.doc.scenes.iter().enumerate().map(|(i, sc)| scene_value(sc,&s.doc.stage,i,None)).collect();
@@ -95,8 +95,7 @@ pub fn contents(s: &Session) -> Value {
                     if kind == "scenes" {
                         for (i, sc) in doc.scenes.iter().enumerate() {
                             let mut sc = sc.as_ref().clone();
-                            apply_scene_visibility(&mut sc.timeline,&s.doc.references.scene_visibility,&link.namespace,&sc.name);
-                            apply_scene_motion_blur(&mut sc.timeline,&s.doc.references.scene_motion_blur,&link.namespace,&sc.name);
+                            apply_scene_overrides(&mut sc.timeline,&s.doc.references,&link.namespace,&sc.name);
                             external.push(scene_value(&sc,&doc.stage,i,Some(&identity)));
                         }
                     }
@@ -143,7 +142,7 @@ pub fn lower_read(s: &Session, p: &Value) -> ApiResult<Value> {
     check_revision(s,p)?;
     let scene = p["scene"].as_u64().and_then(|x|usize::try_from(x).ok()).and_then(|x|s.doc.scenes.get(x)).ok_or_else(||reference("Scene no longer exists"))?;
     let layer = LayerId(p["layer"].as_u64().ok_or_else(||param("layer id required"))?);
-    let l = scene.timeline.layer(layer).ok_or_else(||reference("Layer no longer exists"))?;
+    let l = scene.resolved_timeline.as_ref().unwrap_or(&scene.timeline).layer(layer).ok_or_else(||reference("Layer no longer exists"))?;
     if let Some(start) = p.get("start") {
         let start = start.as_u64().and_then(|x|u32::try_from(x).ok()).ok_or_else(||param("start must be an unsigned frame"))?;
         let key = l.keyframe_starting_at(start).and_then(|i|l.keyframes.get(i)).ok_or_else(||reference("Keyframe no longer exists"))?;
@@ -284,4 +283,34 @@ pub fn set_metadata(s:&mut Session,p:&Value)->ApiResult<Value> {
     if value.to_string().len()>8*1024*1024 {return Err(param("Metadata too large"));}
     s.set_user_metadata(value.clone());
     Ok(metadata(s))
+}
+
+#[cfg(test)]
+mod extended_scene_read_tests {
+    use super::*;
+    use crate::doc::{LayerFx, SceneExtension, SceneSource};
+    use std::sync::Arc;
+
+    #[test]
+    fn document_contents_and_layer_read_preserve_inherited_fx() {
+        let mut doc = Document::default();
+        let inherited_id = doc.timeline(0).layers[0].id;
+        doc.timeline_mut(0).layer_mut(inherited_id).unwrap().fx_stack.push(LayerFx {
+            instance_id: 712, package: crate::doc::COMPOSECRAFT_FX_PACKAGE.into(),
+            enabled: true, parameters: Default::default(),
+        });
+        let mut extension = Scene::new("Derived");
+        extension.extension = Some(SceneExtension {
+            source: SceneSource::Local { scene: 0 }, insertions: Vec::new(), overrides: Vec::new(), usd_views: Vec::new() });
+        doc.scenes.push(Arc::new(extension));
+        doc.rebuild_scene_extensions();
+        let session = Session::new(doc);
+        let overview = contents(&session);
+        assert_eq!(overview["scenes"][1]["timeline"][0]["parameters"]["id"], inherited_id.0);
+        assert_eq!(overview["scenes"][1]["timeline"][0]["parameters"]["fx_stack"][0]["instance_id"], 712);
+        assert_eq!(overview["scenes"][1]["timeline"][0]["parameters"]["fx_stack"][0]["enabled"], true);
+        let read = lower_read(&session, &json!({"scene": 1, "layer": inherited_id.0, "revision": session.revision})).unwrap();
+        assert_eq!(read["parameters"]["fx_stack"][0]["instance_id"], 712);
+        assert!(session.doc.scenes[1].timeline.layers.is_empty());
+    }
 }

@@ -365,7 +365,7 @@ impl KeptScript<'_> {
 pub const MAX_LISTED_SCRIPTS: usize = 1_000;
 
 fn layer_plays(tl: &Timeline, index: usize) -> bool {
-    tl.layers.get(index).is_some_and(|l| l.visible && !matches!(l.kind, LayerKind::Folder | LayerKind::Guide)) && !tl.hidden_by_folder(index)
+    tl.layers.get(index).is_some_and(|l| l.visible && !l.editor_only && !matches!(l.kind, LayerKind::Folder | LayerKind::Guide)) && !tl.hidden_by_folder(index)
 }
 
 /// Every kept script in the document: the scenes' first, then the symbols'.

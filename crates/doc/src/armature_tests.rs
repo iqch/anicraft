@@ -30,6 +30,25 @@ fn chain() -> (Armature, Vec<Arc<Element>>) {
     (arm, vec![instance(ROOT, 100.0, 100.0), instance(ARM, 200.0, 100.0), instance(HAND, 300.0, 100.0)])
 }
 
+#[test]
+fn skeleton_display_settings_roundtrip_and_legacy_defaults() {
+    let previous = Armature::default();
+    let previous_json = serde_json::to_value(&previous).unwrap();
+    assert!(previous_json.get("display_width").is_none(), "the default does not change older document output");
+    assert_eq!(serde_json::from_value::<Armature>(previous_json).unwrap().display_width, 1.0);
+
+    let mut configured = previous;
+    configured.display_width = 2.25;
+    configured.display_opacity = 0.42;
+    let saved = serde_json::to_value(&configured).unwrap();
+    let restored: Armature = serde_json::from_value(saved).unwrap();
+    assert_eq!(restored.display_width, 2.25);
+    assert_eq!(restored.display_opacity, 0.42);
+
+    let too_wide: Armature = serde_json::from_value(serde_json::json!({"display_width": 999.0})).unwrap();
+    assert_eq!(too_wide.display_width, 3.0, "malformed document width must be bounded");
+}
+
 fn hand_end(arm: &Armature, els: &[Arc<Element>], pose: &Pose) -> Vec2 {
     place(arm, els, pose)[&HAND].apply(Vec2::new(100.0, 0.0))
 }
@@ -324,7 +343,7 @@ fn sanitize_repairs_hostile_slides() {
     assert!(arm.sanitize());
     let b = arm.bone(B2).unwrap();
     assert_eq!((b.slide_x, b.slide_y, b.spring), (None, Some(Limits { min: -MAX_SLIDE, max: MAX_SLIDE }), None));
-    let mut p = Pose(vec![JointAngle { bone: B2, angle: 0.0, x: f32::NAN, y: -1e20, push_along: 0.0, push_normal: 0.0, push_scale: 0.0 }]);
+    let mut p = Pose(vec![JointAngle { bone: B2, angle: 0.0, turn: 0.0, root_turn: 0.0, x: f32::NAN, y: -1e20, push_along: 0.0, push_normal: 0.0, push_scale: 0.0 }]);
     assert!(p.sanitize());
     assert_eq!(p.slide(B2), Vec2::new(0.0, -MAX_SLIDE));
     // Older poses (no slides) still read; slides of 0 are not written.
@@ -701,7 +720,7 @@ fn joint_effector_roundtrip_does_not_conflict_with_pin_or_sticky() {
     let mut bone = Bone::new(a, root, tip, Vec2::ZERO, Vec2::new(50.0, 0.0), Affine::IDENTITY);
     bone.layer_joint = true;
     let mut rig = Armature { bones: vec![bone], ..Default::default() };
-    rig.joint_effectors.push(crate::armature::JointEffector { joint: tip, clip: ElementId(9999), strength: 0.75 });
+    rig.joint_effectors.push(crate::armature::JointEffector { joint: tip, clip: ElementId(9999), strength: 0.75, rotation_offset: None });
     rig.set_joint_sticky(tip, Some(0.8));
     rig.set_joint_pin(tip, true);
     rig.sanitize();
@@ -710,4 +729,195 @@ fn joint_effector_roundtrip_does_not_conflict_with_pin_or_sticky() {
     let text = serde_json::to_string(&rig).unwrap();
     let loaded: Armature = serde_json::from_str(&text).unwrap();
     assert_eq!(loaded.joint_effector(tip), rig.joint_effector(tip));
+}
+
+/// Regression: adjacent frame targets have two mirror-equivalent solutions. The LayerRig IK
+/// solver must prefer the previous elbow branch, not an endpoint-only mirror solution.
+#[test]
+fn ik_neighbouring_frames_keep_bone_world_directions() {
+    let mut a = Bone::new(B1, ROOT, ARM, Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Affine::IDENTITY);
+    let mut b = Bone::new(B2, ARM, HAND, Vec2::new(100.0, 0.0), Vec2::new(200.0, 0.0), Affine::IDENTITY);
+    a.layer_joint = true;
+    b.layer_joint = true;
+    let rig = Armature { bones: vec![a, b], ..Default::default() };
+    let mut first = Pose::default();
+    first.set(B1, 0.0);
+    first.set(B2, FRAC_PI_2);
+    let before = bones_at(&rig, &[], &first);
+    let first_end = before.iter().find(|b| b.id == B2).unwrap().tail;
+    let next_target = first_end + Vec2::new(2.0, -1.0);
+    let solved = solve(&rig, &[], &first, B2, Vec2::new(200.0, 0.0), next_target).unwrap();
+    assert!(solved.error <= 0.5, "next frame missed by {}", solved.error);
+    let after = bones_at(&rig, &[], &solved.pose);
+    for bone_id in [B1, B2] {
+        let p = before.iter().find(|b| b.id == bone_id).unwrap();
+        let q = after.iter().find(|b| b.id == bone_id).unwrap();
+        let a = p.tail - p.head;
+        let b = q.tail - q.head;
+        let delta = a.cross(b).atan2(a.dot(b)).abs();
+        assert!(delta < 0.2, "bone {bone_id:?} flipped {delta} radians for a 2 px drag");
+        assert!((solved.pose.angle(bone_id) - first.angle(bone_id)).abs() < 0.2);
+    }
+}
+
+/// The 90-degree region is a *preference*, not an unrequested permanent joint limit. The
+/// artist can still drag a bone over 180 degrees by giving a sufficiently large target jump.
+#[test]
+fn ik_large_target_displacement_is_not_permanently_clamped_to_90_degrees() {
+    let mut b = Bone::new(B1, ROOT, ARM, Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Affine::IDENTITY);
+    b.layer_joint = true;
+    let rig = Armature { bones: vec![b], ..Default::default() };
+    // The requested point is opposite the original bone; the continuity preference must
+    // give way to a real large movement rather than becoming a permanent joint limit.
+    let target = Vec2::new(-99.5, 0.5);
+    let solved = solve(&rig, &[], &Pose::default(), B1, Vec2::new(100.0, 0.0), target).unwrap();
+    assert!(solved.error < 20.0, "the unrestricted recovery branch did not engage: {}", solved.error);
+    assert!(solved.pose.angle(B1).abs() > FRAC_PI_2);
+}
+
+#[test]
+fn ik_zero_move_at_a_singularity_preserves_the_authored_pose() {
+    let mut a = Bone::new(B1, ROOT, ARM, Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Affine::IDENTITY);
+    let mut b = Bone::new(B2, ARM, HAND, Vec2::new(100.0, 0.0), Vec2::new(200.0, 0.0), Affine::IDENTITY);
+    a.layer_joint = true;
+    b.layer_joint = true;
+    let rig = Armature { bones: vec![a, b], ..Default::default() };
+    let mut authored = Pose::default();
+    authored.set(B1, 0.18);
+    authored.set(B2, -0.36);
+    let target = bones_at(&rig, &[], &authored).iter().find(|b| b.id == B2).unwrap().tail;
+    let solved = solve(&rig, &[], &authored, B2, Vec2::new(200.0, 0.0), target).unwrap();
+    assert!(solved.error <= IK_TOLERANCE);
+    assert_eq!(solved.pose.angle(B1), authored.angle(B1));
+    assert_eq!(solved.pose.angle(B2), authored.angle(B2));
+}
+
+/// LayerRig is a whole-layer topology, not a chain of symbol instances. A nearby IK move must
+/// keep a sibling's pose intact and must not translate the shared root as an easy shortcut.
+#[test]
+fn layer_rig_ik_nearby_target_preserves_root_slide_and_sibling() {
+    let mut a = Bone::new(B1, ROOT, ARM, Vec2::new(0.0, 0.0), Vec2::new(100.0, 0.0), Affine::IDENTITY);
+    let mut b = Bone::new(B2, ARM, HAND, Vec2::new(100.0, 0.0), Vec2::new(180.0, 0.0), Affine::IDENTITY);
+    let mut sibling = Bone::new(BoneId(22), ROOT, ElementId(13), Vec2::new(0.0, 0.0), Vec2::new(0.0, -80.0), Affine::IDENTITY);
+    for bone in [&mut a, &mut b, &mut sibling] { bone.layer_joint = true; }
+    a.slide_x = Some(Limits { min: -100.0, max: 100.0 });
+    a.slide_y = Some(Limits { min: -100.0, max: 100.0 });
+    let rig = Armature { bones: vec![a, b, sibling], ..Default::default() };
+    let mut start = Pose::default();
+    start.set(B1, 0.12);
+    start.set(B2, 1.1);
+    start.set(BoneId(22), -0.2);
+    let initial = bones_at(&rig, &[], &start);
+    let tip = initial.iter().find(|b| b.id == B2).unwrap().tail;
+    let result = solve(&rig, &[], &start, B2, Vec2::new(180.0, 0.0), tip + Vec2::new(1.0, 2.0)).unwrap();
+    assert!(result.error <= 0.5, "modern LayerRig missed target by {}", result.error);
+    assert_eq!(result.pose.angle(BoneId(22)), -0.2, "sibling branch changed");
+    assert_eq!(result.pose.slide(B1), Vec2::ZERO, "small rotation moved the shared root");
+    assert!((result.pose.angle(B1) - start.angle(B1)).abs() < 0.2);
+    assert!((result.pose.angle(B2) - start.angle(B2)).abs() < 0.2);
+}
+
+#[test]
+fn layer_rig_continuous_ik_still_respects_pins_and_joint_limits() {
+    let mut a = Bone::new(B1, ROOT, ARM, Vec2::new(0.0, 0.0), Vec2::new(80.0, 0.0), Affine::IDENTITY);
+    let mut b = Bone::new(B2, ARM, HAND, Vec2::new(80.0, 0.0), Vec2::new(150.0, 0.0), Affine::IDENTITY);
+    a.layer_joint = true;
+    b.layer_joint = true;
+    a.limits = Some(Limits { min: -0.1, max: 0.1 });
+    b.limits = Some(Limits { min: -0.25, max: 0.25 });
+    let mut rig = Armature { bones: vec![a, b], ..Default::default() };
+    let solved = solve(&rig, &[], &Pose::default(), B2, Vec2::new(150.0, 0.0), Vec2::new(60.0, 110.0)).unwrap();
+    assert!(solved.pose.angle(B1).abs() <= 0.10001);
+    assert!(solved.pose.angle(B2).abs() <= 0.25001);
+    rig.set_joint_pin(ARM, true);
+    let pinned = solve(&rig, &[], &Pose::default(), B2, Vec2::new(150.0, 0.0), Vec2::new(60.0, 110.0)).unwrap();
+    assert_eq!(pinned.pose.angle(B1), 0.0);
+    assert_eq!(pinned.chain, 1);
+    rig.set_joint_pin(HAND, true);
+    let frozen = solve(&rig, &[], &Pose::default(), B2, Vec2::new(150.0, 0.0), Vec2::new(60.0, 110.0)).unwrap();
+    assert_eq!(frozen.chain, 0);
+    assert_eq!(frozen.pose.angle(B1), 0.0);
+    assert_eq!(frozen.pose.angle(B2), 0.0);
+}
+
+/// A joint turn belongs to the NODE, not to a particular outgoing bone.
+/// Root and child turns must have independent carriers even on a one-bone chain.
+#[test]
+fn layer_rig_joint_turn_rotates_all_branches_without_replacing_bone_bends() {
+    let tip2 = ElementId(9912);
+    let mut a = Bone::new(B1, ROOT, ARM, Vec2::ZERO, Vec2::new(10.0, 0.0), Affine::IDENTITY);
+    let mut b = Bone::new(B2, ARM, HAND, Vec2::new(10.0, 0.0), Vec2::new(20.0, 0.0), Affine::IDENTITY);
+    let mut c = Bone::new(BoneId(91), ARM, tip2, Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Affine::IDENTITY);
+    for bone in [&mut a, &mut b, &mut c] { bone.layer_joint = true; }
+    let rig = Armature { bones: vec![a, b, c], ..Default::default() };
+    let mut pose = Pose::default();
+    pose.set(B2, -0.3);
+    assert!(pose.set_joint_rotation(&rig, ARM, FRAC_PI_2));
+    let shown = bones_at(&rig, &[], &pose);
+    let root = shown.iter().find(|b| b.id == B1).unwrap();
+    let left = shown.iter().find(|b| b.id == B2).unwrap();
+    let right = shown.iter().find(|b| b.id == BoneId(91)).unwrap();
+    assert!(close(root.tail, Vec2::new(10.0, 0.0), 1e-4));
+    assert!(close(left.head, root.tail, 1e-4));
+    assert!(close(right.head, root.tail, 1e-4));
+    assert!(close(right.tail, Vec2::ZERO, 1e-4));
+    assert_eq!(pose.angle(B2), -0.3, "joint rotation may not overwrite a bone's own angle");
+    assert!(pose.set_joint_rotation(&rig, ROOT, -FRAC_PI_2));
+    assert_eq!(pose.joint_rotation(&rig, ARM), FRAC_PI_2, "root and child turns are independent");
+    assert_eq!(pose.joint_rotation(&rig, ROOT), -FRAC_PI_2);
+    let encoded = serde_json::to_string(&pose).unwrap();
+    let decoded: Pose = serde_json::from_str(&encoded).unwrap();
+    assert_eq!(decoded, pose);
+    let halfway = Pose::default().lerp(&pose, 0.5, &rig);
+    assert!((halfway.joint_rotation(&rig, ARM) - FRAC_PI_2 * 0.5).abs() < 1e-5);
+    assert!((halfway.joint_rotation(&rig, ROOT) + FRAC_PI_2 * 0.5).abs() < 1e-5);
+}
+
+#[test]
+fn layer_rig_rest_joint_rotation_moves_descendants_but_preserves_ancestors() {
+    let tip2 = ElementId(9913);
+    let end = ElementId(9914);
+    let mut a = Bone::new(B1, ROOT, ARM, Vec2::ZERO, Vec2::new(10.0, 0.0), Affine::IDENTITY);
+    let mut b = Bone::new(B2, ARM, HAND, Vec2::new(10.0, 0.0), Vec2::new(20.0, 0.0), Affine::IDENTITY);
+    let mut c = Bone::new(BoneId(92), ARM, tip2, Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Affine::IDENTITY);
+    let mut d = Bone::new(BoneId(93), HAND, end, Vec2::new(20.0, 0.0), Vec2::new(30.0, 0.0), Affine::IDENTITY);
+    for bone in [&mut a, &mut b, &mut c, &mut d] { bone.layer_joint = true; }
+    let mut rig = Armature { bones: vec![a, b, c, d], t_pose: true, ..Default::default() };
+    assert!(rig.rotate_rest_joint(ARM, FRAC_PI_2));
+    assert!(close(rig.bone(B1).unwrap().tail, Vec2::new(10.0, 0.0), 1e-4));
+    assert!(close(rig.bone(B2).unwrap().tail, Vec2::new(10.0, 10.0), 1e-4));
+    assert!(close(rig.bone(BoneId(92)).unwrap().tail, Vec2::ZERO, 1e-4));
+    assert!(close(rig.bone(BoneId(93)).unwrap().tail, Vec2::new(10.0, 20.0), 1e-4));
+    assert!(close(rig.bone(BoneId(93)).unwrap().head, rig.bone(B2).unwrap().tail, 1e-4));
+    assert!((rig.joint_style(ARM).unwrap().rest_rotation - FRAC_PI_2).abs() < 1e-5);
+    let loaded: Armature = serde_json::from_str(&serde_json::to_string(&rig).unwrap()).unwrap();
+    assert_eq!(loaded, rig);
+    rig.t_pose = false;
+    assert!(!rig.rotate_rest_joint(ARM, 0.5), "rest geometry cannot be rewritten during animation");
+}
+
+#[test]
+fn old_joint_angle_files_default_to_neutral_node_rotation() {
+    let raw = r#"[{"bone":42,"angle":0.25}]"#;
+    let pose: Pose = serde_json::from_str(raw).unwrap();
+    assert_eq!(pose.0[0].turn, 0.0);
+    assert_eq!(pose.0[0].root_turn, 0.0);
+}
+
+/// A fully weighted clip controller may translate a free LayerRig root when
+/// its target is outside the current bone reach; the original drag IK remains
+/// continuity-oriented and is not changed by this effector-specific fallback.
+#[test]
+fn clip_effector_reaches_outside_bone_length_without_explicit_slide_limits() {
+    let mut b = Bone::new(BoneId(9968), ElementId(9969), ElementId(9970), Vec2::ZERO, Vec2::new(60.0, 0.0), Affine::IDENTITY);
+    b.layer_joint = true;
+    let mut rig = Armature { bones: vec![b], ..Default::default() };
+    let target = Vec2::new(112.0, 8.0);
+    let followed = solve_effector_target(&rig, &[], &Pose::default(), BoneId(9968), Vec2::new(60.0, 0.0), target, 28, true).unwrap();
+    let tip = bones_at(&rig, &[], &followed.pose)[0].tail;
+    assert!(tip.distance(target) < 0.5, "free effector detached: {}", tip.distance(target));
+    assert!(followed.pose.slide(BoneId(9968)).length() > 10.0, "free root should translate to preserve an impossible-to-reach target");
+    rig.set_joint_pin(ElementId(9969), true);
+    let fixed = solve_effector_target(&rig, &[], &Pose::default(), BoneId(9968), Vec2::new(60.0, 0.0), target, 28, true).unwrap();
+    assert_eq!(fixed.pose.slide(BoneId(9968)), Vec2::ZERO, "a pinned root must not be pulled by an effector");
 }

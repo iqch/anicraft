@@ -174,6 +174,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"updated":true}));
     }
     let id=LayerId(uint(p,"layer")?);
+    let mut changed_name: Option<(anicraft_doc::ElementId, String)> = None;
     let tl=s.doc.timeline_mut(scene);
     if tl.locked_by_folder(id) { return Err(state("Parent folder is locked")); }
     let l=tl.layer_mut(id).ok_or_else(|| state("Layer no longer exists"))?;
@@ -189,8 +190,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             let k=key_mut(l,start)?;
             let e=descendant(element_mut(&mut k.elements,addr.id)?, &addr.children)?;
             patch_object(e,changes)?;
+            if changes.contains_key("name") { changed_name = Some((e.id, e.name.clone())); }
         } else { return Err(param("Unknown target")); }
     }
+    if let Some((id, name)) = changed_name { s.doc.set_element_name(id, &name); }
     Ok(json!({"updated":true}))
 }
 
@@ -241,17 +244,19 @@ mod tests {
         assert_eq!(s.doc,before);
     }
     #[test]
-    fn authored_edit_does_not_change_other_keyframes() {
+    fn authored_name_is_shared_but_other_properties_are_keyed() {
         let mut s=Session::new(Document::default());
         let id=s.timeline().layers[0].id.0;
         s.execute("draw.rect",&json!({"x":0,"y":0,"w":20,"h":20,"object":true,"fill":"#ff0000"})).unwrap();
         s.execute("timeline.insert_keyframe",&json!({"layer":id,"frame":3})).unwrap();
         let e=s.timeline().layers[0].keyframes[0].elements[0].id.0;
-        let p=json!({"scene":0,"layer":id,"revision":s.revision,"target":"object","start":3,"path":{"id":e},"changes":{"name":"Only second"}});
+        let p=json!({"scene":0,"layer":id,"revision":s.revision,"target":"object","start":3,"path":{"id":e},"changes":{"name":"PersistentClip","alpha":0.4}});
         // F6 may allocate a distinct ID; take the actual second key's ID.
         let mut p=p; p["path"]["id"]=json!(s.timeline().layers[0].keyframes[1].elements[0].id.0);
         s.execute("object_api.set_properties",&p).unwrap();
-        assert_ne!(s.timeline().layers[0].keyframes[0].elements[0].name,"Only second");
-        assert_eq!(s.timeline().layers[0].keyframes[1].elements[0].name,"Only second");
+        assert_eq!(s.timeline().layers[0].keyframes[0].elements[0].name,"PersistentClip");
+        assert_eq!(s.timeline().layers[0].keyframes[1].elements[0].name,"PersistentClip");
+        assert_ne!(s.timeline().layers[0].keyframes[0].elements[0].color, s.timeline().layers[0].keyframes[1].elements[0].color,
+            "alpha is still a per-keyframe property");
     }
 }

@@ -687,3 +687,23 @@ fn a_marquee_takes_the_instances_and_groups_it_touches() {
     let kinds: Vec<&'static str> = s.selected_elements().iter().map(|(_, e)| match e.kind { ElementKind::Symbol { .. } => "symbol", ElementKind::Group { .. } => "group", _ => "other" }).collect();
     assert!(kinds.contains(&"symbol") && kinds.contains(&"group") && kinds.len() == 2, "{kinds:?}");
 }
+
+#[test]
+fn editor_only_effector_wins_stage_picking_over_overlapping_artwork_and_can_move() {
+    let (mut s, top, bottom, _, effector) = two_layers();
+    // The controller sits below ordinary artwork and is rendered only on the editor stage.
+    // A locator must remain selectable and draggable through that artwork.
+    run(&mut s, "draw.rect", json!({"x": 195, "y": 95, "w": 60, "h": 60, "fill": "#ff0000"}));
+    s.doc.timeline_mut(0).layer_mut(bottom).unwrap().editor_only = true;
+    let point = anicraft_geom::Vec2::new(225.0, 125.0);
+    assert_eq!(s.hit_test(point, 2.0), Some((bottom, effector)));
+    assert_eq!(run(&mut s, "element.pick", json!({"x": 225, "y": 125}))["layer"], bottom.0);
+    assert_eq!(s.layer, bottom);
+    assert!(s.selection.contains(bottom, effector));
+    let before = pos(&s, bottom, effector);
+    run(&mut s, "element.translate", json!({"dx": 9.0, "dy": -4.0}));
+    assert_eq!(pos(&s, bottom, effector), (before.0 + 9.0, before.1 - 4.0));
+    // Picking an ordinary layer after locking the controller must still work.
+    run(&mut s, "layer.toggle_lock", json!({"layer": bottom.0}));
+    assert_eq!(s.hit_test(point, 2.0).map(|(layer, _)| layer), Some(top));
+}

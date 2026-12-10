@@ -79,6 +79,9 @@ impl FrameJob {
     /// Embedded graphs already split their native raster into CORE-R18 ROI bands.
     pub fn uses_composecraft_fx(&self) -> bool {
         let (scene, _) = self.doc.locate(self.frame);
+        // Referenced scenes are already flattened to cached native-resolution
+        // bitmaps. Their host instances must use ordinary parallel tiles, not
+        // force a new full-Stage ComposeCraft raster after every unrelated edit.
         self.preview_fx && anicraft_render::scene_uses_composecraft_fx(&self.doc, scene)
     }
 
@@ -338,10 +341,42 @@ pub fn frame_key(state: StateId, frame: u32, view: &View, onion: Option<&OnionSk
     h.finish()
 }
 
+/// An identical rendered picture can serve multiple frames only when *every* visible
+/// layer is a truly static hold. A single held layer does not make the composed
+/// frame static: other layers may animate independently. Conservative exclusions
+/// include animated symbols, cameras, FX, rigs, native geometry and video.
+/// Return the first frame of the common unchanging interval, in movie time.
+pub fn static_hold_source(doc: &Document, frame: u32) -> Option<u32> {
+    use anicraft_doc::{ElementKind, LayerKind};
+    if !doc.resolved_scene_sources.is_empty() { return None; }
+    let (scene, local) = doc.locate(frame);
+    let mut start = 0u32;
+    let mut end = u32::MAX;
+    let mut artwork = false;
+    for layer in &doc.timeline(scene).layers {
+        if matches!(layer.kind, LayerKind::Camera) { return None; }
+        if !layer.visible || layer.editor_only || matches!(layer.kind, LayerKind::Folder | LayerKind::Guide) { continue; }
+        if !matches!(layer.kind, LayerKind::Normal | LayerKind::Mask)
+            || layer.video.is_some() || layer.motion_blur.enabled || !layer.fx_stack.is_empty()
+            || layer.layer_rig.is_some() || layer.armature.is_some() || layer.rig_parent.is_some()
+            || !layer.depth_keys.is_empty() { return None; }
+        if layer.keyframes.is_empty() { continue; }
+        let key = layer.keyframe_at(local)?;
+        if key.motion.is_some() || key.tween.is_some() || !key.pose.is_empty() || !key.native_ids.is_empty()
+            || key.elements.iter().any(|e| !matches!(&e.kind, ElementKind::Shape(_))) { return None; }
+        start = start.max(key.start);
+        end = end.min(key.end());
+        artwork = true;
+    }
+    (artwork && end > start.saturating_add(1) && local >= start && local < end)
+        .then(|| doc.scene_start(scene).saturating_add(start))
+}
+
 /// A job whose `scene` is derived from the same inputs as its key.
 pub fn make_job(state: StateId, doc: &Document, frame: u32, view: View, onion: Option<&OnionSkin>) -> FrameJob {
     let onion = onion.filter(|o| o.shows()).copied();
-    FrameJob { key: frame_key(state, frame, &view, onion.as_ref()), raster: 0, set: set_key(state, &view), scene: scene_key(state, frame, onion.as_ref()), doc: doc.clone(), frame, view, onion, camera: false, front: None, reference: None, preview_motion_blur: true, preview_fx: true, native_scale: 1.0 }
+    let source = if onion.is_none() { static_hold_source(doc, frame).unwrap_or(frame) } else { frame };
+    FrameJob { key: frame_key(state, source, &view, onion.as_ref()), raster: 0, set: set_key(state, &view), scene: scene_key(state, source, onion.as_ref()), doc: doc.clone(), frame, view, onion, camera: false, front: None, reference: None, preview_motion_blur: true, preview_fx: true, native_scale: 1.0 }
 }
 
 /// A job for rasterizer `raster` (from [`RenderService::raster_id`]; 0 is the CPU oracle, and
@@ -461,6 +496,22 @@ fn full_stage_for_fx(job: &FrameJob, display: &DisplayList, temporal: bool) -> R
     Ok(pixels)
 }
 
+/// A read-only referenced-scene preview must present embedded ComposeCraft graphs from
+/// exactly the same native-resolution Stage raster used by the normal Stage. Rendering a
+/// graph directly at the inspector's current zoom changes ROI, pattern scales and masks.
+/// This is a view operation: source documents and host overrides are never mutated.
+pub fn render_reference_fixed_fx(doc: &Document, scene: usize, local_frame: u32, view: &View, temporal: bool) -> Result<Pixmap, String> {
+    if doc.scenes.get(scene).is_none() { return Err("referenced scene is missing".into()); }
+    let absolute = doc.scene_start(scene).saturating_add(local_frame);
+    let mut job = make_job(0, doc, absolute, *view, None);
+    job.camera = true;
+    job.preview_fx = true;
+    job.preview_motion_blur = temporal;
+    let display = evaluate_scene_camera(doc, scene, local_frame);
+    let stage = full_stage_for_fx(&job, &display, temporal)?;
+    present_fixed_fx_stage(&stage, view)
+}
+
 fn sample_fixed_fx(stage: &Pixmap, point: Vec2) -> [f32; 4] {
     if stage.width == 0 || stage.height == 0 || !point.x.is_finite() || !point.y.is_finite()
         || point.x < 0.0 || point.y < 0.0 || point.x >= stage.width as f32 || point.y >= stage.height as f32 {
@@ -519,7 +570,7 @@ fn render_job_by(job: &FrameJob, dl: &DisplayList, raster: Option<&Rasterizer>) 
     let (scene, _) = job.doc.locate(job.frame);
     let composition_fx = job.uses_composecraft_fx();
     let blurred = job.preview_motion_blur && job.front.is_none() && job.onion.is_none() && job.doc.timeline(scene).layers.iter().any(|layer| {
-        layer.visible && matches!(layer.kind, anicraft_doc::LayerKind::Normal | anicraft_doc::LayerKind::Armature | anicraft_doc::LayerKind::Folder)
+        layer.visible && !layer.editor_only && matches!(layer.kind, anicraft_doc::LayerKind::Normal | anicraft_doc::LayerKind::Armature | anicraft_doc::LayerKind::Folder)
             && layer.motion_blur.enabled && layer.motion_blur.valid() && layer.motion_blur.shutter > 0.0
     });
     if composition_fx && job.front.is_none() && job.onion.is_none() {
@@ -563,6 +614,33 @@ fn render_job_by(job: &FrameJob, dl: &DisplayList, raster: Option<&Rasterizer>) 
             ms: t0.elapsed().as_secs_f32() * 1000.0, stats: RenderStats::default(), error,
             gpu: false, fallback: Some("Motion Blur preview uses CPU temporal sampling".to_string()),
         };
+    }
+    // A linked scene has already been composited at its own fixed resolution
+    // (with native geometry, its own layer FX and live Hydra images). Treat that
+    // finished bitmap just like an ordinary alpha raster in the host Stage.
+    // Tiled host renders can now run in parallel and recycle unaffected layers.
+    if job.preview_fx && !job.doc.resolved_scene_sources.is_empty()
+        && job.front.is_none() && job.onion.is_none() && !composition_fx {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let prepared = anicraft_render::prepare_linked_scene_movieclips(&job.doc, job.frame)?;
+            let doc = prepared.as_ref().unwrap_or(&job.doc);
+            let (source_scene, local) = doc.locate(job.frame);
+            let display = if job.camera {
+                anicraft_doc::evaluate_scene_camera(doc, source_scene, local)
+            } else {
+                anicraft_doc::evaluate_scene(doc, source_scene, local)
+            };
+            anicraft_render::render_prepared_stage_with_layer_fx(doc, job.frame, &display, &job.view)
+        }));
+        let (rgba_premul, stats, error) = match result {
+            Ok(Ok((pixels, stats))) => (pixels.to_premul_rgba8(), stats, None),
+            Ok(Err(error)) => (Vec::new(), RenderStats::default(), Some(error.to_string())),
+            Err(_) => (Vec::new(), RenderStats::default(), Some("linked scene tile compositor failed".into())),
+        };
+        let (width, height) = if error.is_none() { (job.view.width, job.view.height) } else { (0, 0) };
+        return FrameImage { key: job.key, set: job.set, frame: job.frame, width, height, rgba_premul,
+            native: None, ms: t0.elapsed().as_secs_f32() * 1000.0, stats, error,
+            gpu: false, fallback: None };
     }
     let folder_fx = job.preview_fx && job.doc.timeline(scene).layers.iter().any(|layer| layer.kind == anicraft_doc::LayerKind::Folder && layer.visible && layer.fx_stack.iter().any(|fx| fx.enabled));
     let mut fallback = if composition_fx { Some("ComposeCraft FX execute in the embedded CPU composition runtime".to_string()) } else if folder_fx { Some("Folder FX use the grouped CPU compositor".to_string()) } else { None };
@@ -647,8 +725,19 @@ fn render_batch_from(jobs: &[FrameJob], slot: &RasterSlot, known: &Scenes, cance
         };
         if cancelled() { None } else { Some(image) }
     };
-    // Whole-frame FX already parallelize internally. Launch them from the calling
-    // thread, not one competing Rayon task per tile. Non-FX batches remain parallel.
+    // Prepare linked source-frame images once on the render-service thread,
+    // before the parallel tile fan-out. This prevents a cold-cache stampede of
+    // independent workers all starting the same costly nested FX composition.
+    let mut primed = HashSet::new();
+    for job in jobs {
+        if !job.doc.resolved_scene_sources.is_empty() && job.preview_fx
+            && primed.insert(job.scene) {
+            // The tile renderer reports any preparation error in its FrameImage.
+            let _ = anicraft_render::prepare_linked_scene_movieclips(&job.doc, job.frame);
+        }
+    }
+    // Whole-frame ComposeCraft FX already parallelize internally. Launch them
+    // from the calling thread; ordinary linked-image tiles use Rayon workers.
     let imgs = if jobs.iter().any(FrameJob::uses_composecraft_fx) {
         #[cfg(not(target_arch = "wasm32"))]
         let _trace = anicraft_render::lifecycle_trace::span("fx.stage.batch");
@@ -683,6 +772,10 @@ pub struct FrameCache {
     /// The picture sets kept, the one on screen first (ADR 0132); empty until
     /// [`FrameCache::show`] is first called, and then every set is kept.
     recent: VecDeque<u64>,
+    /// Complete sets of viewport tile keys per frame, not a history of rendered frames.
+    expected: HashMap<(u64, u32), Vec<u64>>,
+    /// Shared held pictures should leave the cache after ordinary disposable pictures.
+    reusable: HashSet<u64>,
 }
 
 /// Picture sets the cache keeps: the one on screen and the one before it, so undo then redo,
@@ -697,7 +790,7 @@ fn cost(img: &FrameImage) -> (usize, usize) {
 
 impl FrameCache {
     pub fn new(budget_bytes: usize) -> Self {
-        FrameCache { map: HashMap::new(), tick: 0, bytes: 0, native_bytes: 0, budget_bytes, native_budget_bytes: DEFAULT_NATIVE_CACHE_BYTES, hits: 0, misses: 0, cleared: 0, recent: VecDeque::new() }
+        FrameCache { map: HashMap::new(), tick: 0, bytes: 0, native_bytes: 0, budget_bytes, native_budget_bytes: DEFAULT_NATIVE_CACHE_BYTES, hits: 0, misses: 0, cleared: 0, recent: VecDeque::new(), expected: HashMap::new(), reusable: HashSet::new() }
     }
     pub fn get(&mut self, key: u64) -> Option<Arc<FrameImage>> {
         self.tick += 1;
@@ -737,12 +830,78 @@ impl FrameCache {
                 self.forget(&old);
             }
         }
+        let recent = self.recent.clone();
+        self.expected.retain(|(s, _), _| recent.contains(s));
+        gone.len()
+    }
+
+    /// Keep the displayed picture and a clean, immutable drag backdrop together.
+    /// A USD Stage backdrop is an ordinary separately keyed picture set. Keeping
+    /// only the displayed set would discard prefetched backdrop tiles as soon as
+    /// they finish, and the pointer would reveal the old USD image underneath.
+    /// Update both sets atomically so the render worker cannot observe a moment
+    /// when its backdrop set is unpinned.
+    pub fn show_with_secondary(&mut self, primary: u64, secondary: Option<u64>) -> usize {
+        let Some(secondary) = secondary.filter(|set| *set != primary) else {
+            return self.show(primary);
+        };
+        if self.recent.front() == Some(&primary) && self.recent.get(1) == Some(&secondary) {
+            return 0;
+        }
+        self.recent.clear();
+        self.recent.push_back(primary);
+        self.recent.push_back(secondary);
+        let gone: Vec<u64> = self.map.iter()
+            .filter(|(_, (image, _))| !self.recent.contains(&image.set))
+            .map(|(&key, _)| key).collect();
+        for key in &gone {
+            if let Some((old, _)) = self.map.remove(key) { self.forget(&old); }
+        }
+        let recent = self.recent.clone();
+        self.expected.retain(|(s, _), _| recent.contains(s));
         gone.len()
     }
 
     /// Whether pictures of `set` are kept (all are until a set is shown).
     pub fn keeps(&self, set: u64) -> bool {
         self.recent.is_empty() || self.recent.contains(&set)
+    }
+
+    /// Register exactly the tiles needed for the Stage at this frame and zoom.
+    /// A green Timeline mark means *all* of these keys are still resident.
+    pub fn track_frame(&mut self, set: u64, frame: u32, keys: Vec<u64>, reusable: bool) {
+        if keys.is_empty() { return; }
+        if self.expected.len() >= 4096 && !self.expected.contains_key(&(set, frame)) {
+            self.expected.clear(); // Bounded metadata on very long playback sessions.
+        }
+        if reusable { self.reusable.extend(keys.iter().copied()); }
+        self.expected.insert((set, frame), keys);
+    }
+
+    /// The cache owns the truth: partially rendered or evicted frames are not marked.
+    pub fn ready_frames(&self, set: u64, first: u32, last: u32) -> Vec<u32> {
+        self.expected.iter().filter_map(|(&(s, f), keys)| {
+            (s == set && first <= f && f <= last && !keys.is_empty()
+                && keys.iter().all(|k| self.map.contains_key(k))).then_some(f)
+        }).collect()
+    }
+
+    pub fn resize_budget(&mut self, bytes: usize) {
+        self.budget_bytes = bytes.max(1);
+        self.evict_over_budget();
+    }
+
+    fn evict_over_budget(&mut self) {
+        loop {
+            let over_gpu = self.native_bytes > self.native_budget_bytes;
+            if !(over_gpu || self.bytes > self.budget_bytes) || self.map.len() <= 1 { break; }
+            let victim = self.map.iter()
+                .filter(|(_, (img, _))| !over_gpu || img.native.is_some())
+                .min_by_key(|(k, (_, age))| (self.reusable.contains(*k), *age))
+                .map(|(&key, _)| key);
+            let Some(victim) = victim else { break };
+            if let Some((old, _)) = self.map.remove(&victim) { self.forget(&old); }
+        }
     }
 
     pub fn insert(&mut self, img: Arc<FrameImage>) {
@@ -757,28 +916,20 @@ impl FrameCache {
         }
         self.bytes += cpu;
         self.native_bytes += gpu;
-        loop {
-            // Evict the least recently used image of the kind that is over its budget.
-            let over_gpu = self.native_bytes > self.native_budget_bytes;
-            if !(over_gpu || self.bytes > self.budget_bytes) || self.map.len() <= 1 {
-                break;
-            }
-            let victim = self.map.iter().filter(|(_, (i, _))| !over_gpu || i.native.is_some()).min_by_key(|(_, (_, t))| *t).map(|(&k, _)| k);
-            let Some(victim) = victim else { break };
-            if let Some((old, _)) = self.map.remove(&victim) {
-                self.forget(&old);
-            }
-        }
+        self.evict_over_budget();
     }
 
     fn forget(&mut self, img: &FrameImage) {
         let (cpu, gpu) = cost(img);
         self.bytes = self.bytes.saturating_sub(cpu);
         self.native_bytes = self.native_bytes.saturating_sub(gpu);
+        self.reusable.remove(&img.key);
     }
     /// Forgets every picture (the document they show is no longer on screen, ADR 0112).
     pub fn clear(&mut self) {
         self.map.clear();
+        self.expected.clear();
+        self.reusable.clear();
         self.bytes = 0;
         self.native_bytes = 0;
         self.cleared += 1;
@@ -901,6 +1052,12 @@ impl RenderService {
     /// changed, so the stage calls it every frame.
     pub fn show(&self, set: u64) {
         self.cache().show(set);
+    }
+
+    /// Retain the actively displayed Stage and its USD-free drag backdrop.
+    /// This is only a cache policy; neither picture edits the authored document.
+    pub fn show_with_secondary(&self, primary: u64, secondary: Option<u64>) {
+        self.cache().show_with_secondary(primary, secondary);
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, FrameCache> {
@@ -1118,6 +1275,21 @@ impl RenderService {
         *self.shared.scene.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
+    /// Change the memory limit without clearing existing frame pictures.
+    pub fn set_cache_budget(&self, bytes: usize) {
+        let mut cache = self.cache();
+        if cache.budget_bytes != bytes { cache.resize_budget(bytes); }
+    }
+
+    /// Record which complete Stage images can be used for a Timeline cache indicator.
+    pub fn track_frame(&self, set: u64, frame: u32, keys: Vec<u64>, reusable: bool) {
+        self.cache().track_frame(set, frame, keys, reusable);
+    }
+
+    pub fn ready_frames(&self, set: u64, first: u32, last: u32) -> Vec<u32> {
+        self.cache().ready_frames(set, first, last)
+    }
+
     /// `(images, bytes, hits, misses)`.
     pub fn cache_stats(&self) -> (usize, usize, u64, u64) {
         let c = self.cache();
@@ -1225,6 +1397,17 @@ mod tests {
     fn job(doc: &Document, state: u64, frame: u32) -> FrameJob {
         let view = View { transform: Affine::scale(0.25, 0.25), width: 320, height: 180, background: Some(doc.stage.background) };
         make_job(state, doc, frame, view, None)
+    }
+
+    #[test]
+    fn linked_movieclip_without_host_composecraft_uses_parallel_tile_path() {
+        let mut doc = Document::default();
+        doc.resolved_scene_sources.push(anicraft_doc::ResolvedSceneSource {
+            symbol: anicraft_doc::SymbolId(8801),
+            document: Arc::new(Document::default()), scene: 0, usd_symbols: Vec::new(),
+        });
+        assert!(!job(&doc, 1, 0).uses_composecraft_fx(),
+            "an external MovieClip is not itself a ComposeCraft host FX");
     }
 
     #[test]
@@ -1357,6 +1540,10 @@ mod tests {
         let right_image = render_job(&make_job(101, &doc, 1, right, None));
         let full_image = render_job(&make_job(101, &doc, 1, full, None));
         assert!(left_image.error.is_none() && right_image.error.is_none() && full_image.error.is_none());
+        let referenced_left = render_reference_fixed_fx(&doc, 0, 1, &left, false).expect("referenced scene at left viewport");
+        let referenced_right = render_reference_fixed_fx(&doc, 0, 1, &right, false).expect("referenced scene at right viewport");
+        assert_eq!(referenced_left.to_premul_rgba8(), left_image.rgba_premul, "reference cannot rerun Crop against its viewport");
+        assert_eq!(referenced_right.to_premul_rgba8(), right_image.rgba_premul, "reference cannot restart the effect at tile zero");
         assert!(left_image.rgba_premul.chunks_exact(4).all(|pixel| pixel[3] >= 254), "left crop must remain visible");
         assert!(right_image.rgba_premul.chunks_exact(4).all(|pixel| pixel[3] == 0), "right tile cannot run its own crop");
         for row in 0..4usize {
@@ -1581,6 +1768,46 @@ mod tests {
     }
 
     #[test]
+    fn static_holds_share_cached_tiles_but_mixed_frames_do_not() {
+        use anicraft_doc::{Layer, LayerId};
+        let mut doc = Document::default();
+        let id = doc.timeline(0).layers[0].id;
+        doc.timeline_mut(0).layer_mut(id).unwrap().keyframe_mut(0).unwrap().duration = 12;
+        let a = job(&doc, 43, 2);
+        let b = job(&doc, 43, 9);
+        assert_eq!(a.key, b.key, "unmodified held artwork uses one cached picture");
+        assert_eq!(static_hold_source(&doc, 9), static_hold_source(&doc, 2));
+        // A second layer with independent duration invalidates a whole-frame alias.
+        let mut moving = Layer::new(LayerId(9601), "Animated");
+        moving.keyframe_mut(0).unwrap().duration = 1;
+        doc.timeline_mut(0).layers.push(Arc::new(moving));
+        assert_ne!(job(&doc, 43, 2).key, job(&doc, 43, 0).key);
+    }
+
+    #[test]
+    fn resident_frames_and_shared_holds_outlast_disposable_tiles() {
+        let img = |key, frame| Arc::new(FrameImage {
+            key, set: 55, frame, width: 1, height: 1, rgba_premul: vec![0; 800],
+            native: None, ms: 0.0, stats: RenderStats::default(), error: None, gpu: false, fallback: None,
+        });
+        let cost_two = cost(&img(1, 0)).0 * 2;
+        let mut c = FrameCache::new(cost_two);
+        c.track_frame(55, 0, vec![1, 2], false);
+        c.insert(img(1, 0));
+        assert!(c.ready_frames(55, 0, 0).is_empty(), "incomplete frame must not be green");
+        c.track_frame(55, 1, vec![1], true);
+        c.insert(img(2, 0));
+        assert_eq!(c.ready_frames(55, 0, 1).len(), 2);
+        c.insert(img(3, 2));
+        assert!(c.contains(1) && c.contains(3) && !c.contains(2), "ordinary image is evicted before shared hold source");
+        assert_eq!(c.ready_frames(55, 0, 1), vec![1]);
+        c.resize_budget(cost(&img(1, 0)).0);
+        assert!(c.bytes() <= cost(&img(1, 0)).0);
+        c.clear();
+        assert!(c.ready_frames(55, 0, 1).is_empty());
+    }
+
+    #[test]
     fn cache_respects_budget_lru() {
         let mut c = FrameCache::new(3 * 1000);
         for k in 0..10u64 {
@@ -1588,6 +1815,29 @@ mod tests {
         }
         assert!(c.bytes() <= 3000);
         assert!(c.contains(9) && !c.contains(0));
+    }
+
+    #[test]
+    fn usd_free_backdrop_stays_cached_while_the_moving_stage_state_changes() {
+        let mut cache = FrameCache::new(1 << 20);
+        let image = |key, set| Arc::new(FrameImage {
+            key, set, frame: 0, width: 1, height: 1, rgba_premul: vec![0; 4],
+            native: None, ms: 0.0, stats: RenderStats::default(),
+            error: None, gpu: false, fallback: None,
+        });
+        cache.show_with_secondary(11, Some(90));
+        cache.insert(image(1, 11));
+        cache.insert(image(2, 90));
+        assert!(cache.contains(2), "the worker must be allowed to cache the clean backdrop");
+        for moved_state in 12..20 {
+            cache.show_with_secondary(moved_state, Some(90));
+            assert!(cache.contains(2), "the same backdrop survives every pointer movement");
+            cache.insert(image(moved_state, moved_state));
+            assert!(cache.contains(2));
+        }
+        cache.show(42);
+        cache.show(43);
+        assert!(!cache.contains(2), "the clean backdrop is released after normal Stage use resumes");
     }
 
     #[test]

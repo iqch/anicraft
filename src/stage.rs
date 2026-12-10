@@ -95,6 +95,18 @@ fn paint_adaptive_outlines(
         tr!("Outlines · rendering"), egui::FontId::proportional(12.0), Color32::from_rgb(225, 234, 241));
 }
 
+/// A Native NURBS gesture must not synchronously evaluate a whole-stage Layer FX
+/// graph for every pointer movement. The authored geometry and its CV overlay
+/// continue to update, while Stage preview temporarily shows the unfiltered
+/// source until the gesture ends. Export and document FX settings are unchanged.
+fn native_geometry_drag(drag: &Drag) -> bool {
+    matches!(drag,
+        Drag::NativeControl { .. } | Drag::NativeWeight { .. } |
+        Drag::NativeMove { .. } | Drag::NativeEditMove { .. } |
+        Drag::NativeXf { .. }
+    )
+}
+
 /// Frames rendered ahead of the playhead during playback.
 const LOOKAHEAD: u32 = 12;
 /// In Auto mode, edits render on the UI thread when the visible tiles last took at most this
@@ -138,8 +150,44 @@ impl TileImage {
     }
 }
 
+/// One immutable view of the Stage without the actively moved USD instance.
+/// The drawing stays in Stage/RenderService GPU tiles, not in the document Library.
+/// It is built once when the USD is selected, then reused for the whole gesture.
+struct UsdDragUnderlay {
+    selection: (u64, u64, u64), // (layer, element, symbol)
+    source_state: anicraft_engine::StateId,
+    scene: usize,
+    frame: u32,
+    state: anicraft_engine::StateId,
+    doc: anicraft_engine::doc::Document,
+    engaged: bool, // persists after mouse-up until a complete composite is ready
+}
+
+/// Remove only one USD instance from the *temporary Stage picture*. Keep its
+/// containing layers, FX and every other element. Never mutate the real scene.
+fn usd_drag_underlay_document(mut doc: anicraft_engine::doc::Document, scene: usize,
+    layer: anicraft_engine::doc::LayerId, element: anicraft_engine::doc::ElementId) -> anicraft_engine::doc::Document {
+    fn without(tl: &mut anicraft_engine::doc::Timeline,
+        layer: anicraft_engine::doc::LayerId, element: anicraft_engine::doc::ElementId) {
+        let Some(row) = tl.layers.iter_mut().find(|row| row.id == layer) else { return; };
+        if !row.keyframes.iter().any(|key| key.elements.iter().any(|item| item.id == element)) { return; }
+        for key in &mut std::sync::Arc::make_mut(row).keyframes {
+            if key.elements.iter().any(|item| item.id == element) {
+                std::sync::Arc::make_mut(key).elements.retain(|item| item.id != element);
+            }
+        }
+    }
+    if let Some(scene) = doc.scenes.get_mut(scene) {
+        let scene = std::sync::Arc::make_mut(scene);
+        without(&mut scene.timeline, layer, element);
+        if let Some(resolved) = &mut scene.resolved_timeline { without(resolved, layer, element); }
+    }
+    doc
+}
+
 pub struct Cache {
     tiles: Vec<TileTex>,
+    usd_drag_underlay: Option<UsdDragUnderlay>,
     tick: u64,
     /// Render time of the visible tiles the last time they were (re)rendered.
     pub ms: f32,
@@ -151,6 +199,8 @@ pub struct Cache {
     /// The stage has been laid out once, so `canvas` is where it really was last frame.
     laid_out: bool,
     pub service: Option<RenderService>,
+    /// Frame-cache set for the current editable Timeline, invalidated on document changes.
+    pub timeline_cache_set: Option<(anicraft_engine::StateId, usize, u64)>,
     /// Document state of the picture on screen (an edit makes it differ).
     pub shown_state: Option<anicraft_engine::StateId>,
     /// Movie frame of the picture on screen (playing or scrubbing makes it differ).
@@ -170,7 +220,7 @@ pub struct Cache {
 
 impl Default for Cache {
     fn default() -> Self {
-        Cache { tiles: Vec::new(), tick: 0, ms: 0.0, ready: (0, 0), canvas: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), canvas_pixels_per_point: 1.0, laid_out: false, service: None, shown_state: None, shown_frame: None, playback_presented: None, last_scale: None, gpu: Default::default(), drawn_by: None, pattern: None }
+        Cache { tiles: Vec::new(), usd_drag_underlay: None, tick: 0, ms: 0.0, ready: (0, 0), canvas: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), canvas_pixels_per_point: 1.0, laid_out: false, service: None, timeline_cache_set: None, shown_state: None, shown_frame: None, playback_presented: None, last_scale: None, gpu: Default::default(), drawn_by: None, pattern: None }
     }
 }
 
@@ -189,6 +239,8 @@ impl Cache {
     /// memory.
     pub fn forget_document(&mut self) {
         self.tiles.clear();
+        self.timeline_cache_set = None;
+        self.usd_drag_underlay = None;
         self.shown_state = None;
         self.shown_frame = None;
         self.playback_presented = None;
@@ -197,6 +249,20 @@ impl Cache {
         if let Some(s) = &self.service {
             s.forget_pictures();
         }
+    }
+
+    /// A new private USD/Hydra image has arrived. Keep the last *presented* GPU
+    /// tiles until their replacement is ready: a full document switch, unlike an
+    /// image update, must discard them immediately.
+    pub fn refresh_embedded_image(&mut self) {
+        self.shown_state = None;
+        self.shown_frame = None;
+        self.playback_presented = None;
+        self.timeline_cache_set = None;
+        self.ready = (0, 0);
+        // usd.cache creates a fresh Session state, so the new FrameJob keys
+        // cannot reuse obsolete pixels. RenderService retires old pictures
+        // when the replacement set is presented; keep them until then.
     }
 
     /// How many tile textures are held (tests).
@@ -497,7 +563,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let hint_hot = pointer.and_then(hint_at);
     // Test the Free Transform handles before any canvas guides or object picking.
     // Otherwise a marker or guide next to a corner can suppress rotation entirely.
-    let transform_enabled = crate::bone_tool::geometry_editable(app, app.s.layer) && app.tool == Tool::Transform && !preview && !panning && crate::shape_envelope::shown(app).is_none();
+    let effector_hit = pointer.filter(|p| canvas.contains(*p)).and_then(|p| app.s.hit_test(to_v(to_stage(p)), 9.0 / zoom.max(1e-3)))
+        .is_some_and(|(layer, _)| app.s.timeline().layer(layer).is_some_and(|row| row.editor_only));
+    let effector_selected = app.s.selection.iter().any(|(layer, _)| app.s.timeline().layer(layer).is_some_and(|row| row.editor_only));
+    // A normal selected instance may be on a different layer from the one
+    // currently active. Bone editability is not the permission for selecting
+    // and moving regular MovieClip/Graphic instances.
+    let selected_artwork = app.s.selection.iter().any(|(layer, _)| app.s.selectable(layer));
+    let picked_artwork = pointer.filter(|p| canvas.contains(*p))
+        .and_then(|p| app.s.hit_test(to_v(to_stage(p)), 3.0 / zoom.max(1e-3))).is_some();
+    let transform_enabled = (crate::bone_tool::geometry_editable(app, app.s.layer) || effector_selected || effector_hit || selected_artwork)
+        && app.tool == Tool::Transform && !preview && !panning && crate::shape_envelope::shown(app).is_none();
     // Native and Symbol selections now share the same Free Transform frame,
     // handle hit-testing and rotation maths (including a moved transform point).
     let native_frame = native_transform.then(|| crate::native_tool::transform_frame(app)).flatten();
@@ -510,8 +586,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let transform_zone = pointer.and_then(free_zone_at);
 
     let xf = crate::pathtools::Xf { origin, zoom };
-    let host_editable = crate::bone_tool::geometry_editable(app, app.s.layer)
+    let inherited_usd_hit = pointer.filter(|p| canvas.contains(*p)).and_then(|p| app.s.hit_test(to_v(to_stage(p)), 3.0 / zoom.max(1e-3)))
+        .is_some_and(|(layer, id)| app.s.inherited_usd_element(layer,id));
+    let inherited_usd_selected = app.s.selection.iter().any(|(layer,id)| app.s.inherited_usd_element(layer,id));
+    let host_editable = crate::bone_tool::geometry_editable(app, app.s.layer) || effector_hit || effector_selected || inherited_usd_hit || inherited_usd_selected
         || (app.tool == Tool::Bind && crate::bone_tool::modern_active(app));
+    let selection_tool_editable = host_editable || selected_artwork || picked_artwork;
     // Pen pressure, when a tablet reports it (the Brush tool's width follows it).
     let pressure = crate::brushtool::frame_pressure(ui.ctx());
     // Tilt, where the toolkit reports it: the brushes' Tilt options show once it has (ADR 0093).
@@ -540,7 +620,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             _ if let Some(i) = guide_hot => crate::rulers::cursor(app, i),
             _ if let Drag::SliceGuide { guide } = app.drag => guide.cursor(),
             _ if let Some(guide) = slice_hot => guide.cursor(),
-            _ if matches!(app.drag, Drag::Hint { .. } | Drag::CameraPan { .. } | Drag::BonePose { .. } | Drag::JointPose { .. } | Drag::BoneRotate { .. } | Drag::WarpPin { .. }) => CursorIcon::Grabbing,
+            _ if matches!(app.drag, Drag::Hint { .. } | Drag::CameraPan { .. } | Drag::BonePose { .. } | Drag::JointPose { .. } | Drag::BoneRotate { .. } | Drag::JointRotate { .. } | Drag::WarpPin { .. }) => CursorIcon::Grabbing,
             _ if matches!(app.drag, Drag::ArmatureMove { .. }) => CursorIcon::Move,
             Tool::Select if app.drag == Drag::None && pointer.is_some_and(|p| crate::bone_tool::pick(app, xf, p).is_some()) => CursorIcon::Grab,
             _ if paused => CursorIcon::NotAllowed,
@@ -618,6 +698,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if resp.drag_started() {
         let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(canvas.center());
         let sp = to_stage(press);
+        let effector_pressed = app.s.hit_test(to_v(sp), 9.0 / zoom.max(1e-3))
+            .is_some_and(|(layer, _)| app.s.timeline().layer(layer).is_some_and(|row| row.editor_only));
         let free_zone = free_zone_at(press).and_then(|kind| {
             if multi { sel_bounds.map(|bounds| (kind, bounds, None)) }
             else { xf_frame.map(|frame| (kind, frame.b, Some(frame))) }
@@ -696,9 +778,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
                 Tool::Select | Tool::Transform if multi => crate::onion::drag_start(app, sp, shift, zoom),
                 // On an armature, a drag poses it (ADR 0043).
-                Tool::Select if ctrl && crate::bone_tool::pick(app, xf, press).is_some() => Drag::None,
-                Tool::Select if !ctrl && let Some(d) = crate::bone_tool::select_drag_start(app, xf, press) => d,
-                Tool::Select | Tool::Transform if !host_editable => Drag::None,
+                // Effector handles are ordinary selectable clips and win over bones
+                // when both occupy the same screen point.
+                Tool::Select if !effector_pressed && ctrl && crate::bone_tool::pick(app, xf, press).is_some() => Drag::None,
+                Tool::Select if !effector_pressed && !ctrl && let Some(d) = crate::bone_tool::select_drag_start(app, xf, press) => d,
+                Tool::Select | Tool::Transform if !selection_tool_editable => Drag::None,
                 Tool::Select if let Some((native, curve, _)) = crate::native_tool::hit_curve(app, press, |p| to_screen(p)).or_else(|| crate::native_tool::hit_fill(app, press, |p| to_screen(p)).map(|(n,c)| (n,c,0.0))) => {
                     app.joint_sel = None;
                     if crate::native_tool::select(app, native, curve, shift) {
@@ -725,10 +809,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             Drag::Transform { kind, start: sp, bounds: frame.b, applied: Affine::IDENTITY }
                         }
                         // Not on the box: grab whatever is under the pointer and move it.
-                        _ => match app.s.hit_test(to_v(sp), 3.0 / zoom) {
-                            Some(_) => {
-                                if app.s.hit_test(to_v(sp), 3.0 / zoom).is_some_and(|(layer,_)| crate::bone_tool::geometry_editable(app, layer)) {
-                                    app.run("element.pick", json!({"x": sp.x, "y": sp.y, "add": shift}));
+                        _ => match app.s.hit_test(to_v(sp), 9.0 / zoom.max(1e-3))
+                            .filter(|(layer, _)| app.s.timeline().layer(*layer).is_some_and(|row| row.editor_only))
+                            .or_else(|| app.s.hit_test(to_v(sp), 3.0 / zoom.max(1e-3))) {
+                            Some((layer, id)) => {
+                                // A drag from an unselected symbol moves that symbol,
+                                // not the previous selection. This includes linked scenes.
+                                if !app.s.selection.contains(layer, id) {
+                                    app.run("element.pick", json!({"x": sp.x, "y": sp.y, "add": shift, "slop": 9.0 / zoom.max(1e-3)}));
                                 }
                                 match bounds_arr(app.s.selection_bounds()) {
                                     Some(bounds) => {
@@ -810,7 +898,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     if resp.dragged()
         && let Some(c) = resp.interact_pointer_pos().map(to_stage)
-        && matches!(app.drag, Drag::Bone { .. } | Drag::NativeBone { .. } | Drag::BoneDraftJoint { .. } | Drag::BoneRestJoint { .. } | Drag::PushupFalloff { .. } | Drag::BoneAttraction { .. } | Drag::PushupRadius { .. } | Drag::BonePose { .. } | Drag::JointPose { .. } | Drag::BoneRotate { .. } | Drag::ArmatureMove { .. })
+        && matches!(app.drag, Drag::Bone { .. } | Drag::NativeBone { .. } | Drag::BoneDraftJoint { .. } | Drag::BoneRestJoint { .. } | Drag::PushupFalloff { .. } | Drag::BoneAttraction { .. } | Drag::PushupRadius { .. } | Drag::BonePose { .. } | Drag::JointPose { .. } | Drag::BoneRotate { .. } | Drag::JointRotate { .. } | Drag::ArmatureMove { .. })
     {
         let mut d = app.drag;
         crate::bone_tool::drag_to(app, &mut d, c);
@@ -1068,7 +1156,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 app.s.end_gesture();
             }
             Drag::Bend { .. } | Drag::RawPoint { .. } | Drag::RawHandle { .. } => end_raw_drag(app),
-            Drag::Transform { .. } | Drag::SliceGuide { .. } | Drag::Points { .. } | Drag::Hint { .. } | Drag::MotionMove { .. } | Drag::CameraPan { .. } | Drag::CameraRotate { .. } | Drag::BonePose { .. } | Drag::JointPose { .. } | Drag::BoneRotate { .. } | Drag::ArmatureMove { .. } | Drag::PushupFalloff { .. } | Drag::BoneAttraction { .. } | Drag::PushupRadius { .. } | Drag::BoneRestJoint { .. } | Drag::WarpPin { .. } | Drag::NativeControl { .. } | Drag::NativeWeight { .. } | Drag::NativeMove { .. } | Drag::NativeEditMove { .. } | Drag::NativeXf { .. } => app.s.end_gesture(),
+            Drag::Transform { .. } | Drag::SliceGuide { .. } | Drag::Points { .. } | Drag::Hint { .. } | Drag::MotionMove { .. } | Drag::CameraPan { .. } | Drag::CameraRotate { .. } | Drag::BonePose { .. } | Drag::JointPose { .. } | Drag::BoneRotate { .. } | Drag::JointRotate { .. } | Drag::ArmatureMove { .. } | Drag::PushupFalloff { .. } | Drag::BoneAttraction { .. } | Drag::PushupRadius { .. } | Drag::BoneRestJoint { .. } | Drag::WarpPin { .. } | Drag::NativeControl { .. } | Drag::NativeWeight { .. } | Drag::NativeMove { .. } | Drag::NativeEditMove { .. } | Drag::NativeXf { .. } => app.s.end_gesture(),
             Drag::Bone { from, parent, head, cur } => crate::bone_tool::drag_end(app, xf, from, parent, head, cur),
             Drag::NativeBone { native, curve, parent, head, cur } => crate::bone_tool::native_drag_end(app, native, curve, parent, head, cur),
             Drag::BoneDraftJoint { .. } => {},
@@ -1111,10 +1199,30 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         && let Some(p) = resp.interact_pointer_pos() {
             let sp = to_stage(p);
             match app.tool {
+                // Editor-only Effectors are always picked before a bone/joint at
+                // the same point. Use the same generous hit slop as the guide.
+                Tool::Select | Tool::Transform if !panning && !through && app.s.hit_test(to_v(sp), 9.0 / zoom.max(1e-3)).is_some_and(|(layer, _)| app.s.timeline().layer(layer).is_some_and(|row| row.editor_only)) => {
+                    app.bone_sel = None;
+                    app.bone_multi.clear();
+                    app.angle_link_sel = None;
+                    app.joint_sel = None;
+                    app.run("element.pick", json!({"x":sp.x,"y":sp.y,"slop":9.0 / zoom.max(1e-3),"add":shift}));
+                },
                 // The Armature sublayer has no editable artwork, but its joints
                 // and bone bodies must still be selectable on the stage.
-                Tool::Select if !panning && !through && crate::bone_tool::pick(app, xf, p).is_some() => crate::bone_tool::click(app, xf, p, ctrl),
-                Tool::Select | Tool::Transform if !host_editable => {},
+                Tool::Select if !panning && !through && !app.s.hit_test(to_v(sp), 9.0 / zoom.max(1e-3)).is_some_and(|(layer, _)| app.s.timeline().layer(layer).is_some_and(|row| row.editor_only)) && crate::bone_tool::pick(app, xf, p).is_some() => crate::bone_tool::click(app, xf, p, ctrl),
+                Tool::Select | Tool::Transform if !selection_tool_editable => {
+                    // Blank clicks on locked layers still deselect the rig. The
+                    // old early return left bone/joint selections stuck forever.
+                    if app.tool == Tool::Select && !shift {
+                        app.bone_sel = None;
+                        app.bone_multi.clear();
+                        app.angle_link_sel = None;
+                        app.joint_sel = None;
+                        crate::native_tool::clear_selection(app);
+                        app.run("edit.deselect", json!({}));
+                    }
+                },
                 Tool::Rect | Tool::Oval | Tool::Star | Tool::Line | Tool::Pen | Tool::Pencil | Tool::Brush | Tool::PaintBrush | Tool::Eraser | Tool::PaintBucket | Tool::InkBottle | Tool::Width | Tool::GradientTransform | Tool::NativeNurbs | Tool::NativeNurbsEdit | Tool::Warp | Tool::Bind if !host_editable => {},
                 // Previewing: pick what the movie shows there (ADR 0082).
                 Tool::Select if through => {
@@ -1195,7 +1303,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     app.bone_multi.clear();
                     app.angle_link_sel = None;
                     app.joint_sel = None;
-                    if app.s.hit_test(to_v(sp), 3.0 / zoom).is_some_and(|(layer,_)| crate::bone_tool::geometry_editable(app, layer)) {
+                    if app.s.hit_test(to_v(sp), 3.0 / zoom).is_some() {
                         app.run("element.pick", json!({"x": sp.x, "y": sp.y, "add": shift}));
                     } else if app.tool == Tool::Select && !shift && !app.s.selection.is_empty() {
                         // A blank Stage click deselects ordinary shapes as well as Native NURBS.
@@ -1348,6 +1456,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     if !matches!(app.tool, Tool::NativeNurbs | Tool::Bone) { resp.context_menu(|ui| {
         ui.set_min_width(220.0);
+        if let Some((layer, joint)) = app.joint_sel {
+            if ui.button(tr!("Create Joint Effector")).clicked() {
+                app.run("bone.create_joint_effector", json!({"layer":layer.0,"joint":joint.0}));
+                ui.close();
+            }
+            ui.separator();
+        }
         if crate::shape_hints::menu(app, ui) || crate::motion_path::menu(app, ui) || crate::pathtools::point_menu(app, ui) {
             return;
         }
@@ -1417,9 +1532,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if vis.width() >= 1.0 && vis.height() >= 1.0 {
         if app.stage_cache.service.is_none() {
             let ctx = ui.ctx().clone();
-            app.stage_cache.service = Some(RenderService::new(crate::platform::stage_cache_bytes(crate::platform::OS), Some(Box::new(move || ctx.request_repaint()))));
+            app.stage_cache.service = Some(RenderService::new((app.prefs.stage_cache_mb as usize * 1024 * 1024).min(crate::platform::stage_cache_bytes(crate::platform::OS)), Some(Box::new(move || ctx.request_repaint()))));
         }
         if let Some(svc) = &app.stage_cache.service {
+            svc.set_cache_budget((app.prefs.stage_cache_mb as usize * 1024 * 1024).min(crate::platform::stage_cache_bytes(crate::platform::OS)));
             // The stage's size in pixels: a change brings a GPU retry forward (ADR 0092).
             let size = ((vis.width() * ppp).round() as u32, (vis.height() * ppp).round() as u32);
             if let Some(n) = app.stage_cache.gpu.sync(app.prefs.stage_renderer, svc, ui.ctx(), size) {
@@ -1463,11 +1579,80 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             layer.visible && layer.fx_stack.iter().any(|fx| fx.enabled)
         });
         let native_scale = if stable_fx_resolution { 1.0 } else { z.max(1.0).min(8.0) };
-        let jobs: Vec<(TileSpec, FrameJob)> = visible.into_iter().map(|t| { let j = make_job_for(raster, state, &pic.doc, pic.frame, t.view, onion).through_camera(preview).inside(pic.front.clone()).with_reference(reference.clone()).preview_effects(app.preview_motion_blur, app.preview_fx).with_native_scale(native_scale); (t, j) }).collect();
+        // The native edit handles represent the authored CV positions, before Layer FX.
+        // Re-evaluating full-frame filters at pointer frequency stalls the very drag
+        // that supplies those positions. Present an interactive source-only Stage
+        // during native geometry gestures, then restore full FX on mouse release.
+        // Do not change app.preview_fx, the saved FX stack, or export rendering.
+        let editing_native_geometry = native_geometry_drag(&app.drag) && !preview;
+        let stage_fx = app.preview_fx && !editing_native_geometry;
+        let stage_motion_blur = app.preview_motion_blur && !editing_native_geometry;
+        let jobs: Vec<(TileSpec, FrameJob)> = visible.into_iter().map(|t| { let j = make_job_for(raster, state, &pic.doc, pic.frame, t.view, onion).through_camera(preview).inside(pic.front.clone()).with_reference(reference.clone()).preview_effects(stage_motion_blur, stage_fx).with_native_scale(native_scale); (t, j) }).collect();
         let keys: Vec<u64> = jobs.iter().map(|(_, j)| j.key).collect();
         let missing: Vec<usize> = (0..jobs.len()).filter(|&i| !app.stage_cache.has(keys[i])).collect();
+        // Prepare a clean Stage background for a selected Hydra instance. A full
+        // composited tile necessarily includes the instance at its *old* location,
+        // so it cannot be used behind a fast-moving copy of the same pixels.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let selected = app.s.selected_elements();
+            let usd_selection = if selected.len() == 1 && !preview && app.s.editing_symbol().is_none() {
+                let (layer, element) = &selected[0];
+                if let anicraft_engine::doc::ElementKind::Symbol { symbol, .. } = &element.kind {
+                    app.s.doc.symbol(*symbol).and_then(|definition| definition.usd.as_ref())
+                        .and_then(|usd| usd.embedded_image.as_ref())
+                        .map(|_| (layer.0, element.id.0, symbol.0))
+                } else { None }
+            } else { None };
+            let moving = crate::usd_hydra::fast_drag_active(app);
+            let stale = app.stage_cache.usd_drag_underlay.as_ref().is_some_and(|hold| {
+                Some(hold.selection) != usd_selection || hold.scene != app.s.scene || hold.frame != pic.frame
+                    || (!moving && !hold.engaged && hold.source_state != state)
+            });
+            if stale { app.stage_cache.usd_drag_underlay = None; }
+            if let Some((layer, element, symbol)) = usd_selection {
+                if app.stage_cache.usd_drag_underlay.is_none() {
+                    use std::hash::{Hash, Hasher};
+                    let mut hash = std::collections::hash_map::DefaultHasher::new();
+                    ("USD Stage underlay", state, layer, element, symbol).hash(&mut hash);
+                    app.stage_cache.usd_drag_underlay = Some(UsdDragUnderlay {
+                        selection: (layer, element, symbol), source_state: state,
+                        scene: app.s.scene, frame: pic.frame, state: hash.finish(),
+                        doc: usd_drag_underlay_document(pic.doc.clone(), app.s.scene,
+                            anicraft_engine::doc::LayerId(layer), anicraft_engine::doc::ElementId(element)),
+                        engaged: moving,
+                    });
+                } else if moving {
+                    if let Some(hold) = &mut app.stage_cache.usd_drag_underlay { hold.engaged = true; }
+                }
+            } else { app.stage_cache.usd_drag_underlay = None; }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let usd_drag_preview = crate::usd_hydra::fast_drag_active(app) && !preview;
+        #[cfg(target_arch = "wasm32")]
+        let usd_drag_preview = false;
+        // One stable, separately keyed picture: all instances except the moving
+        // private Hydra bitmap. Reuse these exact jobs for prefetch, drag and
+        // painting, rather than recomputing keys from the changing live document.
+        #[cfg(not(target_arch = "wasm32"))]
+        let usd_underlay_jobs: Vec<FrameJob> = app.stage_cache.usd_drag_underlay.as_ref()
+            .map(|hold| jobs.iter().map(|(spec, _)| make_job_for(raster, hold.state, &hold.doc, hold.frame, spec.view, onion)
+                .through_camera(preview).inside(pic.front.clone()).with_reference(reference.clone())
+                .preview_effects(stage_motion_blur, stage_fx).with_native_scale(native_scale)).collect())
+            .unwrap_or_default();
+        #[cfg(not(target_arch = "wasm32"))]
+        let clean_underlay_set = usd_underlay_jobs.first().map(|job| job.set);
+        #[cfg(target_arch = "wasm32")]
+        let clean_underlay_set = None;
         let composition_preview = jobs.iter().any(|(_, job)| job.uses_composecraft_fx());
         let set = jobs.first().map(|(_, j)| j.set);
+        if let (Some(svc), Some(set)) = (&app.stage_cache.service, set) {
+            svc.track_frame(set, pic.frame, keys.clone(),
+                anicraft_engine::render_service::static_hold_source(&pic.doc, pic.frame).is_some());
+            if app.reference_scene.is_none() && !preview {
+                app.stage_cache.timeline_cache_set = Some((app.s.state, app.s.scene, set));
+            }
+        }
         // A zoom that is still changing draws nothing new: this frame's zoom level is gone by
         // the next, so its tiles would never be looked at (and in the browser they would be
         // drawn inside this frame). The pictures on screen are scaled until the zoom rests,
@@ -1477,15 +1662,39 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if zooming {
             ui.ctx().request_repaint();
         } else if let (Some(set), Some(svc)) = (set, &app.stage_cache.service) {
-            // The picture set on screen (this state at this zoom): the render service keeps it
-            // and the one before, and lets the pictures of every other go (ADR 0132). A zoom
-            // level passed through on the way is not one of them.
-            svc.show(set);
-            if missing.is_empty() { let _ = svc.request_batch(Vec::new()); }
+            // Keep both picture sets, even while the live Stage state changes on
+            // every pointer move. Previously the unshown backdrop was evicted
+            // before the worker could cache it, so the old USD tile kept returning.
+            svc.show_with_secondary(set, clean_underlay_set);
+            if !usd_drag_preview && missing.is_empty() { let _ = svc.request_batch(Vec::new()); }
         }
 
+        // A clean Stage must be behind a moved Hydra bitmap *before* its GPU
+        // preview appears. Idle time usually prewarms these tiles on the worker.
+        // If the first drag beats that prefetch, finish only missing clean tiles
+        // now, once, rather than ever drawing the old USD twice or hiding other
+        // artwork. The subsequent pointer moves reuse the same immutable tiles.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !zooming && !preview && app.stage_cache.usd_drag_underlay.as_ref().is_some_and(|hold| hold.engaged) {
+            if let Some(svc) = &app.stage_cache.service {
+                let pending: Vec<_> = jobs.iter().zip(usd_underlay_jobs.iter())
+                    .filter(|(_, job)| !app.stage_cache.tiles.iter().any(|tile| tile.key == job.key))
+                    .map(|((spec, _), job)| (spec.rect, spec.view, job.clone())).collect();
+                if !pending.is_empty() {
+                    // Checks the worker's completed cache first; renders only the
+                    // still-missing tiles. No placeholder with the former USD image.
+                    let images = svc.render_now_batch(pending.iter().map(|(_, _, job)| job.clone()).collect());
+                    let keep: Vec<u64> = jobs.iter().map(|(_, job)| job.key)
+                        .chain(usd_underlay_jobs.iter().map(|job| job.key)).collect();
+                    for ((rect, view, _), image) in pending.into_iter().zip(images) {
+                        let _ = app.stage_cache.upload(ui.ctx(), &image, &TileSpec { rect, view }, &keep);
+                    }
+                }
+            }
+        }
         if !missing.is_empty()
             && !zooming
+            && !usd_drag_preview
             && let Some(svc) = &app.stage_cache.service
         {
             // Latency vs throughput (ADR 0006): an edit (the document changed under the picture
@@ -1498,7 +1707,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             // thread even when ordinary edits normally draw synchronously.
             let (picture_scene, _) = pic.doc.locate(pic.frame);
             let temporal_preview = pic.doc.timeline(picture_scene).layers.iter().any(|layer| {
-                app.preview_motion_blur && layer.visible && layer.motion_blur.enabled && layer.motion_blur.valid() && layer.motion_blur.shutter > 0.0
+                stage_motion_blur && layer.visible && layer.motion_blur.enabled && layer.motion_blur.valid() && layer.motion_blur.shutter > 0.0
             });
             let immediate = !temporal_preview && !app.playing
                 && edited
@@ -1576,7 +1785,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         let ready = keys.iter().filter(|k| app.stage_cache.tiles.iter().any(|t| t.key == **k)).count();
         app.stage_cache.ready = (ready, keys.len());
-        if ready == keys.len() && !zooming {
+        if ready == keys.len() && !zooming && !usd_drag_preview {
             app.stage_cache.shown_state = Some(state);
             app.stage_cache.shown_frame = Some(pic.frame);
             app.stage_cache.playback_presented = Some((app.s.state, app.s.scene, app.s.frame));
@@ -1608,6 +1817,24 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             } else {
                 ahead.extend(tiles_for(z, stage_px, px, 1, bg, pasteboard).into_iter().filter(|t| !jobs.iter().any(|(v, _)| v.rect == t.rect)).map(|t| make_job_for(raster, state, &pic.doc, pic.frame, t.view, onion).through_camera(preview).with_reference(reference.clone()).preview_effects(app.preview_motion_blur, app.preview_fx).with_native_scale(native_scale)));
             }
+            #[cfg(not(target_arch = "wasm32"))]
+            if ready == keys.len() && !usd_drag_preview
+                && app.stage_cache.usd_drag_underlay.as_ref().is_some_and(|hold| !hold.engaged)
+            {
+                // A selected USD object usually sits still before its first drag.
+                // Warm the backdrop in idle time, instead of blocking the pointer.
+                ahead = usd_underlay_jobs.clone();
+            }
+            // Look-ahead jobs describe the same viewport tiles at later frames.
+            // Their markers become green only once every tile is present.
+            if app.playing && !editing {
+                for frame_jobs in ahead.chunks(jobs.len().max(1)) {
+                    if let Some(first) = frame_jobs.first() {
+                        svc.track_frame(first.set, first.frame, frame_jobs.iter().map(|j| j.key).collect(),
+                            anicraft_engine::render_service::static_hold_source(&first.doc, first.frame).is_some());
+                    }
+                }
+            }
             svc.prefetch(ahead);
         }
 
@@ -1618,7 +1845,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             painter.image(t.tex.id(), r, uv, Color32::WHITE);
         };
         let outline_fallback = adaptive_outlines_needed(app.prefs.playback_display, app.playing, ready, keys.len());
-        if ready < keys.len() && !outline_fallback {
+        #[cfg(not(target_arch = "wasm32"))]
+        let usd_hold = app.stage_cache.usd_drag_underlay.as_ref().is_some_and(|hold| hold.engaged)
+            && (usd_drag_preview || ready < keys.len()) && !preview;
+        #[cfg(target_arch = "wasm32")]
+        let usd_hold = false;
+        if ready < keys.len() && !outline_fallback && !usd_hold {
             let view_rect = [(vis.min.x - st_origin.x) / st_zoom, (vis.min.y - st_origin.y) / st_zoom, (vis.max.x - st_origin.x) / st_zoom, (vis.max.y - st_origin.y) / st_zoom];
             let overlaps_view = |r: &[f32; 4]| r[0] < view_rect[2] && r[2] > view_rect[0] && r[1] < view_rect[3] && r[3] > view_rect[1];
             let mut scaled_transparent: Vec<_> = if ready == 0 {
@@ -1657,7 +1889,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 }
             }
         }
-        if outline_fallback {
+        if usd_hold {
+            // The immutable backdrop contains every other layer and their FX,
+            // but never the selected Hydra bitmap. The first gesture makes any
+            // not-yet-prefetched tile ready before reaching this painting pass.
+            for clean_job in &usd_underlay_jobs {
+                // Only a picture with the selected Hydra instance removed can
+                // stand behind its live preview. Never fall back to an old stage
+                // tile: it contains the object at the former position (ghost).
+                if let Some(tile) = tiles.iter().find(|tile| tile.key == clean_job.key) {
+                    paint_tile(&painter, tile);
+                }
+            }
+        } else if outline_fallback {
             paint_adaptive_outlines(&painter.with_clip_rect(vis), &pic.doc, pic.frame, st_origin, st_zoom, preview);
         } else {
             for t in tiles.iter().filter(|t| keys.contains(&t.key)) {
@@ -1665,9 +1909,25 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
 
-        // While a background render catches up with a drag, outline where the selection is now,
-        // so the artwork never seems to lag the pointer.
-        if show_edges && ready < keys.len() && !preview && matches!(app.drag, Drag::Move { .. } | Drag::SnapMove { .. } | Drag::Transform { .. } | Drag::Bend { .. } | Drag::RawPoint { .. } | Drag::RawHandle { .. }) {
+        // An already-rendered private USD image can follow its symbol transform
+        // immediately on the window GPU. Defer the expensive composite until the
+        // gesture ends; neither Hydra nor the Library must create another bitmap.
+        #[cfg(not(target_arch = "wasm32"))]
+        if usd_drag_preview || usd_hold {
+            crate::usd_hydra::paint_fast_drag_preview(app, &painter.with_clip_rect(vis), st_origin, st_zoom);
+        }
+        // The preview survives mouse-up. Switch to normal Stage tiles *only*
+        // after the entire new picture is ready; no empty handoff frame.
+        if !usd_drag_preview && ready == keys.len()
+            && app.stage_cache.usd_drag_underlay.as_ref().is_some_and(|hold| hold.engaged)
+        {
+            app.stage_cache.usd_drag_underlay = None;
+        }
+
+        // Ordinary move and transform preserve cached raster tiles while the
+        // renderer catches up. Never substitute an outline for finished artwork;
+        // only point/curve sculpting needs live path feedback.
+        if show_edges && ready < keys.len() && !preview && matches!(app.drag, Drag::Bend { .. } | Drag::RawPoint { .. } | Drag::RawHandle { .. }) {
             let to_px = Affine::translate(origin.x, origin.y).mul(&Affine::scale(zoom, zoom));
             let dl = app.s.display_list();
             let stroke = Stroke::new(1.5, T.selection);
@@ -2165,7 +2425,22 @@ fn select_press(app: &mut App, sp: Pos2, shift: bool, corner: bool, copy: bool, 
         app.raw_touched.clear();
         Drag::RawPoint { at: pos2(at.x, at.y), off: pos2(at.x, at.y) - sp }
     };
-    match app.s.raw_grab(to_v(sp), GRAB_EDGE / zoom, GRAB_POINT / zoom).filter(|(layer, _)| crate::bone_tool::geometry_editable(app, *layer)) {
+    // The dedicated Effectors layer carries guide-marked, selectable locators.
+    // Never let raw artwork on a different layer intercept a controller drag.
+    let effector_under_pointer = app.s.hit_test(to_v(sp), 9.0 / zoom.max(1e-3))
+        .is_some_and(|(layer, _)| app.s.timeline().layer(layer).is_some_and(|row| row.editor_only));
+    if effector_under_pointer {
+        app.bone_sel = None;
+        app.bone_multi.clear();
+        app.angle_link_sel = None;
+        app.joint_sel = None;
+        app.run("element.pick", json!({"x": sp.x, "y": sp.y, "slop": 9.0 / zoom.max(1e-3), "add": shift}));
+        if !app.s.selection.is_empty() {
+            app.s.begin_gesture(tr_noop!("Move"));
+            return Drag::SnapMove { start: sp, applied: egui::Vec2::ZERO };
+        }
+    }
+    match app.s.raw_grab(to_v(sp), GRAB_EDGE / zoom, GRAB_POINT / zoom).filter(|(layer, _)| !effector_under_pointer && crate::bone_tool::geometry_editable(app, *layer)) {
         Some((_, Grab::Point { at })) => {
             app.s.begin_gesture(tr_noop!("Move Point"));
             point_drag(app, at)
@@ -2198,9 +2473,8 @@ fn select_press(app: &mut App, sp: Pos2, shift: bool, corner: bool, copy: bool, 
         }
         Some((layer, Grab::Fill { id } | Grab::Object { id })) => {
             if !app.s.selection.contains(layer, id) {
-                if app.s.hit_test(to_v(sp), 3.0 / zoom).is_some_and(|(layer,_)| crate::bone_tool::geometry_editable(app, layer)) {
-                        app.run("element.pick", json!({"x": sp.x, "y": sp.y, "add": shift}));
-                    }
+                // Selecting a symbol is independent of native-bone editability.
+                app.run("element.pick", json!({"x": sp.x, "y": sp.y, "add": shift}));
             }
             if copy {
                 // Alt (Option) drags a copy away and leaves the original whole (Animate, ADR 0073).
@@ -5531,6 +5805,45 @@ mod draw_tests {
         App::with_context(&ctx, anicraft_engine::Session::new(anicraft_engine::doc::Document::default()), Some(std::path::PathBuf::from("unused.png")))
     }
 
+    #[test]
+    fn referenced_scene_movieclip_can_be_picked_and_dragged_with_selection_tool() {
+        use anicraft_engine::doc::{Document, ElementId};
+        use anicraft_engine::geom::Vec2;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let folder = std::env::temp_dir().join(format!("ac-r205-stage-click-{}-{}",
+            std::process::id(), SEQUENCE.fetch_add(1, Ordering::Relaxed)));
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut source = anicraft_engine::Session::new(Document::default());
+        source.doc.stage.width = 512;
+        source.doc.stage.height = 384;
+        source.execute("draw.rect", &json!({"x":80,"y":60,"w":100,"h":90,
+            "object":true,"stroke":null})).unwrap();
+        let scene = source.doc.scenes[0].name.clone();
+        anicraft_engine::format::save(&source.doc, &folder.join("source.anicraft")).unwrap();
+
+        let mut app = app();
+        app.s.path = Some(folder.join("host.anicraft"));
+        app.s.execute("reference.add", &json!({"kind":"scenes","namespace":"shots",
+            "path":"source.anicraft"})).unwrap();
+        let clip = app.s.execute("reference.scene_place", &json!({"namespace":"shots",
+            "scene":scene,"x":24.0,"y":35.0})).unwrap();
+        let id = ElementId(clip["element"].as_u64().unwrap());
+        let layer = app.s.layer;
+        app.s.selection.clear();
+        app.tool = Tool::Select;
+        let drag = select_press(&mut app, pos2(130.0,125.0), false, false, false, 1.0);
+        assert!(matches!(drag, Drag::SnapMove { .. }), "painted linked clip must start a move");
+        assert!(app.s.selection.contains(layer,id), "selection must be established by the press");
+        app.drag = drag;
+        app.s.style.snap_objects = false;
+        snap_move(&mut app, pos2(150.0,135.0), 1.0, false);
+        assert!((app.s.selected_elements()[0].1.transform.translation()
+            - Vec2::new(44.0,45.0)).length() < 0.01);
+        app.s.end_gesture();
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
     /// #205, #243: a shape or a line drawn with a tool leaves nothing selected (no box around
     /// the last stroke), in merge drawing and in Object Drawing, and the previous selection
     /// goes too, as in Animate. Undo still takes the shape away in one step.
@@ -6253,6 +6566,16 @@ mod pointer_tests {
         Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE }
     }
 
+    #[test]
+    fn native_geometry_drag_uses_unfiltered_stage_preview() {
+        assert!(native_geometry_drag(&Drag::NativeControl { native: 7, curve: 1, index: 0 }));
+        assert!(native_geometry_drag(&Drag::NativeWeight { native: 7, curve: 1, index: 0, last: Pos2::ZERO }));
+        assert!(native_geometry_drag(&Drag::NativeMove { native: 7, last: Pos2::ZERO }));
+        assert!(native_geometry_drag(&Drag::NativeEditMove { native: 7, curve: 1, last: Pos2::ZERO, isolated: false }));
+        assert!(!native_geometry_drag(&Drag::None));
+        assert!(!native_geometry_drag(&Drag::Pan));
+    }
+
     /// A raw rectangle with an outline, nothing selected, the Selection tool; where the stage
     /// point `(x, y)` is on screen.
     fn scene() -> (App, egui::Context, impl Fn(f32, f32) -> Pos2) {
@@ -6401,6 +6724,26 @@ mod pointer_tests {
 }
 
 #[cfg(test)]
+mod hydra_cached_tile_tests {
+    use super::*;
+
+    #[test]
+    fn embedded_image_refresh_keeps_last_presented_gpu_tile() {
+        let ctx = egui::Context::default();
+        let image = egui::ColorImage::from_rgba_unmultiplied([1,1], &[24,80,120,255]);
+        let handle = ctx.load_texture("hydra-stage-cache-sample", image, egui::TextureOptions::LINEAR);
+        let mut cache = Cache::default();
+        cache.tiles.push(TileTex { key: 42, set: 12, rect: [0.0,0.0,1.0,1.0], scale: 1.0, tex: TileImage::Uploaded(handle), used: 1, opaque: true });
+        cache.ready = (1,1);
+        cache.refresh_embedded_image();
+        assert_eq!(cache.tiles.len(), 1, "an embedded-image update must not blank the Stage");
+        assert_eq!(cache.ready, (0,0), "the image requires fresh tiles");
+        cache.forget_document();
+        assert!(cache.tiles.is_empty(), "switching documents must still release the GPU texture");
+    }
+}
+
+#[cfg(test)]
 mod hide_edges_tests {
     use super::*;
 
@@ -6438,4 +6781,48 @@ mod playback_outline_policy_tests {
         assert!(!adaptive_outlines_needed(Mode::OutlineFallback, false, 1, 4));
         assert!(!adaptive_outlines_needed(Mode::EveryFrame, true, 1, 4));
     }
+}
+
+#[cfg(test)]
+mod usd_drag_underlay_tests {
+    use super::*;
+
+    #[test]
+    fn usd_underlay_drops_only_the_moved_instance_and_never_edits_the_document() {
+        let mut session = anicraft_engine::Session::default();
+        session.execute("draw.rect", &json!({"x": 24, "y": 26, "w": 30, "h": 32, "fill": "#ff3523", "stroke": null})).unwrap();
+        let (layer, first) = session.selection.iter().next().unwrap();
+        session.execute("draw.rect", &json!({"x": 114, "y": 126, "w": 20, "h": 22, "fill": "#28ec55", "stroke": null})).unwrap();
+        let (_, second) = session.selection.iter().next().unwrap();
+        assert_ne!(first, second);
+        let mut source = session.doc.clone();
+        // Both locally authored and resolved extended timelines must have the
+        // same hole, without touching their original Arc-shared keyframes.
+        let scene = std::sync::Arc::make_mut(&mut source.scenes[0]);
+        scene.resolved_timeline = Some(scene.timeline.clone());
+        let underlay = usd_drag_underlay_document(source.clone(), 0, layer, first);
+        for timeline in [&source.scenes[0].timeline, source.scenes[0].resolved_timeline.as_ref().unwrap()] {
+            let elements: Vec<_> = timeline.layer(layer).unwrap().keyframes.iter()
+                .flat_map(|key| key.elements.iter().map(|element| element.id)).collect();
+            assert!(elements.contains(&first) && elements.contains(&second));
+        }
+        for timeline in [&underlay.scenes[0].timeline, underlay.scenes[0].resolved_timeline.as_ref().unwrap()] {
+            let elements: Vec<_> = timeline.layer(layer).unwrap().keyframes.iter()
+                .flat_map(|key| key.elements.iter().map(|element| element.id)).collect();
+            assert!(!elements.contains(&first), "the GPU underlay cannot draw the USD ghost");
+            assert!(elements.contains(&second), "other artwork must remain visible");
+        }
+        // Verify real composited pixels, not just the edited list of elements.
+        let view = View { transform: Affine::IDENTITY, width: 180, height: 180, background: None };
+        let before = anicraft_engine::render_service::render_job(&make_job_for(0, 41, &source, 0, view, None));
+        let after = anicraft_engine::render_service::render_job(&make_job_for(0, 42, &underlay, 0, view, None));
+        assert!(before.error.is_none() && after.error.is_none());
+        let pixel = |image: &FrameImage, x: usize, y: usize| {
+            let i = (y * 180 + x) * 4;
+            &image.rgba_premul[i..i + 4]
+        };
+        assert_ne!(pixel(&before, 38, 42), pixel(&after, 38, 42), "old USD area must become transparent");
+        assert_eq!(pixel(&before, 124, 136), pixel(&after, 124, 136), "other objects stay intact");
+    }
+
 }

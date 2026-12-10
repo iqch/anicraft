@@ -4,6 +4,7 @@ use crate::params::*;
 use crate::{CommandSpec, EngineError, Result, Session, TransformOrigin};
 use anicraft_doc::{Element, ElementId, ElementKind, Layer, LayerId, LayerKind, NativeNurbsObject, NativeOwner, NativeRepresentation, MAX_NATIVE_OBJECTS};
 use anicraft_geom::{Affine, Rect, Vec2};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -68,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// Copied artwork: elements as they look at the playhead, kept apart by the layer they came from,
 /// plus every Library item they need, so a paste into another document is complete (ADR 0112).
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Clipboard {
     /// One entry per layer the selection was on, top to bottom.
     pub layers: Vec<ClipLayer>,
@@ -78,14 +79,14 @@ pub struct Clipboard {
     pub native: Vec<ClipNative>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ClipNative {
     pub layer: LayerId,
     pub object: NativeNurbsObject,
 }
 
 /// One layer's copied artwork.
-#[derive(Clone)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct ClipLayer {
     /// The layer it came from, and its name (for a layer a paste has to create).
     pub layer: LayerId,
@@ -106,6 +107,62 @@ impl Clipboard {
     }
     pub fn len(&self) -> usize {
         self.native.len() + self.layers.iter().map(|l| l.elements.len()).sum::<usize>()
+    }
+}
+
+/// The Windows/macOS/Linux clipboard is text-based here. Unlike a fixed "Copied"
+/// marker, this document data changes whenever the copied artwork changes and can
+/// also be pasted into another AniCraft process. TextEdit's normal clipboard is
+/// unaffected: these methods are called only by the Stage/Timeline Copy commands.
+const CLIPBOARD_HEADER: &str = "AniCraft clipboard v1\n";
+const MAX_IMPORTED_CLIPBOARD_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", content = "data")]
+enum SystemClipboard {
+    Artwork(Clipboard),
+    Frames(crate::cmds_frames::FrameClipboard),
+}
+
+impl Session {
+    /// A complete, document-independent representation of the last copied selection.
+    /// A `None` result leaves the existing OS clipboard untouched (e.g. empty copy).
+    pub fn system_clipboard_text(&self, frames: bool) -> Option<String> {
+        let payload = if frames {
+            if self.frame_clipboard.is_empty() { return None; }
+            SystemClipboard::Frames(self.frame_clipboard.clone())
+        } else {
+            if self.clipboard.is_empty() { return None; }
+            SystemClipboard::Artwork(self.clipboard.clone())
+        };
+        serde_json::to_string(&payload).ok().map(|data| format!("{CLIPBOARD_HEADER}{data}"))
+    }
+
+    /// Restore a copy made in another AniCraft process. Never replace an
+    /// internal clipboard with malformed, empty, or excessive external data.
+    /// Returns the kind of clipboard that was restored.
+    pub fn import_system_clipboard_text(&mut self, text: &str) -> Option<&'static str> {
+        let data = text.strip_prefix(CLIPBOARD_HEADER)?;
+        if data.len() > MAX_IMPORTED_CLIPBOARD_BYTES { return None; }
+        match serde_json::from_str::<SystemClipboard>(data).ok()? {
+            SystemClipboard::Artwork(mut clip) if !clip.is_empty() => {
+                // A different process may use the same document-origin counter.
+                // Never treat external Library IDs as references to this document.
+                clip.carried.origin = crate::transfer::fresh_origin();
+                self.clipboard = clip;
+                Some("artwork")
+            }
+            SystemClipboard::Frames(mut clip) if !clip.is_empty() => {
+                clip.carried.origin = crate::transfer::fresh_origin();
+                self.frame_clipboard = clip;
+                Some("frames")
+            }
+            _ => None,
+        }
+    }
+
+    pub fn is_system_clipboard_text(text: &str) -> bool {
+        text.starts_with(CLIPBOARD_HEADER)
     }
 }
 
@@ -590,6 +647,17 @@ impl Session {
             && !matches!(e.kind, ElementKind::Camera)
             && let Some(inv) = e.transform.inverse()
         {
+            // A linked scene MovieClip owns the source Stage rectangle, not
+            // the union of visible shapes. Keep that local rectangle under the
+            // instance affine so Free Transform, its pivot and the Properties
+            // panel all agree, including after rotations and scaling.
+            if let ElementKind::Symbol { symbol, .. } = &e.kind
+                && let Some(source) = self.doc.resolved_scene_sources.iter().find(|s| s.symbol == *symbol)
+            {
+                return Some((e.transform, Rect::new(0.0, 0.0,
+                    source.document.stage.width.max(1) as f32,
+                    source.document.stage.height.max(1) as f32)));
+            }
             let mut own = Rect::EMPTY;
             for item in self.display_list().items.iter().filter(|i| i.layer == *layer && i.element == e.id) {
                 let pad = item.stroke.as_ref().map_or(0.0, anicraft_doc::Stroke::reach);
@@ -1043,6 +1111,45 @@ mod native_clipboard_tests {
         let pasted = s.execute("edit.paste_in_place", &json!({"float":true})).expect("paste mixed");
         assert_eq!(pasted["pasted"].as_array().unwrap().len(), 1);
         assert_eq!(pasted["native_pasted"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn system_clipboard_text_changes_with_each_copy_and_imports_latest_artwork() {
+        let mut source = Session::new(Document::default());
+        let first = native(&mut source);
+        let second = native(&mut source);
+        source.execute("edit.copy", &json!({"native":[first]})).expect("copy first");
+        let first_text = source.system_clipboard_text(false).expect("first OS payload");
+        source.execute("edit.copy", &json!({"native":[second]})).expect("copy second");
+        let second_text = source.system_clipboard_text(false).expect("second OS payload");
+        assert_ne!(first_text, second_text, "the OS clipboard must be replaced with the newly selected object");
+        assert!(Session::is_system_clipboard_text(&second_text));
+        let mut destination = Session::new(Document::default());
+        assert_eq!(destination.import_system_clipboard_text(&second_text), Some("artwork"));
+        assert_eq!(destination.clipboard.native.len(), 1);
+        assert_eq!(destination.clipboard.native[0].object.id, second);
+        let pasted = destination.execute("edit.paste_in_place", &json!({})).expect("paste imported clipboard");
+        assert_eq!(pasted["native_pasted"].as_array().unwrap().len(), 1);
+        assert!(destination.doc.validate_native_objects().is_ok());
+        let valid = destination.clipboard.native[0].object.id;
+        assert_eq!(destination.import_system_clipboard_text("AniCraft clipboard v1\n{garbage"), None);
+        assert_eq!(destination.clipboard.native[0].object.id, valid, "a malformed external payload does not overwrite the clipboard");
+    }
+
+    #[test]
+    fn system_clipboard_frames_are_separate_from_artwork() {
+        let mut source = Session::new(Document::default());
+        let original = native(&mut source);
+        source.execute("edit.copy", &json!({"native":[original]})).expect("copy artwork");
+        source.execute("draw.rect", &json!({"x":0,"y":0,"w":30,"h":20})).expect("draw frame contents");
+        source.execute("timeline.copy_frames", &json!({"frame":0,"count":1})).expect("copy frames");
+        let text = source.system_clipboard_text(true).expect("frame OS clipboard");
+        let mut destination = Session::new(Document::default());
+        let art = native(&mut destination);
+        destination.execute("edit.copy", &json!({"native":[art]})).expect("copy other artwork");
+        assert_eq!(destination.import_system_clipboard_text(&text), Some("frames"));
+        assert_eq!(destination.clipboard.native[0].object.id, art, "imported frames cannot erase copied artwork");
+        assert!(!destination.frame_clipboard.is_empty());
     }
 
     #[test]

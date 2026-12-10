@@ -171,6 +171,8 @@ move with inserted frames, and cameras or layer depth from Animate files.
 
 ## Bones and inverse kinematics
 
+> **Upstream-style armatures vs modern LayerRig in the iqch fork:** The bone/armature instructions below describe the original instance-and-shape workflow; they are not a description of the newer connected-joint LayerRig. For R177+ LayerRig source candidates, joints and bones have names; joint rotation can be keyed or edited in T-pose; the generated `Effectors` child layer draws MovieClip controllers above the artwork **only while editing**, never in output frames. Use **Create Joint Effector** on a selected joint to create a `Locator` or cross fallback. See the [fork LayerRig guide and command contract](../iqch/layer-rig-joint-effectors.md). The R177 implementation has not yet passed Windows build/UI acceptance.
+
 Bones join symbol instances into a jointed **armature**, such as an arm, a leg or a tail. You
 then pose the whole chain by dragging its end, and the joints above it turn to follow. This is
 called inverse kinematics.

@@ -35,6 +35,10 @@
   <a href="https://getartcraft.com/apps">All Crafting Apps</a>
 </p>
 
+**R217 Stage cache + Tint points:** Timeline dark-green markers show resident full Stage images; View → Stage Rendering controls the memory limit. `geometry:points` carries a MovieClip Tint as PointRgba (alpha = Tint amount) with CORE-R73. [Details](docs/progress/2026-12-10-ac-r217-stage-cache-tint-point.md).
+
+**R182 geometry Context:** per-FX lists of named MovieClip origins (`geometry:points`), MovieClip matrices (`geometry:frames`) and typed NURBS bundles (`geometry:curves`), with scoped names and stable missing-object defaults. [Contract](docs/iqch/composecraft-context.md#r182-named-geometry-selectors-source-candidate).
+
 **Fork extensions and upstream collaboration:** [What this fork adds](#extensions-in-the-iqch-fork) | [Proposal for AniCraft maintainers](UPSTREAM_PROPOSAL.md) | [Engineering documentation](docs/iqch/README.md).
 
 <br>
@@ -151,13 +155,44 @@ with extensions for connected animation and digital production workflows. The Fe
 section above describes the upstream foundation; the following highlights the areas
 added or extended in this fork, rather than claiming every underlying capability as new.
 
+**Current review scope (AC-R211 documentation / AC-R210 runtime source):** This section is a map of fork capabilities, **not a claim of current Windows release acceptance**. The [upstream proposal](UPSTREAM_PROPOSAL.md) and [developer handoff](docs/iqch/developer-handoff-r211.md) distinguish verified historical runs from later code candidates.
+
 ### Animation and production workflow
 
-* **External references**: link symbol libraries and scenes from other `.anicraft` documents, organize them by namespace, refresh or relink sources, and inspect referenced scenes in the Stage and Timeline without modifying the source. [Details](docs/iqch/external-references.md).
+* **External references**: link symbol libraries and scenes from other `.anicraft` files. The **Reference Editor** presents a selectable source list, per-reference unload/reload/remove, and **File → Create Reference…**; choosing a file creates and selects the link immediately, with scene import enabled by default. Imported scenes are inspected without editing the source. [Workflow](docs/iqch/references-editor.md) · [Architecture](docs/iqch/external-references.md).
+* **Extended scenes (AC-R186+, source candidate)**: create a new local scene inheriting the individual layers and layer FX of an existing local or externally linked scene. Insert editable local layers between source layers and override inherited layer visibility, motion blur or individual FX without modifying the base. Scene MovieClip references also retain native NURBS and nested source FX. [Details](docs/iqch/scene-extension.md).
 * **Sequence Editor**: non-linear assembly of local and referenced scenes on multiple tracks, with overlapping clips, trimming, signed playback speed, retiming and opacity. [Details](docs/iqch/sequence-editor.md).
 * **Layer timing and scene duration**: independent scene length and Off / Hold / Continue modes before and after each layer's authored frame range. [Details](docs/iqch/layer-boundaries-and-scene-duration.md).
 * **Motion blur**: configurable shutter, exposure curve, temporal and subpixel sampling, stochastic sampling and reconstruction filters, with layer/folder settings and preview bypass. [Details](docs/iqch/layer-motion-blur-and-gpu-effects.md).
 * **Layer and folder effects**: ordered, reorderable and individually bypassable FX, with parameterized WGSL effect packages and embedded ComposeCraft graph execution, including OpenFX hosting. ComposeCraft serves as the external graph editor; AniCraft renders the saved graph locally. Typed per-instance Context, parameter bindings and AnimCurve splines support procedural animation driven by fractional frame time. [Details](docs/iqch/composecraft-context.md).
+
+### Native NURBS and in-layer composition
+
+* **Editable Native NURBS**: Craft NURBS `CurveFile` geometry is stored as native artwork, with rational control vertices, weights, closed/open topology, per-vertex color/opacity, pasted components and Debris. The dedicated Draw NURBS and Edit NURBS tools support direct authoring and control-point editing without converting the source to a regular Shape.
+* **Timeline and derived bind geometry**: Native geometry and properties participate in the existing keyframe workflow. A shape-preserving, arc-length-distributed knot-refinement pass can create extra binding control points without overwriting authored CVs or including Debris/pasted components in bone capture.
+* **Ordering and selection**: Normal Shapes retain the lower portion of a layer's display order; Native NURBS, ordinary symbol instances and Hydra-backed instances share the non-Shape order. Native objects expose a stack slot through Properties/Arrange. Objects on hidden layers or below hidden folders cannot be selected; equal-slot and nested-symbol ordering still have limitations.
+* **FX integration**: Evaluated Native NURBS curves can be routed as frame-scoped geometry to the shared composition runtime without making an external graph editor a requirement for drawing or skinning. R206 adds candidate native-resolution linked-scene and independent layer/FX surface caches, with parallel preparation and ordered compositing. [Technical review](docs/iqch/developer-handoff-r211.md#linked-scene-and-stage-rendering).
+
+### LayerRig: joints, constraints and two skinning methods
+
+* **Bones child layer**: A connected, branching joint hierarchy belongs to a dedicated child of the artwork layer. T-pose editing defines rest geometry; posing uses the existing Stage and Timeline. Source Shapes and Native NURBS stay on their artwork layer, while symbol instances can follow the rig.
+* **Joint constraints**: Free joints, hard **Pinned** joints and soft **Sticky** joints are distinct modes. Pinned has priority over other influences; Sticky has a configurable attraction to its T-pose location. A joint can also be driven by a scene MovieClip/Graphic instance on another layer; modern joint effectors use both position and rotation, with a calibrated angular offset.
+* **Named and rotatable joints (R177 source candidate)**: Bones and joints have independently editable, persisted names. A joint owns a rotation channel that turns all attached outgoing bones together, in addition to each bone's own angle. Joint rotation can be edited with a Stage handle, keyed and interpolated on the Bones Timeline, or used to rotate the rest subtree in T-pose. Its dedicated Motion Editor curve lane is **not yet implemented**.
+* **Editor-only effector geometry (R177 source candidate)**: Every new LayerRig creates a drawable `Effectors` sublayer under Bones. **Create Joint Effector** inserts a Library `Locator` MovieClip or fallback cross and names it `<bone>_<joint>_effector`; the controller's position and rotation drive the joint. The layer is visible **over the deforming geometry while editing** but is excluded from output frames, FX, motion blur, scripts and sound. Effectors from ordinary external layers remain supported and follow those layers' normal render rules. [Commands, persistence and limitations](docs/iqch/layer-rig-joint-effectors.md).
+* **Continuous effectors and stable instance names (R181 source candidate)**: In Joint Properties, **Effector clip** ends with **Create New Joint Effector…**. Clip-driven joints receive controller rotation before position solving, with a free-root fallback subject to pins and slide limits. An instance's name is tied to its ID and cannot vary between keyframes: renaming a MovieClip on frame 12 renames that same instance on frame 1 too. Older projects with inconsistent keyed names are reconciled on load, leaving the animation keys unchanged. These changes require final Windows build and Stage acceptance.
+* **Equal-status angular springs**: Springs connect any two bones meeting at a joint, with multiple links permitted. Both bones participate in the angular response; no driver/follower relationship is imposed. **Rest angle** is derived from T-pose geometry and is read-only, not a manually animated value.
+* **Geodesic / Harmonic skinning**: Choose **Skinning Method** in the Bones layer's Properties. Geodesic uses bone capture zones and interior distances; the first Harmonic implementation uses a bounded 2D Laplace-style grid with seeded weights. An open curve is treated as a thick ribbon for the binding domain. Harmonic iterations and open-curve width are layer settings; degenerate domains may fall back to Geodesic.
+* **Weights and diagnostics**: Inner/outer influence radii belong to bones and can be inspected in T-pose. Positive weights are normalized among contributing bones, so one contributing bone receives the full normalized weight. The Stage can display weights for all selected bones together, scaling each point by their combined influence.
+* **Pushup and smoothing**: Joint-local Pushup is applied after skinning; Native NURBS then uses Delta Mush to reduce deformation artifacts. Pushup radii are not yet coupled to a VIPER-style rod/volume solver. This first harmonic mode is not a complete physical or triangular-FEM implementation.
+
+### USD / Hydra scene instances
+
+* **Reusable USD assets**: Import `.usd`, `.usda`, `.usdc` or `.usdz` to Stage or Library as symbol-backed objects. Instances retain ordinary selection, transforms, stacking and FX behavior; **Break Apart** can create a raster intentionally, while normal Hydra refreshes reuse an internal image cache.
+* **Animated USD view**: The Timeline can key point of interest (POI), camera distance/zoom, pitch, yaw and USD frame. On the Stage, Ctrl-drag over nontransparent rendered pixels orbits the view; Shift-horizontal-drag adjusts zoom. A scene can refresh even when its instance is not selected.
+* **Replacing a USD source**: **Replace USD file** updates the referenced scene without replacing its symbol identity. It resets free-camera edits and camera keys while retaining USD-frame keys, then requests **one** Hydra render with Frame Scene enabled. AniCraft no longer measures rendered alpha to rerender for framing. The exact visible margin depends on the external helper's USD-stage bounding-box implementation; a precise 5% margin has not been independently verified.
+* **Optional rendering boundary**: `hydra-render.exe` performs the USD/Hydra work outside the core Rust document engine; Hydra plugin search paths may use `ANICRAFT_HYDRA_PLUGIN_PATH`. The external renderer and its native SDK are optional integration components, not dependencies of normal vector drawing. AC-R203/R206/R207 introduce a private image plus ghost-free clean-underlay drag presentation, still awaiting final Windows acceptance. [Detailed lifecycle](docs/usd-hydra-object.md).
+
+These systems are **experimental fork features** and should be evaluated on actual documents and target platforms before being treated as production-ready. The architecture and remaining limitations are described in [the upstream collaboration proposal](UPSTREAM_PROPOSAL.md).
 
 ### Pipeline integration and extensibility
 
@@ -165,14 +200,17 @@ added or extended in this fork, rather than claiming every underlying capability
 * **Production metadata**: persistent scene and layer descriptions, independent Movie Explorer note editors, and JSON export/merge for production hand-offs. [Details](docs/iqch/scene-and-layer-descriptions.md).
 * **Embedded Python scripting**: optional CPython runtime, a dockable multi-tab script editor and output console, startup scripts, custom menus, PySide6 tools and asynchronous callbacks. The object API supports addressed document, scene, layer, keyframe and artwork operations, including Motion Blur and individual FX parameters, with native undo and revision checks. [Embedding](docs/iqch/python-embedding.md) · [Object API](docs/iqch/python-object-api.md).
 * **Extended Agent API / MCP**: builds on the existing upstream MCP interface with structured object reads and addressed edits, including inactive document tabs in live mode. Python and MCP share Engine operations and validation; headless MCP has its own document session. [Details](docs/iqch/agent-object-api.md).
-* **Shared Rust libraries**: [craft-nurbs](https://github.com/iqch/craft-nurbs) for reusable NURBS functionality and [craft-compositor](https://github.com/iqch/craft-compositor) for a common GUI-independent composition runtime. [Integration design](UPSTREAM_PROPOSAL.md#4-shared-libraries-and-integration-boundaries).
+* **Shared Rust libraries**: [craft-nurbs](https://github.com/iqch/craft-nurbs) for reusable NURBS functionality and [craft-compositor](https://github.com/iqch/craft-compositor) for a common GUI-independent composition runtime. The compositor is consumed from GitHub `main` via `Cargo.lock`, **not by a numbered ComposeCraft release**; [current source/update policy](docs/iqch/current-compositor-dependency.md), [integration design](UPSTREAM_PROPOSAL.md#4-shared-libraries-and-integration-boundaries).
 
 ### Upstream collaboration and verification
 
 These are experimental production-oriented extensions, not a separate claim of production readiness.
 The Windows merged baseline passed its release build and workspace tests; the later R74 embedded
 Python API passed **156/156 automated checks**. The R75 effects API, R76 structured MCP interface,
-and end-to-end compositor/GUI scenarios have separate outstanding integration checks.
+and end-to-end compositor/GUI scenarios have separate outstanding integration checks. The newer
+Native NURBS, LayerRig, Harmonic and Hydra source candidates through AC-R210 have ZIP/static checks
+and targeted regression tests in source, but a complete AC-R210 Windows Cargo, UI and export
+acceptance run is not documented here. The newest Reference Editor and cached linked-scene workflows also require acceptance. External Hydra framing margins also require helper-side validation.
 This overview describes the fork relative to its integrated upstream baseline, not a current
 commit-by-commit comparison with upstream main.
 

@@ -1079,7 +1079,44 @@ pub(crate) fn layer_color(n: usize) -> anicraft_doc::Rgba {
     anicraft_doc::Rgba::hex(crate::LAYER_COLORS.get(n % TURN).copied().unwrap_or(0x4fa3ff))
 }
 
+/// Insert only a local layer into an extended scene. An inherited source
+/// layer is never removed, moved or duplicated to accomplish an insertion.
+fn add_extended_layer(s: &mut Session, p: &Value, kind: LayerKind) -> Result<Value> {
+    let resolved = s.timeline();
+    if resolved.layers.len() >= 1000 { return Err(EngineError::State("too many layers".into())); }
+    let n = resolved.layers.len() + 1;
+    let name = opt_str(p, "name")?.map(|v| v.chars().take(128).collect())
+        .unwrap_or_else(|| format!("Layer {n}"));
+    let active = s.layer;
+    let source_layer = if s.doc.scenes[s.scene].timeline.layer(active).is_none() {
+        Some(active)
+    } else {
+        // Reuse the overlay's existing anchor so neighboring overlays remain
+        // in the same space between source layers.
+        s.doc.scenes[s.scene].extension.as_ref().and_then(|ext|
+            ext.insertions.iter().find(|item| item.layer == active)).and_then(|entry| entry.before)
+    };
+    let id = LayerId(s.doc.alloc_id());
+    let mut layer = Layer::new(id, name);
+    layer.kind = kind;
+    if kind == LayerKind::Folder { layer.keyframes.clear(); }
+    else if let Some(key) = layer.keyframe_mut(0) { key.duration = s.frame_count().max(1); }
+    layer.color = layer_color(n);
+    let scene = Arc::make_mut(&mut s.doc.scenes[s.scene]);
+    scene.timeline.layers.push(Arc::new(layer));
+    if let Some(ext) = &mut scene.extension {
+        ext.insertions.push(anicraft_doc::SceneLayerInsertion { layer: id, before: source_layer, after_all: false });
+    }
+    s.doc.rebuild_scene_extensions();
+    s.layer = id;
+    s.selection.clear();
+    Ok(json!({"layer": id.0}))
+}
+
 fn add_layer(s: &mut Session, p: &Value, kind: LayerKind) -> Result<Value> {
+    if s.editing.is_empty() && s.doc.scenes[s.scene].extension.is_some() {
+        return add_extended_layer(s, p, kind);
+    }
     let tl = s.timeline();
     if tl.layers.len() >= 1000 {
         return Err(EngineError::State("too many layers (limit 1000)".into()));
@@ -1122,6 +1159,20 @@ fn add_layer(s: &mut Session, p: &Value, kind: LayerKind) -> Result<Value> {
 /// stays where it is, in the mask's folder.
 fn delete_layer(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = layer_targets(s, p)?;
+    // The visible timeline of an extended scene contains read-only inherited rows.
+    // Reject them before entering the confirmation/deletion path. A shadow of an
+    // inherited Effectors layer is not an independently deletable overlay.
+    if s.editing.is_empty() && s.doc.scenes[s.scene].extension.is_some() {
+        let scene = &s.doc.scenes[s.scene];
+        let inherited = match scene.extension.as_ref().map(|ext| &ext.source) {
+            Some(anicraft_doc::SceneSource::Local { scene: index }) => Some(s.doc.timeline(*index)),
+            Some(anicraft_doc::SceneSource::Referenced { .. }) => scene.inherited_source.as_ref(),
+            None => None,
+        };
+        if ids.iter().any(|id| scene.timeline.layer(*id).is_none() || inherited.is_some_and(|base| base.layer(*id).is_some())) {
+            return Err(EngineError::State("Inherited layers cannot be deleted from an extended scene".into()));
+        }
+    }
     let [first, rest @ ..] = ids.as_slice() else { return Err(EngineError::State("no layer to delete".into())) };
     if rest.is_empty() {
         return delete_one(s, *first);
@@ -1139,12 +1190,22 @@ fn delete_layer(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn delete_one(s: &mut Session, id: LayerId) -> Result<Value> {
-    let tl = s.timeline();
+    let extended = s.editing.is_empty() && s.doc.scenes[s.scene].extension.is_some();
+    // Indices into the merged timeline must NEVER be used to drain the local
+    // timeline: inherited rows can precede a local layer at any position.
+    let tl = if extended { &s.doc.scenes[s.scene].timeline } else { s.timeline() };
+    if extended && tl.layer(id).is_none() {
+        return Err(EngineError::State("Inherited layers cannot be deleted from an extended scene".into()));
+    }
     let i = tl.layers.iter().position(|l| l.id == id).ok_or_else(|| EngineError::State(format!("no layer with id {}", id.0)))?;
     let is_folder = tl.layers.get(i).is_some_and(|l| l.kind == LayerKind::Folder);
     let owns_skeleton = tl.layers.get(i).is_some_and(|l| l.kind == LayerKind::Normal) && tl.bone_sublayer(id).is_some();
     let range = if is_folder || owns_skeleton { tl.group_range(i) } else { i..i + 1 };
-    let drawable_left = tl.layers.iter().enumerate().filter(|(j, l)| !range.contains(j) && !matches!(l.kind, LayerKind::Folder | LayerKind::Camera)).count();
+    let drawable_left = if extended {
+        s.timeline().layers.iter().filter(|l| !range.clone().any(|j| tl.layers[j].id == l.id) && !matches!(l.kind, LayerKind::Folder | LayerKind::Camera)).count()
+    } else {
+        tl.layers.iter().enumerate().filter(|(j, l)| !range.contains(j) && !matches!(l.kind, LayerKind::Folder | LayerKind::Camera)).count()
+    };
     if drawable_left == 0 {
         return Err(EngineError::State("a document needs at least one layer to draw on".into()));
     }
@@ -1168,6 +1229,13 @@ fn delete_one(s: &mut Session, id: LayerId) -> Result<Value> {
     }
     let removed: Vec<LayerId> = tl.layers.drain(range.clone()).map(|l| l.id).collect();
     tl.repair_masks();
+    if extended {
+        let scene = Arc::make_mut(&mut s.doc.scenes[s.scene]);
+        if let Some(ext) = &mut scene.extension {
+            ext.insertions.retain(|entry| !removed_deep.contains(&entry.layer));
+        }
+        s.doc.rebuild_scene_extensions();
+    }
     if s.doc.native_objects.iter().any(|o| matches!(o.owner, anicraft_doc::NativeOwner::Layer(id) if removed_deep.contains(&id))) {
         Arc::make_mut(&mut s.doc.native_objects).retain(|o| !matches!(o.owner, anicraft_doc::NativeOwner::Layer(id) if removed_deep.contains(&id)));
     }
@@ -1298,6 +1366,9 @@ enum Landing {
 /// below it and whatever it holds), with that layer's parent; first inside the folder `into`;
 /// or at the bottom outside every folder.
 fn move_layer_to(s: &mut Session, p: &Value) -> Result<Value> {
+    if s.editing.is_empty() && s.doc.scenes[s.scene].extension.is_some() {
+        return move_extended_overlay(s, p);
+    }
     let before = opt_u64(p, "before")?.map(LayerId);
     let after = opt_u64(p, "after")?.map(LayerId);
     let into = opt_u64(p, "into")?.map(LayerId);
@@ -1316,6 +1387,76 @@ fn move_layer_to(s: &mut Session, p: &Value) -> Result<Value> {
         heads.retain(|id| tl.layer(*id).is_some_and(|l| l.kind != LayerKind::Camera));
     }
     move_blocks(tl, &heads, to)
+}
+
+/// Reposition local overlays inside a resolved extended scene without ever modifying
+/// inherited rows or their relative order. The local timeline is the only writable
+/// one; `extension.insertions` encodes the placement of its rows among inherited ones.
+fn move_extended_overlay(s: &mut Session, p: &Value) -> Result<Value> {
+    let before = opt_u64(p, "before")?.map(LayerId);
+    let after = opt_u64(p, "after")?.map(LayerId);
+    let into = opt_u64(p, "into")?.map(LayerId);
+    if into.is_some() || [before, after].iter().filter(|id| id.is_some()).count() > 1 {
+        return Err(EngineError::Param("Extended-scene overlays can be placed before or after a layer".into()));
+    }
+    let ids = layer_targets(s, p)?;
+    if ids.len() != 1 {
+        return Err(EngineError::State("Move one local overlay layer at a time in extended scenes".into()));
+    }
+    let moved = ids[0];
+    let scene = &s.doc.scenes[s.scene];
+    let local = &scene.timeline;
+    if local.layer(moved).is_none() || local.layer(moved).is_some_and(|l| l.parent.is_some()) || (match scene.extension.as_ref().map(|ext| &ext.source) {
+        Some(anicraft_doc::SceneSource::Local { scene: index }) => s.doc.timeline(*index).layer(moved).is_some(),
+        Some(anicraft_doc::SceneSource::Referenced { .. }) => scene.inherited_source.as_ref().is_some_and(|base| base.layer(moved).is_some()),
+        None => false,
+    }) {
+        return Err(EngineError::State("Only independent local overlay layers can be moved".into()));
+    }
+    let resolved = s.timeline();
+    let mut order: Vec<LayerId> = resolved.layers.iter().map(|l| l.id).collect();
+    let old = order.iter().position(|id| *id == moved).ok_or_else(|| EngineError::State("local layer missing from resolved timeline".into()))?;
+    order.remove(old);
+    let at = match (before, after) {
+        (Some(id), None) => order.iter().position(|other| *other == id).ok_or_else(|| EngineError::State("target layer missing".into()))?,
+        (None, Some(id)) => order.iter().position(|other| *other == id).map(|i| i + 1).ok_or_else(|| EngineError::State("target layer missing".into()))?,
+        (None, None) => order.len(),
+        _ => return Err(EngineError::Param("pass before or after, not both".into())),
+    };
+    order.insert(at, moved);
+    // Do not reorder any inherited layers. Local shadows use inherited IDs and
+    // stay with their original source position.
+    let inherited = match scene.extension.as_ref().map(|ext| &ext.source) {
+        Some(anicraft_doc::SceneSource::Local { scene: index }) => Some(s.doc.timeline(*index)),
+        Some(anicraft_doc::SceneSource::Referenced { .. }) => scene.inherited_source.as_ref(),
+        None => None,
+    };
+    let source: Vec<LayerId> = resolved.layers.iter().filter(|l| local.layer(l.id).is_none() || inherited.is_some_and(|base| base.layer(l.id).is_some())).map(|l| l.id).collect();
+    let desired_source: Vec<LayerId> = order.iter().copied().filter(|id| source.contains(id)).collect();
+    if desired_source != source {
+        return Err(EngineError::State("Cannot change the relative order of inherited layers".into()));
+    }
+    // A local overlay belongs immediately before the next inherited row, or
+    // above all inherited rows when no anchor is needed. For trailing overlays,
+    // `before: None` is represented after inherited rows by a final local pass.
+    let mut anchors = Vec::new();
+    for (i, id) in order.iter().copied().enumerate() {
+        if !source.contains(&id) {
+            let next = order[i + 1..].iter().copied().find(|candidate| source.contains(candidate));
+            anchors.push((id, next, next.is_none()));
+        }
+    }
+    let scene = Arc::make_mut(&mut s.doc.scenes[s.scene]);
+    let own = &mut scene.timeline;
+    own.layers.sort_by_key(|layer| order.iter().position(|id| *id == layer.id).unwrap_or(usize::MAX));
+    if let Some(ext) = &mut scene.extension {
+        ext.insertions.retain(|entry| !anchors.iter().any(|(id, _, _)| *id == entry.layer));
+        for (id, before, after_all) in anchors {
+            ext.insertions.push(anicraft_doc::SceneLayerInsertion { layer: id, before, after_all });
+        }
+    }
+    s.doc.rebuild_scene_extensions();
+    Ok(json!({"moved": 1, "layer": moved.0}))
 }
 
 /// Moves the layers `heads` (top to bottom, none inside another), each with everything it
@@ -1411,6 +1552,13 @@ fn move_blocks(tl: &mut anicraft_doc::Timeline, heads: &[LayerId], to: Landing) 
 /// where it landed: moving it in under a folder or mask puts it inside, moving it out frees it.
 fn move_layer(s: &mut Session, p: &Value, d: i64) -> Result<Value> {
     let id = opt_u64(p, "layer")?.map_or(s.layer, LayerId);
+    if s.editing.is_empty() && s.doc.scenes[s.scene].extension.is_some() {
+        let order: Vec<LayerId> = s.timeline().layers.iter().map(|l| l.id).collect();
+        let i = order.iter().position(|other| *other == id).ok_or_else(|| EngineError::State("layer missing".into()))?;
+        let Some(next) = i.checked_add_signed(d as isize).filter(|j| *j < order.len()) else { return Ok(json!({"index": i})); };
+        let target = order[next];
+        return move_extended_overlay(s, &if d < 0 { json!({"layer": id.0, "before": target.0}) } else { json!({"layer": id.0, "after": target.0}) });
+    }
     let tl = crate::editing::edited_mut(&mut s.doc, s.scene, &s.editing)?;
     let i = tl.layers.iter().position(|l| l.id == id).ok_or_else(|| EngineError::State(format!("no layer with id {}", id.0)))?;
     let n = tl.layers.len();
@@ -1521,4 +1669,55 @@ fn move_layer_to_legacy(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let result = move_blocks(tl, &[id], landing)?;
     Ok(json!({"layer": id.0, "target": target.0, "position": position, "index": result["index"]}))
+}
+
+#[cfg(test)]
+mod extended_overlay_regression_tests {
+    use super::*;
+    use anicraft_doc::{Scene, SceneExtension, SceneSource};
+
+    #[test]
+    fn local_layer_between_inherited_layers_moves_and_deletes_without_touching_source() {
+        let mut session = Session::default();
+        let top = session.doc.timeline(0).layers[0].id;
+        let bottom = LayerId(session.doc.alloc_id());
+        session.doc.timeline_mut(0).layers.push(Arc::new(Layer::new(bottom, "Inherited bottom")));
+        let mut extension = Scene::new("Extended scene");
+        extension.extension = Some(SceneExtension { source: SceneSource::Local { scene: 0 },
+            insertions: Vec::new(), overrides: Vec::new(), usd_views: Vec::new() });
+        session.doc.scenes.push(Arc::new(extension));
+        session.doc.rebuild_scene_extensions();
+        session.scene = 1;
+        session.layer = top;
+        let local_id = LayerId(session.execute("layer.new", &json!({})).unwrap()["layer"].as_u64().unwrap());
+        session.execute("layer.move", &json!({"layer":local_id.0,"before":bottom.0})).unwrap();
+        let ids: Vec<_> = session.doc.timeline(1).layers.iter().map(|layer| layer.id).collect();
+        assert_eq!(ids, vec![top, local_id, bottom]);
+        assert!(session.execute("layer.delete", &json!({"layer":top.0})).is_err());
+        session.execute("layer.delete", &json!({"layer":local_id.0})).unwrap();
+        assert_eq!(session.doc.timeline(1).layers.iter().map(|layer|layer.id).collect::<Vec<_>>(), vec![top,bottom]);
+        assert_eq!(session.doc.timeline(0).layers.iter().map(|layer|layer.id).collect::<Vec<_>>(), vec![top,bottom]);
+    }
+
+    #[test]
+    fn local_overlay_can_move_after_every_inherited_layer_and_survive_json() {
+        let mut session = Session::default();
+        let original = session.doc.timeline(0).layers[0].id;
+        let second = LayerId(session.doc.alloc_id());
+        session.doc.timeline_mut(0).layers.push(Arc::new(Layer::new(second,"Second inherited")));
+        let mut extension = Scene::new("Extended scene");
+        extension.extension = Some(SceneExtension { source: SceneSource::Local { scene: 0 },
+            insertions: Vec::new(), overrides: Vec::new(), usd_views: Vec::new() });
+        session.doc.scenes.push(Arc::new(extension));
+        session.doc.rebuild_scene_extensions();
+        session.scene = 1;
+        session.layer = original;
+        let local_id = LayerId(session.execute("layer.new", &json!({})).unwrap()["layer"].as_u64().unwrap());
+        session.execute("layer.move", &json!({"layer":local_id.0,"after":second.0})).unwrap();
+        assert_eq!(session.doc.timeline(1).layers.iter().map(|layer|layer.id).collect::<Vec<_>>(), vec![original,second,local_id]);
+        let saved = serde_json::to_string(&session.doc).unwrap();
+        let mut loaded: anicraft_doc::Document = serde_json::from_str(&saved).unwrap();
+        loaded.rebuild_scene_extensions();
+        assert_eq!(loaded.timeline(1).layers.iter().map(|layer|layer.id).collect::<Vec<_>>(), vec![original,second,local_id]);
+    }
 }

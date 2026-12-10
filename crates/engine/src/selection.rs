@@ -12,7 +12,7 @@
 //!   the Eraser's selected fills): [`Selection::on`] with [`Session::layer`].
 
 use crate::{EngineError, Result, Session};
-use anicraft_doc::{Element, ElementId, LayerId, LayerKind, evaluate_layer_elements};
+use anicraft_doc::{Element, ElementId, ElementKind, LayerId, LayerKind, evaluate_layer_elements};
 use anicraft_geom::Rect;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -195,7 +195,12 @@ impl Session {
         let tl = self.timeline();
         let Some(i) = tl.layers.iter().position(|l| l.id == layer) else { return false };
         if tl.bone_sublayer(layer).is_some_and(|rig| !rig.bone_data().is_some_and(|a| a.t_pose)) { return false; }
-        tl.layers.get(i).is_some_and(|l| l.visible && !l.locked && l.kind != LayerKind::Folder) && !tl.locked_by_folder(layer) && !tl.hidden_by_folder(i)
+        let Some(row) = tl.layers.get(i) else { return false };
+        let controller = self.inherited_effector(layer);
+        let hydra = !controller && row.locked && self.doc.scenes.get(self.scene).is_some_and(|scene| scene.extension.is_some())
+            && self.elements_on(layer).iter().any(|element| self.inherited_usd_element(layer, element.id));
+        row.visible && row.kind != LayerKind::Folder && !tl.hidden_by_folder(i)
+            && (controller || hydra || (!row.locked && !tl.locked_by_folder(layer)))
     }
 
     /// Whether a marquee or Select All gathers artwork from `layer`: a selectable layer with
@@ -203,7 +208,7 @@ impl Session {
     /// instances are posed by their bones, so they are gathered only while active.
     pub fn gathers(&self, layer: LayerId) -> bool {
         let kind = self.timeline().layer(layer).map(|l| l.kind);
-        self.selectable(layer) && (layer == self.layer || !matches!(kind, Some(LayerKind::Camera | LayerKind::Armature)))
+        (self.selectable(layer) && (!self.timeline().layer(layer).is_some_and(|l| l.locked) || self.inherited_effector(layer))) && (layer == self.layer || !matches!(kind, Some(LayerKind::Camera | LayerKind::Armature)))
     }
 
     /// The layers with selected items, top to bottom.
@@ -227,8 +232,19 @@ impl Session {
         self.selection = Selection::only(self.layer, ids);
     }
 
+    /// For linked scene MovieClips, selection uses the source document's whole
+    /// stage, even when only some of the source layers have visible artwork.
+    fn linked_scene_stage_bounds(&self, layer: LayerId, id: ElementId) -> Option<Rect> {
+        let element = self.elements_on(layer).into_iter().find(|element| element.id == id)?;
+        let ElementKind::Symbol { symbol, .. } = &element.kind else { return None };
+        let source = self.doc.resolved_scene_sources.iter().find(|source| source.symbol == *symbol)?;
+        Some(Rect::new(0.0, 0.0, source.document.stage.width.max(1) as f32,
+            source.document.stage.height.max(1) as f32).transformed(&element.transform))
+    }
+
     /// Stage-space bounds of element `id` on `layer` at the playhead.
     pub fn element_bounds_on(&self, layer: LayerId, id: ElementId) -> Rect {
+        if let Some(bounds) = self.linked_scene_stage_bounds(layer, id) { return bounds; }
         let mut r = Rect::EMPTY;
         for item in self.display_list().items.iter().filter(|i| i.element == id && i.layer == layer) {
             let pad = item.stroke.as_ref().map_or(0.0, anicraft_doc::Stroke::reach);
@@ -241,6 +257,7 @@ impl Session {
     /// their points are, without the width of their strokes. What align and distribute line up
     /// (#569), so a thicker or thinner stroke leaves aligned artwork where it is.
     pub fn element_outline_bounds_on(&self, layer: LayerId, id: ElementId) -> Rect {
+        if let Some(bounds) = self.linked_scene_stage_bounds(layer, id) { return bounds; }
         let mut r = Rect::EMPTY;
         for item in self.display_list().items.iter().filter(|i| i.element == id && i.layer == layer) {
             // The points carried into stage space, then boxed: a turned or skewed outline's box
@@ -253,11 +270,17 @@ impl Session {
     /// Bounds of the whole selection, over every layer (the Free Transform box).
     pub fn selection_bounds(&self) -> Rect {
         let sel: HashSet<(LayerId, ElementId)> = self.selection.iter().collect();
+        let linked: HashMap<_, _> = self.selection.iter().filter_map(|(layer, id)|
+            self.linked_scene_stage_bounds(layer, id).map(|bounds| ((layer, id), bounds))).collect();
         let mut r = Rect::EMPTY;
         for item in self.display_list().items.iter().filter(|i| sel.contains(&(i.layer, i.element))) {
+            // The composited source image may contain only one of several layers;
+            // it must not determine the bounds of the linked scene instance.
+            if linked.contains_key(&(item.layer, item.element)) { continue; }
             let pad = item.stroke.as_ref().map_or(0.0, anicraft_doc::Stroke::reach);
             r = r.union(&item.path.bounds().inflate(pad).transformed(&item.transform));
         }
+        for bounds in linked.values() { r = r.union(bounds); }
         r
     }
 

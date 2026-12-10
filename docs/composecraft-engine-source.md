@@ -1,3 +1,9 @@
+# Native compositor source: current policy and migration history
+
+> **Current R173 policy:** AniCraft takes `composecraft-runtime`, `composition-core` and `composition-engine` from [`iqch/craft-compositor` branch `main`](https://github.com/iqch/craft-compositor). Refresh `Cargo.lock` to obtain the latest upstream commit and then verify the resolved SHA. There is no dependency on a named CORE release, a ComposeCraft application release, a sibling application checkout or a fixed historical SHA. See [current dependency policy](iqch/current-compositor-dependency.md).
+>
+> **Archive below:** Each AC-FX section is a dated migration record, **not a current prerequisite or build procedure**. Claims about missing lockfiles and unverified builds apply to those old deltas, not automatically to R173.
+
 # AC-FX-R22 — 2026-11-28
 
 CORE-R18 is the new reported-tested shared engine baseline. Native `anicraft-render` adds a direct `composition-engine` dependency for scheduler statistics from the same Git source. Update all three workspace dependencies in Cargo.lock before building, and verify the resolved commit matches ComposeCraft. See [parallel rendering](composecraft-parallel-rendering.md). The lockfile is intentionally not included in the delta because the published SHA was not provided. Consumer compilation remains pending.

@@ -1,11 +1,13 @@
-# Structured agent object API (AC-R76)
+# Structured agent object API (AC-R76; historical API introduction)
+
+> **Transport update for current source:** R116+ provides a native MCP Streamable HTTP server in the running AniCraft GUI. The older `anicraft-cli --bridge` relay is not the current VectorCraft-to-AniCraft transport. The operations described below began with R76, but live-session access, authentication and compatibility must be checked against [the direct GUI MCP contract](../control-protocol.md). Do not treat the old bridge regression as proof of direct-server interoperability.
 
 See [Python object API](python-object-api.md) for the shared authored property schema, [Context](composecraft-context.md) for compositor timing/fields, and [verification status](verification.md) for confirmed and pending tests.
 
 This is an extension of the existing authenticated AniCraft MCP protocol (ADR 0104, 0124), not a second document model. The GUI-thread object service is used by embedded Python and live MCP. Headless MCP owns one Engine Session. Authored reads, revision checks, property edits, FX catalogue/parameter checks and history are shared Engine operations. The existing seven-tool MCP interface includes the five previous tools unchanged in name and two new tools:
 
 * `anicraft_objects`: read-only operations.
-* `anicraft_object_edit`: mutations. The live bridge uses the existing busy/gesture queue and does not automatically replay mutation requests.
+* `anicraft_object_edit`: mutations. The live GUI service uses the existing busy/gesture queue and does not automatically replay mutation requests.
 
 Both accept `{"operation":"…","params":{…}}`; the text content of the tool result contains a JSON value on success, and `isError=true` on an operation error. Bad tool arguments can instead produce a JSON-RPC error. Discover the tools using `tools/list`.
 
@@ -44,8 +46,8 @@ The Context value replaces that instance's dictionary; to patch fields read it f
 
 ## Boundaries
 
-No arbitrary Python execution, Python callbacks/menu editing, new addressed viewport/timeline setters, symbol-definition traversal or general graph mutation. Existing legacy commands remain discoverable and work on the active session. File roots are inherited from the existing automation policy; new paths and explicit texture inputs are checked. Installed FX manifests are trusted app resources, not arbitrary agent-supplied paths. This does not claim sandboxing of the contents of existing documents, shader code or all downstream external rendering/GUI integrations. Live tool execution still uses the existing loopback/token control port. Do not share its token or publish unredacted diagnostic logs.
+No arbitrary Python execution, Python callbacks/menu editing, new addressed viewport/timeline setters, symbol-definition traversal or general graph mutation. Existing legacy commands remain discoverable and work on the active session. File roots are inherited from the existing automation policy; new paths and explicit texture inputs are checked. Installed FX manifests are trusted app resources, not arbitrary agent-supplied paths. This does not claim sandboxing of the contents of existing documents, shader code or all downstream external rendering/GUI integrations. Live tool execution uses the authenticated loopback MCP endpoint described in [the direct protocol](../control-protocol.md). Do not share its token or publish unredacted diagnostic logs.
 
 ## Verification
 
-New Rust tests in CLI MCP and desktop object service check address/revision/undo and active tab restoration. Use `scripts/tests/mcp_regression/run_mcp_regression.py` from the separately supplied testing package for real MCP stdio headless and authenticated live bridge tests. Run the previous Python regression and R75 FX suite too. The R74 result of 156/156 is historical evidence for the Python API before the R76 refactor. It does not certify R75/R76. R76 Python facade mock tests and the simulated MCP transport passed during preparation, but no real headless/live MCP result or full R76 build result has been supplied. See [verification.md](verification.md) for the current status and CLI build instructions.
+New Rust tests in CLI MCP and desktop object service check address/revision/undo and active tab restoration. Use `scripts/tests/mcp_regression/run_mcp_regression.py` from the separately supplied testing package for historical MCP stdio headless and authenticated CLI-bridge tests. Direct GUI HTTP MCP needs its own validation. Run the previous Python regression and R75 FX suite too. The R74 result of 156/156 is historical evidence for the Python API before the R76 refactor. It does not certify R75/R76. R76 Python facade mock tests and the simulated MCP transport passed during preparation, but no real headless/live MCP result or full R76 build result has been supplied. See [verification.md](verification.md) for the current status and CLI build instructions.

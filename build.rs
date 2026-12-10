@@ -181,7 +181,22 @@ fn native_features() {
     }
 }
 
+/// Stamp exactly one source revision into all desktop diagnostics. Keeping the
+/// number in a single tracked file prevents the title and About from drifting.
+/// Updating REVISION triggers a rebuild even when no Rust code was touched.
+fn source_revision() {
+    println!("cargo:rerun-if-changed=REVISION");
+    let revision = std::fs::read_to_string("REVISION").unwrap_or_else(|e| fail(&format!("cannot read REVISION: {e}")));
+    let revision = revision.trim();
+    let number = revision.strip_prefix("AC-R").unwrap_or("");
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        fail("REVISION must contain a value such as AC-R176");
+    }
+    println!("cargo:rustc-env=ANICRAFT_SOURCE_REVISION={revision}");
+}
+
 fn main() {
+    source_revision();
     native_features();
     let (nightly, built_version) = build_channel();
     windows_icon(nightly, &built_version);

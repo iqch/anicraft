@@ -1,3 +1,5 @@
+> **Historical AC-FX-R22 / CORE-R18 integration note (November 2026).** The implementation and measurements below describe that development slice; they are not a requirement to use CORE-R18 today. The current build takes `craft-compositor/main` with an explicitly refreshed `Cargo.lock`. See [current dependency policy](iqch/current-compositor-dependency.md). Scheduler internals must be rechecked against the actual resolved Git commit before asserting them for R173.
+
 # AniCraft embedded compositor: CORE-R18 integration (AC-FX-R22)
 
 Status: consumer integration candidate, based on `ac.034.zip` / AC-FX-R21 and the published craft-compositor CORE-R18 source delta. The project lead reports that CORE-R18 built, passed tests and was pushed to origin. This does not establish that AC-FX-R22 has compiled or passed its tests. No change to the shared library, document format, effect JSON, external editor protocol or GPU effects is included in this delta.
@@ -5,7 +7,7 @@ Status: consumer integration candidate, based on `ac.034.zip` / AC-FX-R21 and th
 ## Dependency and execution contract
 
 - `composecraft-runtime`, `composition-core`, and the newly direct, native-only `composition-engine` dependency resolve from the same `https://github.com/iqch/craft-compositor` Git source on `main`. The new dependency is only for the public ROI scheduler diagnostics; AniCraft does not implement a second compositor executor.
-- Update the existing lockfile explicitly before building. The archive does not fabricate a new Git SHA or ship an old lockfile. Verify all compositor packages resolve to the same published CORE-R18 (or reviewed compatible newer) commit in both ComposeCraft and AniCraft.
+- At the time of this R22 integration, the lockfile needed an explicit update. For R173, refresh against the current `craft-compositor/main` and verify all compositor packages resolve to one commit in AniCraft. ComposeCraft the editor is not a second native dependency constraint.
 
 ```cmd
 cargo update -p composecraft-runtime -p composition-core -p composition-engine

@@ -97,6 +97,35 @@ fn grabbing_a_bone_along_its_length_moves_from_where_it_was_grabbed() {
 }
 
 #[test]
+fn locked_artwork_allows_new_bone_chain_and_extension_without_modifying_artwork() {
+    let mut s = Session::new(anicraft_doc::Document::default());
+    let host = s.layer;
+    run(&mut s, "draw.path", json!({"d":"M0 0 L100 0 L100 80 Z", "fill":"#335577", "object":true}));
+    let authored = s.timeline().layer(host).unwrap().keyframes.clone();
+    run(&mut s, "layer.toggle_lock", json!({"layer":host.0,"on":true}));
+    assert!(s.timeline().layer(host).unwrap().locked);
+    assert!(s.execute("draw.path", &json!({"d":"M0 0 L20 0", "object":true})).is_err());
+
+    // Enter/Escape/right-click in the UI all dispatch to bone.layer_chain.
+    let first = run(&mut s, "bone.layer_chain", json!({"layer":host.0,"joints":[[10,10],[50,10]]}));
+    let skeleton = LayerId(first["layer"].as_u64().unwrap());
+    let previous = first["bone"].as_u64().unwrap();
+    assert_eq!(s.timeline().layer(skeleton).unwrap().parent, Some(host));
+    assert!(s.timeline().layer(host).unwrap().locked);
+    assert_eq!(s.timeline().layer(host).unwrap().keyframes, authored);
+
+    let second = run(&mut s, "bone.layer_chain", json!({"layer":host.0,"parent":previous,"joints":[[50,10],[80,30]]}));
+    assert_eq!(second["layer"], first["layer"]);
+    assert_eq!(s.timeline().layer(skeleton).unwrap().bone_data().unwrap().bones.len(), 2);
+    assert_eq!(s.timeline().layer(host).unwrap().keyframes, authored);
+
+    // Locking the Bones sublayer itself is different: its rest geometry is
+    // being edited, so constructing a new chain is correctly forbidden.
+    run(&mut s, "layer.toggle_lock", json!({"layer":skeleton.0,"on":true}));
+    assert!(s.execute("bone.layer_chain", &json!({"layer":host.0,"joints":[[12,12],[42,12]]})).is_err());
+}
+
+#[test]
 fn rig_geometry_requires_rest_pose_and_unlocked_artwork() {
     let mut s = Session::new(anicraft_doc::Document::default());
     let host = s.layer;
@@ -157,4 +186,134 @@ fn rest_angle_is_not_editable_but_updates_from_tpose_joint_placement() {
     run(&mut session,"bone.set_joint_rest",json!({"bone":ids[0],"end":false,"point":[0,35]}));
     let after = session.timeline().layer(layer).unwrap().bone_data().unwrap().angle_links[0].rest_angle.to_degrees() as f64;
     assert!((before - after).abs() > 1.0, "moving T-pose geometry recaptures the reference angle");
+}
+
+#[test]
+fn joint_effector_inserted_at_later_frame_uses_keyframe_start_not_frame_as_index() {
+    let mut s = Session::new(anicraft_doc::Document::default());
+    let host = s.layer;
+    run(&mut s, "draw.path", json!({"d":"M0 0 L100 0 L100 40 Z", "fill":"#335577", "object":true}));
+    let made = run(&mut s, "bone.layer_chain", json!({"layer":host.0,"joints":[[0,0],[50,0]]}));
+    let bones = LayerId(made["layer"].as_u64().unwrap());
+    let effectors = LayerId(made["effectors"].as_u64().unwrap());
+    let joint = s.timeline().layer(bones).unwrap().bone_data().unwrap().bones[0].child;
+    s.frame = 12;
+    let created = run(&mut s, "bone.create_joint_effector", json!({"layer":bones.0,"joint":joint.0}));
+    let clip = ElementId(created["clip"].as_u64().unwrap());
+    let layer = s.timeline().layer(effectors).unwrap();
+    let i = layer.keyframe_starting_at(12).expect("effectors keyframe must start at the authored frame");
+    assert!(layer.keyframes[i].elements.iter().any(|element| element.id == clip));
+    assert!(layer.keyframes[0].elements.is_empty(), "a later effector must not appear on the first keyframe");
+}
+
+#[test]
+fn layer_rig_creates_authoring_only_effectors_with_stable_clip_driver() {
+    let mut s = Session::new(anicraft_doc::Document::default());
+    let host = s.layer;
+    run(&mut s, "draw.path", json!({"d":"M0 0 L100 0 L100 40 Z", "fill":"#335577", "object":true}));
+    let made = run(&mut s, "bone.layer_chain", json!({"layer":host.0,"joints":[[0,0],[50,0],[100,10]]}));
+    let bones = LayerId(made["layer"].as_u64().unwrap());
+    let layer_id = LayerId(made["effectors"].as_u64().unwrap());
+    let tl = s.timeline();
+    let layer = tl.effector_sublayer(bones).expect("rig must have Effectors row");
+    assert_eq!(layer.id, layer_id);
+    assert_eq!(layer.parent, Some(bones));
+    assert!(layer.editor_only && layer.kind == LayerKind::Normal);
+    let joint = tl.layer(bones).unwrap().bone_data().unwrap().bones[0].child;
+    let create = run(&mut s, "bone.create_joint_effector", json!({"layer":bones.0,"joint":joint.0}));
+    let clip = ElementId(create["clip"].as_u64().unwrap());
+    assert!(create["name"].as_str().unwrap().ends_with("_effector"));
+    let rig = s.timeline().layer(bones).unwrap().bone_data().unwrap();
+    assert_eq!(rig.joint_effector(joint).unwrap().clip, clip);
+    assert!(s.timeline().layer(layer_id).unwrap().keyframes.iter().any(|key| key.elements.iter().any(|element| element.id == clip)));
+    assert!(anicraft_doc::evaluate_scene(&s.doc, 0, 0).items.iter().any(|item| item.layer == layer_id && item.guide));
+    assert!(anicraft_doc::evaluate(&s.doc, 0).items.iter().all(|item| item.layer != layer_id));
+    let again = run(&mut s, "bone.create_joint_effector", json!({"layer":bones.0,"joint":joint.0}));
+    assert_eq!(again["created"],false);
+    run(&mut s, "bone.rename_joint", json!({"layer":bones.0,"joint":joint.0,"name":"Elbow"}));
+    assert_eq!(s.timeline().layer(bones).unwrap().bone_data().unwrap().joint_style(joint).unwrap().name,"Elbow");
+    let bone_id = s.timeline().layer(bones).unwrap().bone_data().unwrap().bones[0].id;
+    run(&mut s, "bone.rename_bone", json!({"bone":bone_id.0,"name":"Forearm"}));
+    assert_eq!(s.timeline().layer(bones).unwrap().bone_data().unwrap().bone(bone_id).unwrap().name,"Forearm");
+    assert_eq!(s.timeline().layer(bones).unwrap().bone_data().unwrap().joint_effector(joint).unwrap().clip,clip,
+        "renaming must not break an existing effector binding");
+}
+
+#[test]
+fn automatic_effector_starts_on_the_visible_joint_without_changing_its_pose() {
+    for rest in [false, true] {
+        let mut s = Session::new(anicraft_doc::Document::default());
+        let host = s.layer;
+        run(&mut s, "draw.path", json!({"d":"M0 0 L170 0 L170 130 Z", "fill":"#335577", "object":true}));
+        let made = run(&mut s, "bone.layer_chain", json!({"layer":host.0,"joints":[[25,30],[95,30],[150,85]]}));
+        let bones = LayerId(made["layer"].as_u64().unwrap());
+        let effectors = LayerId(made["effectors"].as_u64().unwrap());
+        let (root, joint) = {
+            let arm = s.timeline().layer(bones).unwrap().bone_data().unwrap();
+            (arm.bones[0].parent, arm.bones[0].child)
+        };
+        if rest { run(&mut s, "bone.t_pose", json!({"layer":bones.0,"enabled":true})); }
+        run(&mut s, "bone.rotate_joint", json!({"layer":bones.0,"joint":root.0,"angle":32.0}));
+        run(&mut s, "bone.rotate_joint", json!({"layer":bones.0,"joint":joint.0,"angle":19.0}));
+        let (initial, expected, expected_angle) = {
+            let tl = s.timeline();
+            let layer = tl.layer(bones).unwrap();
+            let arm = layer.bone_data().unwrap();
+            let pose = anicraft_doc::layer_rig_pose(&s.doc, tl, layer, host, s.frame);
+            let bones_at = armature::bones_at(arm, &[], &pose);
+            let joint_at = bones_at.iter().find(|at| arm.bone(at.id).is_some_and(|b| b.child == joint)).unwrap().tail;
+            let parent_angle = armature::place(arm, &[], &pose).get(&joint).unwrap().decompose().rotation;
+            let local_angle = if rest { arm.joint_style(joint).map_or(0.0, |style| style.rest_rotation) }
+                else { pose.joint_rotation(arm, joint) };
+            let stage = tl.rig_space(host, s.frame, s.doc.stage.fps);
+            (bones_at, stage.apply(joint_at), stage.decompose().rotation + parent_angle + local_angle)
+        };
+        let created = run(&mut s, "bone.create_joint_effector", json!({"layer":bones.0,"joint":joint.0}));
+        let clip = ElementId(created["clip"].as_u64().unwrap());
+        let tl = s.timeline();
+        let control = tl.layer(effectors).unwrap().keyframes.iter().flat_map(|kf| kf.elements.iter()).find(|el| el.id == clip).unwrap();
+        let world = tl.rig_space(effectors, s.frame, s.doc.stage.fps).mul(&control.transform);
+        assert!(world.translation().distance(expected) < 0.02, "effector must be at the visible joint in T-pose={rest}");
+        let angle_error = (world.decompose().rotation - expected_angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        assert!(angle_error.abs() < 0.02, "effector must match the visible joint rotation in T-pose={rest}");
+        let layer = tl.layer(bones).unwrap();
+        let pose_after = anicraft_doc::layer_rig_pose(&s.doc, tl, layer, host, s.frame);
+        let posed = armature::bones_at(layer.bone_data().unwrap(), &[], &pose_after);
+        for (before, after) in initial.iter().zip(posed.iter()) {
+            assert!(before.head.distance(after.head) < 0.1 && before.tail.distance(after.tail) < 0.1,
+                "creating an effector must not move the skeleton in T-pose={rest}");
+        }
+    }
+}
+
+#[test]
+fn inherited_effectors_can_move_and_rotate_without_editing_the_source() {
+    use anicraft_doc::{Scene, SceneExtension, SceneSource};
+    use std::sync::Arc;
+    let mut s = Session::new(anicraft_doc::Document::default());
+    let host = s.layer;
+    run(&mut s, "draw.path", json!({"d":"M0 0 L100 0 L100 40 Z", "fill":"#335577", "object":true}));
+    let made = run(&mut s, "bone.layer_chain", json!({"layer":host.0,"joints":[[0,0],[50,0],[100,10]]}));
+    let bones = LayerId(made["layer"].as_u64().unwrap());
+    let effectors = LayerId(made["effectors"].as_u64().unwrap());
+    let joint = s.timeline().layer(bones).unwrap().bone_data().unwrap().bones[0].child;
+    let created = run(&mut s, "bone.create_joint_effector", json!({"layer":bones.0,"joint":joint.0}));
+    let clip = ElementId(created["clip"].as_u64().unwrap());
+    let initial = s.timeline().layer(effectors).unwrap().keyframes[0].elements.iter().find(|e| e.id == clip).unwrap().transform;
+    let mut extended = Scene::new("Extended with effectors");
+    extended.extension = Some(SceneExtension { source: SceneSource::Local { scene: 0 }, insertions: Vec::new(), overrides: Vec::new() , usd_views: Vec::new() });
+    s.doc.scenes.push(Arc::new(extended));
+    s.doc.rebuild_scene_extensions();
+    run(&mut s, "scene.select", json!({"scene":1}));
+    assert!(s.doc.timeline(1).layer(effectors).unwrap().locked);
+    run(&mut s, "element.select", json!({"ids":[clip.0],"layer":effectors.0}));
+    run(&mut s, "element.translate", json!({"dx":11.0,"dy":8.0}));
+    run(&mut s, "element.set_transform", json!({"rotation":32.0}));
+    let changed = s.timeline().layer(effectors).unwrap().keyframes[0].elements.iter().find(|e| e.id == clip).unwrap().transform;
+    assert_ne!(changed, initial);
+    let source = s.doc.timeline(0).layer(effectors).unwrap().keyframes[0].elements.iter().find(|e| e.id == clip).unwrap().transform;
+    assert_eq!(source, initial, "source transforms must not be changed by an extended scene");
+    assert_eq!(s.doc.scenes[1].timeline.layers.len(), 1, "only Effectors gets a local shadow");
+    assert_eq!(s.doc.timeline(1).layers.iter().filter(|l| l.id == effectors).count(), 1);
+    assert_eq!(s.doc.timeline(1).effector_sublayer(bones).unwrap().id, effectors);
 }

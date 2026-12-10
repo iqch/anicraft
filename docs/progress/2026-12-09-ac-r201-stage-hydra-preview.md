@@ -1,0 +1,3 @@
+# AniCraft AC-R201
+
+The Stage retains already presented GPU tiles while a private USD render is replaced, instead of blanking the scene. During an ordinary USD instance transform, a GPU texture built from the symbol’s existing embedded pixels follows the affine transform directly. No new Library bitmap is created and Hydra itself is not restarted for a move. Intermediate full-scene renders are deferred until the transform finishes. The extended-scene selector also shows the source namespace and scene name. The root `REVISION` is read only by the application build, not by engine/render/doc crates.

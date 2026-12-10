@@ -15,6 +15,7 @@
 use crate::cmds_timeline::{count_param, insert_keyframe_at, remove_frame, shift_after, target, target_layers};
 use crate::{CommandSpec, EngineError, MAX_FRAME, Result, Session};
 use anicraft_doc::{Element, ElementId, Keyframe, Layer, LayerId};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -29,14 +30,14 @@ pub fn specs() -> Vec<CommandSpec> {
 }
 
 /// One copied layer's frames; keyframe starts are relative to the first copied frame.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FrameSlice {
     pub name: String,
     pub keys: Vec<Arc<Keyframe>>,
 }
 
 /// Copied frames: one slice per layer (top to bottom), `count` frames wide.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct FrameClipboard {
     pub layers: Vec<FrameSlice>,
     pub count: u32,

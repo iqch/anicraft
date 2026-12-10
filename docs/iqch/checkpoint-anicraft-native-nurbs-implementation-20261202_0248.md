@@ -1,3 +1,5 @@
+> **Historical checkpoint (2026-12-02).** The content below records that development stage, not current R173 implementation status, feature availability, or test evidence.
+
 # Задание для продолжения: нативные Craft NURBS в AniCraft
 
 **Состояние на 2026-12-02, Europe/Chisinau.** Назначение: самодостаточное техническое задание для нового чата и последовательной реализации. Основная кодовая база — **AniCraft**; Craft NURBS — независимая общая геометрическая библиотека. Речь о новом виде содержимого AniCraft, не о замене существующих Bézier `Path`.

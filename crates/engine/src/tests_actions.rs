@@ -84,6 +84,49 @@ fn instances_get_names_and_event_handlers() {
     assert!(g.execute("actions.set", &json!({"element": shape, "event": "click", "actions": []})).is_err());
 }
 
+#[test]
+fn instance_names_are_identity_owned_across_keyframes_and_undo() {
+    let (mut s, inst) = with_instance("movie_clip");
+    let layer = s.layer.0;
+    s.execute("instance.set_name", &json!({"element": inst, "name": "OriginalClip"})).unwrap();
+    s.execute("timeline.insert_keyframe", &json!({"layer": layer, "frame": 12})).unwrap();
+    let get_names = |s: &Session| -> Vec<String> {
+        s.doc.timeline(0).layer(anicraft_doc::LayerId(layer)).unwrap().keyframes.iter()
+            .filter_map(|k| k.elements.iter().find(|e| e.id.0 == inst).map(|e| e.name.clone())).collect()
+    };
+    assert_eq!(get_names(&s), ["OriginalClip", "OriginalClip"]);
+    s.execute("timeline.goto", &json!({"frame": 12})).unwrap();
+    s.execute("instance.set_name", &json!({"element": inst, "name": "TailControl"})).unwrap();
+    assert_eq!(get_names(&s), ["TailControl", "TailControl"], "rename on the second key must change the original instance");
+    s.undo().unwrap();
+    assert_eq!(get_names(&s), ["OriginalClip", "OriginalClip"], "undo must revert the entire identity rename");
+    s.execute("element.select", &json!({"ids": [inst]})).unwrap();
+    s.execute("element.rename", &json!({"name": "Control"})).unwrap();
+    assert_eq!(get_names(&s), ["Control", "Control"]);
+    let serialized = format::to_json(&s.doc).unwrap();
+    let reopened = format::from_json(&serialized).unwrap();
+    assert_eq!(reopened.timeline(0).layer(anicraft_doc::LayerId(layer)).unwrap().keyframes.iter()
+        .filter_map(|k| k.elements.iter().find(|e| e.id.0 == inst).map(|e| e.name.as_str())).collect::<Vec<_>>(), ["Control", "Control"]);
+}
+
+#[test]
+fn old_documents_with_frame_specific_names_are_normalized_on_load() {
+    let (mut s, inst) = with_instance("movie_clip");
+    let layer = s.layer;
+    s.execute("timeline.insert_keyframe", &json!({"layer": layer.0, "frame": 5})).unwrap();
+    let timeline = s.doc.timeline_mut(0);
+    let layer = timeline.layer_mut(layer).unwrap();
+    for (index, name) in ["Locator", "WrongLaterName"].iter().enumerate() {
+        let key = layer.keyframe_mut(index).unwrap();
+        std::sync::Arc::make_mut(key.elements.iter_mut().find(|e| e.id.0 == inst).unwrap()).name = name.to_string();
+    }
+    let encoded = format::to_json(&s.doc).unwrap();
+    let loaded = format::from_json(&encoded).unwrap();
+    let names: Vec<_> = loaded.timeline(0).layers.iter().flat_map(|l| &l.keyframes)
+        .flat_map(|k| &k.elements).filter(|e| e.id.0 == inst).map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["Locator", "Locator"], "older per-frame names must converge to the first authored name");
+}
+
 /// A `.anicraft` text from its JSON, the path table first (as the reader streams it).
 fn file(v: &Value) -> String {
     format!(r#"{{"format":{},"version":{},"paths":{},"document":{}}}"#, v["format"], v["version"], v["paths"], v["document"])

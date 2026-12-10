@@ -12,6 +12,7 @@
 
 use crate::Session;
 use anicraft_doc::{Bitmap, BitmapId, Element, ElementKind, Keyframe, LibraryItem, Paint, Sound, SoundId, Symbol, SymbolId, Timeline};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -30,7 +31,7 @@ const MAX_CARRIED: usize = 10_000;
 const MAX_REMEMBERED: usize = 4096;
 
 /// The Library items copied artwork uses, and the document they are from.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Carried {
     /// [`Session::origin`] of the document the copy was made in.
     pub origin: u64,

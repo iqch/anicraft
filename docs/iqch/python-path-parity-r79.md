@@ -1,3 +1,5 @@
+> **Historical R79 Python path parity note.** Subsequent Python/console and API work through R172 may have changed details. Check the current implementation before using this checkpoint as a requirement.
+
 # AniCraft R79 — Python module and resource path parity
 
 `ANICRAFT_SCRIPTS_DIR` accepts ordered `;`-separated directories, with empty entries and repeated paths ignored. All existing roots are added to `sys.path` in that precedence order, then standard executable / working-directory fallback locations. **Every distinct `userSetup.py` executes once, in discovery order**; errors are reported and do not abort subsequent setup scripts.

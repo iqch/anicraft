@@ -298,6 +298,40 @@ pub(crate) fn pick_index(dl: &DisplayList, p: Vec2, slop: f32, ok: impl Fn(usize
     None
 }
 
+// Picking a linked scene must use the foreign *scene*, including its upper
+// layers and native objects. The proxy symbol's flattened host DisplayList can
+// omit Document-owned geometry and thus cannot serve as the only hit target.
+// Keep a few evaluated source frames shared across pointer events. Strong Arcs
+// prevent a freed Document address from being mistaken for a cache hit.
+#[cfg(not(target_arch = "wasm32"))]
+fn linked_hit_display(source: &Arc<Document>, scene: usize, frame: u32) -> Arc<DisplayList> {
+    use std::collections::VecDeque;
+    use std::sync::{Mutex, OnceLock, PoisonError};
+    static CACHE: OnceLock<Mutex<VecDeque<(Arc<Document>, usize, u32, Arc<DisplayList>)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(VecDeque::new()));
+    {
+        let mut entries = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(i) = entries.iter().position(|(doc, s, f, _)|
+            Arc::ptr_eq(doc, source) && *s == scene && *f == frame) {
+            if let Some(entry) = entries.remove(i) {
+                let display = Arc::clone(&entry.3);
+                entries.push_back(entry);
+                return display;
+            }
+        }
+    }
+    let display = Arc::new(anicraft_doc::evaluate_scene_camera(source, scene, frame));
+    let mut entries = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    entries.push_back((Arc::clone(source), scene, frame, Arc::clone(&display)));
+    while entries.len() > 8 { entries.pop_front(); }
+    display
+}
+
+#[cfg(target_arch = "wasm32")]
+fn linked_hit_display(source: &Arc<Document>, scene: usize, frame: u32) -> Arc<DisplayList> {
+    Arc::new(anicraft_doc::evaluate_scene_camera(source, scene, frame))
+}
+
 /// Drawing defaults used by the drawing commands when params omit colours.
 #[derive(Clone, Debug)]
 pub struct ToolStyle {
@@ -840,7 +874,7 @@ impl Session {
         if target.is_none() && !self.editing.is_empty() { return Ok(()); }
         let target = if id == "element.pick" {
             params.get("x").and_then(Value::as_f64).zip(params.get("y").and_then(Value::as_f64))
-                .and_then(|(x,y)| self.hit_test(Vec2::new(x as f32,y as f32),3.0).map(|(layer,_)|layer)).or(target)
+                .and_then(|(x,y)| self.hit_test(Vec2::new(x as f32,y as f32), params.get("slop").and_then(Value::as_f64).unwrap_or(3.0).clamp(0.0, 100.0) as f32).map(|(layer,_)|layer)).or(target)
         } else { target }.unwrap_or(self.layer);
         let tl = self.timeline();
         let Some(rig) = tl.bone_sublayer(target) else { return Ok(()); };
@@ -865,6 +899,26 @@ impl Session {
             return Err(EngineError::NeedsConfirmation(format!("{} {} (pass \"confirm\": true to proceed)", c.title, c.message)));
         }
         self.group_allows(&spec)?;
+        // Inherited source layers are browsable but never editable through
+        // generic layer, timeline or artwork commands. Only local overlays
+        // may be changed; the override API is the explicit exception.
+        if spec.mutates && self.editing.is_empty() && self.doc.scenes.get(self.scene).is_some_and(|scene| scene.extension.is_some()) {
+            let derived = &self.doc.scenes[self.scene];
+            let edit_layer = id.starts_with("layer.") || id.starts_with("timeline.") || id.starts_with("native.")
+                || id.starts_with("element.") || id.starts_with("draw.") || id.starts_with("paint.")
+                || id.starts_with("brush.") || id.starts_with("bone.");
+            let safe_new = matches!(id, "layer.new" | "layer.new_folder" | "layer.paste" | "layer.select" | "layer.copy" | "scene.inherit_override" | "scene.insert_local_layer");
+            if edit_layer && !safe_new {
+                let explicit = params.get("layer").and_then(Value::as_u64).map(LayerId)
+                    .or_else(|| params.get("layers").and_then(Value::as_array).and_then(|a| a.first()).and_then(Value::as_u64).map(LayerId));
+                let target = explicit.unwrap_or(self.layer);
+                let effector_transform = self.inherited_effector(target)
+                    && matches!(id, "element.translate" | "element.set_transform");
+                if self.doc.timeline(self.scene).layer(target).is_some() && derived.timeline.layer(target).is_none() && !effector_transform {
+                    return Err(EngineError::State("Inherited source layers are read-only; only effector transformations and scene.inherit_override are permitted".into()));
+                }
+            }
+        }
         if spec.mutates || id == "element.pick" { self.guard_rest_geometry(id, params)?; }
         self.settle_cut(id, params);
         if !spec.mutates {
@@ -906,6 +960,9 @@ impl Session {
         let pending = self.pending_cut.take();
         match result {
             Ok(v) => {
+                if self.doc.scenes.iter().any(|scene| scene.extension.is_some()) {
+                    self.doc.rebuild_scene_extensions();
+                }
                 let changed = match &cut {
                     Some((_, doc)) => self.doc != *doc,
                     // O(changed): unchanged subtrees compare by pointer.
@@ -1256,17 +1313,134 @@ impl Session {
         self.elements_on(self.layer)
     }
 
+    /// An inherited Effectors layer is selectable, with edits stored in the extended
+    /// scene instead of the source. The layer retains its original stable ID.
+    pub fn inherited_effector(&self, id: LayerId) -> bool {
+        if !self.editing.is_empty() { return false; }
+        let Some(scene) = self.doc.scenes.get(self.scene) else { return false; };
+        let Some(extension) = &scene.extension else { return false; };
+        let base = match &extension.source {
+            anicraft_doc::SceneSource::Local { scene: source } => self.doc.scenes.get(*source).map(|source| source.resolved_timeline.as_ref().unwrap_or(&source.timeline)),
+            anicraft_doc::SceneSource::Referenced { .. } => scene.inherited_source.as_ref(),
+        };
+        base.and_then(|timeline| timeline.layer(id)).is_some_and(|layer| layer.editor_only)
+    }
+
+    fn materialize_inherited_effector(&mut self, id: LayerId) {
+        if !self.inherited_effector(id) { return; }
+        let Some(scene) = self.doc.scenes.get(self.scene) else { return; };
+        if scene.timeline.layer(id).is_some() { return; }
+        let Some(layer) = self.timeline().layer(id).cloned() else { return; };
+        let mut local = layer.clone();
+        local.locked = false;
+        // Local shadow contains only the dedicated controllers, not arbitrary artwork.
+        if let Some(scene) = self.doc.scenes.get_mut(self.scene) {
+            std::sync::Arc::make_mut(scene).timeline.layers.push(std::sync::Arc::new(local));
+        }
+        self.doc.rebuild_scene_extensions();
+        self.dl_cache.replace(None);
+    }
+
+    /// Inherited USD definitions may be inspected and have locally overridden camera
+    /// settings without unlocking the layer for artwork mutations.
+    pub fn inherited_usd_element(&self, layer: LayerId, element: ElementId) -> bool {
+        if !self.editing.is_empty() { return false; }
+        let Some(scene) = self.doc.scenes.get(self.scene) else { return false; };
+        if scene.extension.is_none() || scene.timeline.layer(layer).is_some() { return false; }
+        self.elements_on(layer).iter().any(|item| item.id == element && match &item.kind {
+            ElementKind::Symbol { symbol, .. } => self.doc.symbol(*symbol).is_some_and(|definition| definition.usd.is_some()),
+            _ => false,
+        })
+    }
+
+    /// Pick the actual displayed shapes of a linked scene, not only the proxy
+    /// symbol's copied timeline. Tests every source layer, and maps a successful
+    /// hit back to the *single local instance* that the user can move.
+    fn linked_scene_hit(&self, point: Vec2, slop: f32) -> Option<(LayerId, ElementId)> {
+        if !self.editing.is_empty() || self.doc.resolved_scene_sources.is_empty() { return None; }
+        let timeline = self.timeline();
+        for (index, layer) in timeline.layers.iter().enumerate() {
+            if !layer.visible || timeline.hidden_by_folder(index) || layer.locked
+                || timeline.locked_by_folder(layer.id) || layer.editor_only { continue; }
+            let Some((first, shown)) = anicraft_doc::evaluate_layer_elements(layer, self.frame) else { continue; };
+            for element in shown.iter().rev() {
+                let ElementKind::Symbol { symbol, playback, .. } = &element.kind else { continue; };
+                let Some(source) = self.doc.resolved_scene_sources.iter().find(|s| s.symbol == *symbol) else { continue; };
+                let Some(xf) = element.transform.inverse() else { continue; };
+                let local = xf.apply(point);
+                let stage = &source.document.stage;
+                if !Rect::new(0.0, 0.0, stage.width as f32, stage.height as f32)
+                    .inflate(slop.max(0.0)).contains(local) { continue; }
+                let Some(original) = source.document.scenes.get(source.scene) else { continue; };
+                let elapsed = self.frame.saturating_sub(first) as f32;
+                let Some(position) = playback.sample(elapsed, original.frame_count()) else { continue; };
+                let frame = (position.floor() as u32).min(original.frame_count().saturating_sub(1));
+                let display = linked_hit_display(&source.document, source.scene, frame);
+                if pick_index(&display, local, slop, |_, item| {
+                    if item.guide || item.masks.is_some() { return false; }
+                    if let (Some(anicraft_doc::Paint::Bitmap { matrix, .. }), Some(image)) = (&item.fill, &item.image) {
+                        let pixel = item.transform.inverse().and_then(|inverse| matrix.inverse()
+                            .map(|to_image| to_image.apply(inverse.apply(local))));
+                        if let Some(pixel) = pixel {
+                            if pixel.x >= 0.0 && pixel.y >= 0.0
+                                && pixel.x < image.width as f32 && pixel.y < image.height as f32 {
+                                let offset = (pixel.y.floor() as usize * image.width as usize
+                                    + pixel.x.floor() as usize) * 4 + 3;
+                                return image.rgba.get(offset).is_some_and(|alpha| *alpha != 0)
+                                    || item.stroke.is_some();
+                            }
+                        }
+                        return item.stroke.is_some();
+                    }
+                    true
+                }).is_some() {
+                    return Some((layer.id, element.id));
+                }
+            }
+        }
+        None
+    }
+
+    /// Whether an instance is visually above another according to the local
+    /// timeline order (upper layers first, later elements on a layer on top).
+    fn instance_above(&self, a: (LayerId, ElementId), b: (LayerId, ElementId)) -> bool {
+        let tl = self.timeline();
+        let ia = tl.layers.iter().position(|l| l.id == a.0).unwrap_or(usize::MAX);
+        let ib = tl.layers.iter().position(|l| l.id == b.0).unwrap_or(usize::MAX);
+        if ia != ib { return ia < ib; }
+        let shown = tl.layer(a.0).and_then(|layer| anicraft_doc::evaluate_layer_elements(layer, self.frame));
+        let Some((_, elements)) = shown else { return false; };
+        let pa = elements.iter().position(|el| el.id == a.1).unwrap_or(0);
+        let pb = elements.iter().position(|el| el.id == b.1).unwrap_or(0);
+        pa > pb
+    }
+
     /// Topmost element under `p` (stage space) on a visible, unlocked layer. A bounding-box
     /// test rejects almost every item before any curve is flattened.
     pub fn hit_test(&self, p: Vec2, slop: f32) -> Option<(LayerId, ElementId)> {
         // The timeline being edited: a symbol open in place picks in its own layers (ADR 0045).
         let tl = self.timeline();
         let dl = self.display_list();
-        let i = pick_index(&dl, p, slop, |_, it| tl.layers.iter().position(|layer| layer.id == it.layer).is_some_and(|index| {
+        // Editor-only effectors are manipulation handles, not ordinary artwork.
+        // Prefer them when their locator overlaps a painted layer, irrespective
+        // of visual stack order. Ordinary guide layers keep normal picking rules.
+        let editable = |it: &anicraft_doc::DisplayItem| tl.layers.iter().position(|layer| layer.id == it.layer).is_some_and(|index| {
             let layer = &tl.layers[index];
-            layer.visible && !tl.hidden_by_folder(index) && !layer.locked && !tl.locked_by_folder(layer.id)
-        }))?;
-        dl.items.get(i).map(|it| (it.layer, it.element))
+            layer.visible && !tl.hidden_by_folder(index) && (self.inherited_effector(layer.id) || (!layer.locked && !tl.locked_by_folder(layer.id)))
+        });
+        if let Some(index) = pick_index(&dl, p, slop, |_, it|
+            editable(it) && tl.layer(it.layer).is_some_and(|layer| layer.editor_only)) {
+            return dl.items.get(index).map(|it| (it.layer, it.element));
+        }
+        let ordinary = pick_index(&dl, p, slop, |_, it|
+            editable(it) || self.inherited_usd_element(it.layer, it.element))
+            .and_then(|index| dl.items.get(index).map(|item| (item.layer, item.element)));
+        let source = self.linked_scene_hit(p, slop);
+        match (ordinary, source) {
+            (Some(a), Some(b)) if self.instance_above(b, a) => Some(b),
+            (Some(a), _) => Some(a),
+            (None, b) => b,
+        }
     }
 
     /// Stage → output for layer `id` at the playhead as the camera shows it (ADR 0082): the
@@ -1293,7 +1467,7 @@ impl Session {
         let dl = anicraft_doc::evaluate_scene_camera(&self.doc, self.scene, self.frame);
         let i = pick_index(&dl, p, slop, |_, it| tl.layers.iter().position(|layer| layer.id == it.layer).is_some_and(|index| {
             let layer = &tl.layers[index];
-            layer.visible && !tl.hidden_by_folder(index) && !layer.locked && !tl.locked_by_folder(layer.id)
+            layer.visible && !tl.hidden_by_folder(index) && (self.inherited_effector(layer.id) || (!layer.locked && !tl.locked_by_folder(layer.id)) || self.inherited_usd_element(it.layer, it.element))
         }))?;
         dl.items.get(i).map(|it| (it.layer, it.element))
     }
@@ -1331,6 +1505,7 @@ impl Session {
     /// refused there.
     pub(crate) fn editable_keyframe_in(&mut self, what: KeyEdit) -> Result<&mut Keyframe> {
         let frame = self.frame;
+        self.materialize_inherited_effector(self.layer);
         // A layer that follows a parent layer is edited as the stage shows it (ADR 0113).
         if let Some(e) = self.rig_blocked(self.layer) {
             return Err(e);
@@ -1347,7 +1522,7 @@ impl Session {
             if (l.kind == LayerKind::Armature) != (what == KeyEdit::Pose) {
                 return Err(EngineError::State(if what == KeyEdit::Pose { "that is not an armature layer".into() } else { format!("'{}' is an armature layer: it holds the armature's instances, posed by their bones. Drag a bone (or an instance) to pose it, drag the root instance to move it all, or pick another layer to draw on", l.name) }));
             }
-            if tl.locked_by_folder(l.id) {
+            if tl.locked_by_folder(l.id) && !self.inherited_effector(l.id) {
                 return Err(EngineError::State(format!("layer '{}' is in a locked folder", l.name)));
             }
         }

@@ -285,9 +285,10 @@ fn set_name(s: &mut Session, p: &Value) -> Result<Value> {
     if !name.is_empty() && crate::native_namespace::taken(&s.doc, s.timeline(), s.frame, &name, Some(e.id), None) {
         return Err(EngineError::Param("MovieClip instance name conflicts with a native curve or another MovieClip in this frame".into()));
     }
-    let el = instance_mut(s, p)?;
-    el.name = name.clone();
-    Ok(json!({"element": el.id.0, "name": name}))
+    // Names are instance identity metadata, not part of the keyed pose.
+    // Propagate the edit to every keyframe carrying this ElementId.
+    s.doc.set_element_name(e.id, &name);
+    Ok(json!({"element": e.id.0, "name": name}))
 }
 
 /// Most steps and events of a headless test.

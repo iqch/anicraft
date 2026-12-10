@@ -745,6 +745,7 @@ struct Tally {
     replaced: usize,
     skipped: usize,
     notes: Vec<String>,
+    renamed: Vec<(ElementId, String)>,
 }
 
 impl Tally {
@@ -800,6 +801,7 @@ fn replace_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     if tally.replaced == 0 {
         return Err(EngineError::State(tally.notes.first().cloned().unwrap_or_else(|| "nothing could be replaced".into())));
     }
+    for (id, name) in &tally.renamed { s.doc.set_element_name(*id, name); }
     // The fill swatch and the text style keep what they were: replacing edits the document only.
     Ok(json!({"replaced": tally.replaced, "skipped": tally.skipped, "notes": tally.notes, "truncated": truncated}))
 }
@@ -881,6 +883,7 @@ fn apply_element(e: &mut anicraft_doc::Element, f: Field, q: &Query, with: &With
         (Field::InstanceName, _, _) => {
             if let Some(n) = new_text(&e.name) {
                 e.name = n.chars().take(128).collect();
+                t.renamed.push((e.id, e.name.clone()));
                 t.replaced += 1;
             }
         }

@@ -1480,7 +1480,10 @@ fn gradient_preview_rgba(
     length: f64,
 ) -> Option<[f64; 4]> {
     let hsv = colored.interpolation == craft_nurbs::colored::ColorMode::Hsv;
-    let vertex = path.evaluate_color(u, hsv).ok()?;
+    // Match the authored Colored NURBS renderer: a disabled/absent stroke
+    // paint does not erase CV colors, and evaluation failure must not turn
+    // the whole Properties ramp into a transparent checkerboard.
+    let vertex = path.evaluate_color(u, hsv).unwrap_or([1.0; 4]);
     let value = match paint {
         craft_nurbs::color::Paint::Solid { color, .. } => {
             let [r,g,b] = color.to_rgb();
@@ -1501,7 +1504,10 @@ fn gradient_preview_rgba(
                 _ => [0.0;4],
             }
         }
-        _ => [0.0;4],
+        // A Colored NURBS can render its authored per-CV colors without an
+        // additional stroke paint. Keep the preview consistent with that
+        // rendering path; Paint::None is not transparent here.
+        _ => vertex,
     };
     Some([value[0],value[1],value[2],value[3] * colored.opacity.at(0.5) * colored.length_opacity.at(length)])
 }
@@ -1647,6 +1653,27 @@ mod native_selection_tests {
     }
 
     #[test]
+    fn colored_nurbs_gradient_preview_keeps_vertex_colors_without_stroke_paint() {
+        use craft_nurbs::{ControlPoint, NurbsPath, color::{Color, Paint}, colored::ColorStroke, geom::Point};
+        let mut first = ControlPoint::new(Point::new(0.0, 0.0), 1.0);
+        first.color = [1.0, 0.0, 0.0, 1.0];
+        let mut last = ControlPoint::new(Point::new(100.0, 0.0), 1.0);
+        last.color = [0.0, 0.0, 1.0, 1.0];
+        let path = NurbsPath::from_controls(vec![first, last]).expect("test curve");
+        let colored = ColorStroke::default();
+        // No explicit stroke paint is normal for a CV-colored ribbon; its
+        // Properties preview must be identical to a white multiplier paint.
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            let no_paint = gradient_preview_rgba(&path, &colored, &Paint::None, t, t).expect("color preview");
+            let white = gradient_preview_rgba(&path, &colored, &Paint::solid(Color::WHITE), t, t).expect("white preview");
+            for component in 0..4 {
+                assert!((no_paint[component] - white[component]).abs() < 1.0e-9, "missing paint must not change the preview at t={t} channel={component}");
+            }
+            assert!(no_paint[3] > 0.0, "CV-colored stroke must not vanish from the Properties ramp");
+        }
+    }
+
+    #[test]
     fn native_gradient_stop_preview_retains_alpha() {
         use craft_nurbs::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
         let mut grad = GradientPaint::new(Gradient::new(GradientKind::Linear, vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)]));
@@ -1675,6 +1702,34 @@ mod native_selection_tests {
             "stale or programmatic editor picks must not modify geometry on other layers");
         app.tool = Tool::Select;
         assert!(select(&mut app, original, 1, false), "normal selection retains cross-layer picking");
+    }
+
+    #[test]
+    fn cv_drag_stays_editable_with_builtin_and_composition_fx() {
+        use anicraft_engine::doc::{LayerFx, COMPOSECRAFT_FX_PACKAGE};
+        let (mut app, first, _) = fixture();
+        let layer = app.s.layer;
+        app.tool = Tool::NativeNurbsEdit;
+        select_edit(&mut app, first, 1, false);
+        {
+            let active = app.s.doc.timeline_mut(app.s.scene).layer_mut(layer).expect("owner layer");
+            active.fx_stack = vec![
+                LayerFx { instance_id: 1, package: "blur".into(), enabled: true, parameters: Default::default() },
+                LayerFx { instance_id: 2, package: COMPOSECRAFT_FX_PACKAGE.into(), enabled: true, parameters: Default::default() },
+            ];
+        }
+        assert_eq!(hit(&app, pos2(30.0, 20.0), |p| pos2(p.x, p.y)), Some((first, 1, 0)));
+        let authored = app.s.doc.native_object(first).unwrap().curve_file.clone();
+        drag_to(&mut app, first, 1, 0, pos2(57.0, 44.0));
+        let object = app.s.doc.native_object(first).unwrap();
+        let (shown, geometry) = object.sampled(1.0, None).expect("updated native pose");
+        let curve = &geometry.curves[0].curve;
+        let local = curve.xf * curve.path.controls()[0].position;
+        let world = shown.transform.apply(Vec2::new(local.x as f32, local.y as f32));
+        assert!((world.x - 57.0).abs() < 0.001);
+        assert!((world.y - 44.0).abs() < 0.001);
+        assert_eq!(object.curve_file, authored, "frame-scoped CV edit may not bake into original geometry");
+        assert_eq!(app.s.doc.timeline(app.s.scene).layers.iter().find(|item| item.id == layer).unwrap().fx_stack.len(), 2);
     }
 
     #[test]

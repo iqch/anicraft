@@ -26,6 +26,18 @@ pub fn validate_composecraft_context(value: &Value) -> Result<(), String> {
         if name.is_empty() || name.chars().any(char::is_control) {
             return Err("Context field names must be nonempty and contain no control characters".into());
         }
+        if name == "geometry:missing" { return Err("Context.geometry:missing is reserved for runtime diagnostics".into()); }
+        if matches!(name.as_str(), "geometry:points" | "geometry:frames" | "geometry:curves") {
+            let selectors = fields[name].as_array().ok_or_else(|| format!("Context.{name} must be an array of names"))?;
+            if selectors.len() > 256 { return Err(format!("Context.{name} exceeds 256 selectors")); }
+            let mut unique = BTreeSet::new();
+            for item in selectors {
+                let value = item.as_str().ok_or_else(|| format!("Context.{name} selectors must be strings"))?;
+                if value.trim() != value || value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) || !unique.insert(value) {
+                    return Err(format!("Context.{name} contains an invalid or duplicate name"));
+                }
+            }
+        }
     }
     Ok(())
 }

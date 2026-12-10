@@ -14,8 +14,8 @@ use crate::{CommandSpec, EngineError, KeyEdit, MAX_FRAME, Result, Session};
 use anicraft_doc::armature::{self, Armature, Bone, BoneId, Limits, MAX_BONES, MAX_LIMIT, MAX_NAME, MAX_SLIDE, MAX_PUSHUP_RADIUS, MIN_PUSHUP_SCALE, MAX_PUSHUP_SCALE, Spring, AngleLink, SkinningMethod};
 use anicraft_doc::skin::{self, Binding, Influence, MAX_SKIN_POINTS, Skin};
 use anicraft_doc::weights::{self, Brush, Dab, MAX_DABS, MAX_RADIUS};
-use anicraft_doc::{Element, ElementId, ElementKind, Keyframe, Layer, LayerId, LayerKind, NativeAnchor, NativeOwner, Rgba, Shape, Tween, evaluate_layer_elements};
-use anicraft_geom::{Affine, Vec2};
+use anicraft_doc::{ColorEffect, Element, ElementId, ElementKind, Keyframe, Layer, LayerId, LayerKind, LoopMode, NativeAnchor, NativeOwner, OutsideFrameMode, Rgba, Shape, Stroke, Symbol, SymbolId, SymbolKind, Timeline, Tween, evaluate_layer_elements};
+use anicraft_geom::{Affine, Path, Vec2};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -47,6 +47,8 @@ pub fn specs() -> Vec<CommandSpec> {
         c("bone.set_pushup", "Joint Pushup Circle", "{joint, layer?, radius?:px, falloff_radius?:px, enabled?:bool, axis?:along|normal|scale, constrain?:bool, min?, max?} edits a joint's rest Pushup on a LayerRig; legacy {bone} remains supported", true, set_pushup),
         c("bone.set_color", "Joint Colour", "{joint, layer?, color?:#rrggbb|null} sets a LayerRig joint's colour; legacy {bone} remains supported", true, set_color),
         c("bone.set_attraction", "Bone Attraction Ends", "{bone, head?:px, tail?:px} changes the two rest-pose attraction radii on a LayerRig bone; T-pose is required", true, set_attraction),
+        c("bone.set_display_opacity", "Skeleton Display Opacity", "{layer?, opacity:0-100} sets only the on-stage skeleton guides opacity; never fades rendered artwork or changes keys", true, set_display_opacity),
+        c("bone.set_display_width", "Skeleton Bone Width", "{layer?, width:50-300} changes the on-stage bone wedge width in percent of the normal screen-space width; does not alter geometry, binding or keys", true, set_display_width),
         c("bone.skinning", "Layer Skinning Method", "{layer?, method:geodesic|harmonic, iterations?:8-256, open_width?:1-512} sets the solver and harmonic parameters on the skeleton layer, without changing authored geometry or keyed poses", true, skinning),
         c("bone.t_pose", "Skeleton T-pose", "{layer?, enabled:bool} shows the authored rest skeleton and disables animated pose while editing; the artwork follows its unmodified bind", true, t_pose),
         c("bone.set_joint_rest", "Edit Rest Joint", "{bone, end?:bool (default true), point:[x,y]} moves this shared joint in T-pose and rebinds the layer geometry without changing stored animation keys", true, set_joint_rest),
@@ -57,7 +59,11 @@ pub fn specs() -> Vec<CommandSpec> {
         c("bone.enable_springs", "Enable Springs", "{enabled: bool, layer? (the armature layer) | bone?} turns the armature's springs on or off (off: it plays its keyed poses exactly, as while posing)", true, enable_springs),
         c("bone.pin", "Pin Joint", "{joint, layer?, pinned: bool} or {bone, pinned: bool} hard-locks the joint to its authored T-pose position in LayerRig evaluation, including keyed motion and angle springs", true, pin),
         c("bone.sticky", "Sticky Joint", "{joint, layer?, enabled:bool, strength?:1-99} or {bone, enabled:bool, strength?:1-99} softly attracts the joint toward its T-pose position without changing animation keys; exclusive with Pin", true, sticky),
-        c("bone.effector", "Joint Clip Effector", "{joint, layer?, clip?:element id|null, strength?:1–100} binds a LayerRig joint to the origin of a MovieClip instance on any scene layer; pinned joints remain immovable and the source clip stays independent", true, effector),
+        c("bone.effector", "Joint Clip Effector", "{joint, layer?, clip?:element id|null, strength?:1–100} binds a LayerRig joint to a MovieClip position AND rotation; captures the angular offset on binding so the joint does not jump; source clip stays independent", true, effector),
+        c("bone.create_joint_effector", "Create Joint Effector", "{joint, layer?} creates a Locator MovieClip on the rig's editor-only Effectors child layer and attaches position+rotation to that joint", true, create_joint_effector),
+        c("bone.rename_joint", "Rename Joint", "{joint, layer?, name} renames a stable topological joint without changing effector IDs", true, rename_joint),
+        c("bone.rename_bone", "Rename Bone", "{bone, name} renames a bone independently of its joints", true, rename_bone),
+        c("bone.rotate_joint", "Rotate LayerRig Joint", "{joint, layer?, angle?:degrees, rotate_by?:degrees, frame?} rotates every outgoing bone together; in T-pose edits the connected rest subtree, otherwise keys an independent joint rotation channel with ordinary Timeline interpolation", true, rotate_joint),
         c("bone.move_joint", "Move LayerRig Joint", "{joint, layer?, x, y (stage px), frame?} moves the selected LayerRig joint in an animation pose; roots translate their entire branch, other joints use IK; pin and joint limits are respected without editing rest/bind", true, move_joint),
         c("bone.pose", "Pose Bone", "{bone?, angle? (°, the joint angle: 0 as drawn), rotate_by? (°), slide_x?, slide_y? (px: how far the joint slides, within its translation limits), push_along?, push_normal? (px), push_scale? (radius %, neutral 100), dx?, dy? (moves the whole armature), layer? (the armature layer, when no bone is given), frame?} keys the pose at the frame", true, pose),
         c("bone.solve", "Drag Bone", "{bone, x, y (stage px: where the bone's end goes), local?: [x, y] (the point dragged, in the bone's instance's space; default its end), frame?} → {reached, error (px), chain}; inverse kinematics turns the bone and the bones above it (limits respected, pinned bones kept)", true, solve),
@@ -280,10 +286,20 @@ fn layer_chain(s: &mut Session, p: &Value) -> Result<Value> {
     if tl.layers.iter().position(|l| l.id == host).is_none_or(|i| tl.depth(i) + 1 >= anicraft_doc::MAX_LAYER_DEPTH) {
         return Err(EngineError::State("the layer nesting limit prevents adding a bone sublayer".into()));
     }
-    unlocked(s, host)?;
+    // Locking artwork protects its authored geometry, not the independent
+    // Bones child layer. Creating or extending a LayerRig never edits the
+    // host's keyframes, Shapes or Native NURBS.
+    // A locked containing folder still locks the whole branch, and a locked
+    // Bones sublayer must be respected in its own right.
+    if tl.locked_by_folder(host) {
+        return Err(EngineError::State("the artwork layer belongs to a locked folder".into()));
+    }
     let child = tl.bone_sublayer(host).map(|l| l.id);
     if let Some(id) = child { unlocked(s, id)?; }
-    if child.is_none() && tl.layers.len() >= 1000 { return Err(EngineError::State("too many layers (limit 1000)".into())); }
+    if child.is_none() && tl.layers.len() > 998 { return Err(EngineError::State("two rows are required for a new Bones and Effectors hierarchy (limit 1000)".into())); }
+    if child.is_none() && tl.layers.iter().position(|l| l.id == host).is_some_and(|i| tl.depth(i) + 2 >= anicraft_doc::MAX_LAYER_DEPTH) {
+        return Err(EngineError::State("the nested Bones/Effectors hierarchy exceeds the layer depth limit".into()));
+    }
     let mut arm = child.and_then(|id| tl.layer(id)).and_then(|l| l.layer_rig.as_ref()).map(|r| r.0.clone()).unwrap_or_default();
     if !arm.bones.iter().all(|b| b.layer_joint) { return Err(EngineError::State("the child contains a legacy armature".into())); }
     let values = p.get("joints").and_then(Value::as_array).ok_or_else(|| EngineError::Param("joints must be an array of [x,y] points".into()))?;
@@ -331,6 +347,9 @@ fn layer_chain(s: &mut Session, p: &Value) -> Result<Value> {
         let child_node = ElementId(s.doc.alloc_id());
         let mut bone = Bone::new(id, node, child_node, pair[0], pair[1], Affine::IDENTITY);
         bone.layer_joint = true;
+        bone.name = format!("Bone_{}", id.0);
+        if arm.joint_style(node).is_none_or(|style| style.name.is_empty()) { arm.joint_style_mut(node).name = format!("Joint_{}", node.0); }
+        arm.joint_style_mut(child_node).name = format!("Joint_{}", child_node.0);
         if previous.is_none() && start_joint.is_none() && made.is_empty() {
             bone.slide_x = Some(Limits { min: -MAX_SLIDE, max: MAX_SLIDE });
             bone.slide_y = Some(Limits { min: -MAX_SLIDE, max: MAX_SLIDE });
@@ -380,9 +399,12 @@ fn layer_chain(s: &mut Session, p: &Value) -> Result<Value> {
             id
         }
     };
+    // A new LayerRig always owns one ordinary geometry sublayer, but its content
+    // is an editor-only rig controller and can never become movie artwork.
+    let controllers = ensure_effector_layer(s, skeleton)?;
     s.layer = skeleton;
     s.selection.clear();
-    Ok(json!({"layer":skeleton.0,"host":host.0,"bones":made,"bone":made.last().copied(),"created":made_new}))
+    Ok(json!({"layer":skeleton.0,"host":host.0,"effectors":controllers.0,"bones":made,"bone":made.last().copied(),"created":made_new}))
 }
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -834,6 +856,32 @@ fn set_spring(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"bone": id.0, "strength": next.strength * 100.0, "damping": next.damping * 100.0, "springs": springs}))
 }
 
+fn set_display_opacity(s: &mut Session, p: &Value) -> Result<Value> {
+    let opacity = opt_f32(p, "opacity")?.ok_or_else(|| EngineError::Param("opacity (0-100) is required".into()))?;
+    if !opacity.is_finite() || !(0.0..=100.0).contains(&opacity) { return Err(EngineError::Param("opacity must be between 0 and 100".into())); }
+    let id = opt_u64(p, "layer")?.map(LayerId).unwrap_or(s.layer);
+    unlocked(s, id)?;
+    let layer = s.layer_mut(Some(id))?;
+    if layer.kind != LayerKind::Armature { return Err(EngineError::State("display opacity requires a Bones layer".into())); }
+    let mut arm = layer.bone_data().cloned().ok_or_else(|| EngineError::State("no skeleton on layer".into()))?;
+    arm.display_opacity = opacity / 100.0;
+    layer.set_bone_data(arm);
+    Ok(json!({"layer":id.0,"opacity":opacity}))
+}
+
+fn set_display_width(s: &mut Session, p: &Value) -> Result<Value> {
+    let width = opt_f32(p, "width")?.ok_or_else(|| EngineError::Param("width (50-300) is required".into()))?;
+    if !width.is_finite() || !(50.0..=300.0).contains(&width) { return Err(EngineError::Param("width must be between 50 and 300".into())); }
+    let id = opt_u64(p, "layer")?.map(LayerId).unwrap_or(s.layer);
+    unlocked(s, id)?;
+    let layer = s.layer_mut(Some(id))?;
+    if layer.kind != LayerKind::Armature { return Err(EngineError::State("display width requires a Bones layer".into())); }
+    let mut arm = layer.bone_data().cloned().ok_or_else(|| EngineError::State("no skeleton on layer".into()))?;
+    arm.display_width = width / 100.0;
+    layer.set_bone_data(arm);
+    Ok(json!({"layer":id.0,"width":width}))
+}
+
 fn enable_springs(s: &mut Session, p: &Value) -> Result<Value> {
     let enabled = opt_bool(p, "enabled")?.ok_or_else(|| EngineError::Param("param 'enabled' (true or false) is required".into()))?;
     let lid = match (opt_u64(p, "bone")?.map(BoneId), opt_u64(p, "layer")?) {
@@ -931,6 +979,36 @@ fn t_pose(s: &mut Session, p: &Value) -> Result<Value> {
     if enabled { arm.refresh_angle_link_rest(); }
     layer.set_bone_data(arm);
     Ok(json!({"layer":id.0,"t_pose":enabled}))
+}
+
+/// Rotate all outgoing rays of one topological joint without clobbering their
+/// individual bone bends. The animation channel lives on the carrier bone in
+/// the existing Pose/keyframe model (no duplicate joint node or proxy shape).
+fn rotate_joint(s: &mut Session, p: &Value) -> Result<Value> {
+    let (lid, source, joint, _) = find_joint_target(s, p)?;
+    unlocked(s, lid)?;
+    if !source.is_layer_rig() { return Err(EngineError::State("joint rotation requires LayerRig".into())); }
+    let absolute = opt_f32(p, "angle")?;
+    let relative = opt_f32(p, "rotate_by")?;
+    if absolute.is_none() && relative.is_none() { return Err(EngineError::Param("provide angle or rotate_by".into())); }
+    if [absolute, relative].into_iter().flatten().any(|v| !v.is_finite() || v.abs() > armature::MAX_ANGLE.to_degrees()) {
+        return Err(EngineError::Param("joint rotation must be finite and within the supported angular range".into()));
+    }
+    if source.t_pose {
+        let mut rig = (*source).clone();
+        let current = rig.joint_style(joint).map_or(0.0, |style| style.rest_rotation);
+        let next = (absolute.map_or(current, f32::to_radians) + relative.unwrap_or(0.0).to_radians()).clamp(-armature::MAX_ANGLE, armature::MAX_ANGLE);
+        if !rig.rotate_rest_joint(joint, next - current) { return Err(EngineError::State("the rest joint could not be rotated".into())); }
+        s.layer_mut(Some(lid))?.set_bone_data(rig);
+        return Ok(json!({"layer":lid.0,"joint":joint.0,"angle":next.to_degrees(),"rest":true,"rebound":true}));
+    }
+    let frame = opt_u32(p, "frame")?.unwrap_or(s.frame);
+    edit_pose(s, lid, frame, |arm, key| {
+        let current = key.pose.joint_rotation(arm, joint);
+        let next = (absolute.map_or(current, f32::to_radians) + relative.unwrap_or(0.0).to_radians()).clamp(-armature::MAX_ANGLE, armature::MAX_ANGLE);
+        if !key.pose.set_joint_rotation(arm, joint, next) { return Err(EngineError::State("joint rotation has no carrier bone".into())); }
+        Ok(json!({"layer":lid.0,"joint":joint.0,"frame":frame,"angle":next.to_degrees(),"rest":false}))
+    })
 }
 
 /// Move an existing shared virtual joint. Its node ID connects all incoming and
@@ -1104,6 +1182,160 @@ fn pose(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Translate an actual LayerRig joint in the keyed pose, never in rest/bind.
+/// Find/create the rig's dedicated authoring control layer. Regular geometry
+/// and MovieClip instances can live here, but the output evaluator omits it.
+fn ensure_effector_layer(s: &mut Session, bones: LayerId) -> Result<LayerId> {
+    if let Some(layer) = s.timeline().effector_sublayer(bones) { return Ok(layer.id); }
+    let rig = s.timeline().layer(bones).ok_or_else(|| EngineError::State("missing Bones layer".into()))?;
+    if !rig.is_layer_rig() || rig.kind != LayerKind::Armature { return Err(EngineError::State("Effectors require a modern Bones sublayer".into())); }
+    let at = s.timeline().layers.iter().position(|layer| layer.id == bones).ok_or_else(|| EngineError::State("Bones layer has no timeline index".into()))?;
+    if s.timeline().layers.len() >= 1000 || s.timeline().depth(at) + 1 >= anicraft_doc::MAX_LAYER_DEPTH {
+        return Err(EngineError::State("Effectors cannot be added at the timeline layer count/depth limit".into()));
+    }
+    let id = LayerId(s.doc.alloc_id());
+    let mut layer = Layer::new(id, "Effectors");
+    layer.parent = Some(bones);
+    layer.editor_only = true;
+    layer.color = Rgba::hex(0x26dcb0);
+    layer.post_visibility = OutsideFrameMode::Continue;
+    if let Some(key) = layer.keyframe_mut(0) { key.duration = s.frame_count().max(1); }
+    let tl = crate::editing::edited_mut(&mut s.doc, s.scene, &s.editing)?;
+    tl.layers.insert(at + 1, Arc::new(layer));
+    tl.repair_masks();
+    if tl.layer(id).is_none_or(|layer| layer.parent != Some(bones)) {
+        return Err(EngineError::State("Effectors hierarchy could not be preserved".into()));
+    }
+    Ok(id)
+}
+
+/// Prefer an existing MovieClip named Locator. A Graphic Locator is copied as a
+/// MovieClip (without modifying its source). With no template, create a real
+/// reusable MovieClip containing a two-stroke cross centered on its origin.
+fn effector_symbol(s: &mut Session) -> SymbolId {
+    if let Some(locator) = s.doc.library.iter().find(|symbol| symbol.name.eq_ignore_ascii_case("Locator") && symbol.kind == SymbolKind::MovieClip) {
+        return locator.id;
+    }
+    let existing = s.doc.library.iter().find(|symbol| symbol.name.eq_ignore_ascii_case("Locator")).cloned();
+    if let Some(locator) = existing {
+        let id = SymbolId(s.doc.alloc_id());
+        let mut copied = (*locator).clone();
+        copied.id = id;
+        copied.name = s.doc.unique_name(None, "Locator (MovieClip)");
+        copied.kind = SymbolKind::MovieClip;
+        copied.linkage = None;
+        s.doc.library.push(Arc::new(copied));
+        return id;
+    }
+    if let Some(symbol) = s.doc.library.iter().find(|symbol| symbol.name == "Joint Effector Locator" && symbol.kind == SymbolKind::MovieClip) {
+        return symbol.id;
+    }
+    let id = SymbolId(s.doc.alloc_id());
+    let mut layer = Layer::new(LayerId(s.doc.alloc_id()), "Locator");
+    layer.post_visibility = OutsideFrameMode::Continue;
+    let make_line = |id: ElementId, a: Vec2, b: Vec2| Arc::new(Element {
+        id, name: String::new(), transform: Affine::IDENTITY, color: ColorEffect::default(),
+        kind: ElementKind::Shape(Shape { path: Arc::new(Path::line(a,b)), fill: None,
+            stroke: Some(Stroke::new(Rgba::hex(0x26dcb0), 2.0)),
+            fill_rule: Default::default(), merge: false, warp: None }),
+    });
+    let horizontal = ElementId(s.doc.alloc_id());
+    let vertical = ElementId(s.doc.alloc_id());
+    let key = layer.keyframe_mut(0).expect("new layer has first keyframe");
+    key.elements.push(make_line(horizontal, Vec2::new(-9.0,0.0), Vec2::new(9.0,0.0)));
+    key.elements.push(make_line(vertical, Vec2::new(0.0,-9.0), Vec2::new(0.0,9.0)));
+    s.doc.library.push(Arc::new(Symbol {
+        id, name: "Joint Effector Locator".into(), kind: SymbolKind::MovieClip,
+        linkage: None, scale_grid: None, scale_grid_kept: None,
+        timeline: Timeline { layers: vec![Arc::new(layer)] }, usd: None,
+    }));
+    id
+}
+
+fn create_joint_effector(s: &mut Session, p: &Value) -> Result<Value> {
+    let (bones, arm, joint, _) = find_joint_target(s, p)?;
+    unlocked(s, bones)?;
+    if !arm.is_layer_rig() { return Err(EngineError::State("a joint effector requires LayerRig".into())); }
+    // Repeat Create is idempotent while the original generated clip exists.
+    if let Some(driver) = arm.joint_effector(joint) {
+        if let Some(layer) = s.timeline().effector_sublayer(bones) {
+            if find_instance(s, driver.clip).is_some_and(|found| found.layer == layer.id) {
+                return Ok(json!({"layer":layer.id.0,"clip":driver.clip.0,"joint":joint.0,"created":false}));
+            }
+        }
+    }
+    let host = s.timeline().layer(bones).and_then(|l| l.parent).ok_or_else(|| EngineError::State("Bones has no artwork host".into()))?;
+    // Sample the same evaluated pose that Stage and the joint overlay display.
+    // pose_at alone misses springs and already-bound joint effectors.
+    let bones_layer = s.timeline().layer(bones).ok_or_else(|| EngineError::State("Bones layer missing".into()))?;
+    let pose = anicraft_doc::layer_rig_pose(&s.doc, s.timeline(), bones_layer, host, s.frame);
+    let seen = armature::bones_at(&arm, &[], &pose);
+    let local = seen.iter().find_map(|shown| arm.bone(shown.id).filter(|bone| bone.child == joint).map(|_| shown.tail))
+        .or_else(|| seen.iter().find_map(|shown| arm.bone(shown.id).filter(|bone| bone.parent == joint).map(|_| shown.head)))
+        .ok_or_else(|| EngineError::State("joint rest/pose location not found".into()))?;
+    // A joint's displayed orientation includes its ancestor rotations, plus
+    // its independent joint channel. A T-pose joint uses its authored rest turn.
+    let parent_angle = armature::place(&arm, &[], &pose).get(&joint).map_or(0.0, |transform| transform.decompose().rotation);
+    let joint_angle = if arm.t_pose { arm.joint_style(joint).map_or(0.0, |style| style.rest_rotation) }
+        else { pose.joint_rotation(&arm, joint) };
+    let joint_in_host = Affine::translate(local.x, local.y).mul(&Affine::rotate(parent_angle + joint_angle));
+    let joint_in_stage = s.timeline().rig_space(host, s.frame, s.doc.stage.fps).mul(&joint_in_host);
+    let outgoing = arm.bones.iter().find(|bone| bone.parent == joint);
+    let incoming = arm.bone_into(joint);
+    let bone_name = incoming.or(outgoing).map_or_else(|| "Bone".to_string(), |bone| if bone.name.is_empty() { format!("Bone_{}",bone.id.0) } else { bone.name.clone() });
+    let joint_name = arm.joint_style(joint).map(|style| style.name.as_str()).filter(|name| !name.is_empty()).map(str::to_owned).unwrap_or_else(|| format!("Joint_{}", joint.0));
+    let base = format!("{}_{}", bone_name, joint_name);
+    let max_base = MAX_NAME.saturating_sub("_effector".len());
+    let cut = if base.len() > max_base { (0..=max_base).rev().find(|&i| base.is_char_boundary(i)).unwrap_or(0) } else { base.len() };
+    let clip_name = format!("{}_effector", &base[..cut]);
+    let layer = ensure_effector_layer(s, bones)?;
+    unlocked(s, layer)?;
+    // Store the controller in its own layer coordinates: rig-parented layers
+    // must not accidentally apply the host transform twice.
+    let stage_to_effectors = s.timeline().rig_space(layer, s.frame, s.doc.stage.fps).inverse()
+        .ok_or_else(|| EngineError::State("Effectors layer has a singular transform".into()))?;
+    let transform = stage_to_effectors.mul(&joint_in_stage);
+    if !transform.is_finite() { return Err(EngineError::State("joint effector transform is not finite".into())); }
+    let symbol = effector_symbol(s);
+    let clip = ElementId(s.doc.alloc_id());
+    let element = Element { id: clip, name: clip_name.clone(),
+        transform, color: ColorEffect::default(),
+        kind: ElementKind::Symbol { symbol, loop_mode: LoopMode::Loop, first_frame: 0,
+            playback: Default::default(), blend: Default::default(), filters: Vec::new(),
+            events: Vec::new(), pivot: None } };
+    let frame = s.frame;
+    let effector_layer = s.layer_mut(Some(layer))?;
+    insert_keyframe_at(effector_layer, frame, true)?;
+    let key = effector_layer.keyframe_starting_at(frame).and_then(|i| effector_layer.keyframe_mut(i)).ok_or_else(|| EngineError::State("no editable Effector keyframe".into()))?;
+    key.elements.push(Arc::new(element));
+    // Use the shared binding command to capture rotation calibration.
+    let result = effector(s, &json!({"layer":bones.0,"joint":joint.0,"clip":clip.0,"strength":100.0}))?;
+    Ok(json!({"layer":layer.0,"clip":clip.0,"joint":joint.0,"name":clip_name,"symbol":symbol.0,"created":true,"binding":result}))
+}
+
+fn rename_joint(s: &mut Session, p: &Value) -> Result<Value> {
+    let (lid, source, joint, _) = find_joint_target(s, p)?;
+    unlocked(s, lid)?;
+    let name = str_req(p,"name")?.trim();
+    if name.len() > MAX_NAME { return Err(EngineError::Param("joint name too long".into())); }
+    let mut arm = (*source).clone();
+    arm.joint_style_mut(joint).name = name.to_string();
+    s.layer_mut(Some(lid))?.set_bone_data(arm);
+    Ok(json!({"joint":joint.0,"layer":lid.0,"name":name}))
+}
+
+fn rename_bone(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = bone_param(p)?;
+    let name = str_req(p,"name")?.trim();
+    if name.len() > MAX_NAME { return Err(EngineError::Param("bone name too long".into())); }
+    let (lid, source) = find_bone(s, id)?;
+    unlocked(s,lid)?;
+    let mut arm = (*source).clone();
+    let bone = arm.bones.iter_mut().find(|bone| bone.id == id).ok_or_else(|| EngineError::State("bone missing".into()))?;
+    bone.name = name.to_string();
+    s.layer_mut(Some(lid))?.set_bone_data(arm);
+    Ok(json!({"bone":id.0,"layer":lid.0,"name":name}))
+}
+
 /// Root joints have no incoming bone to solve. Move all branches starting at
 /// that root together by the same offset, preserving their shared position.
 /// Other joints use the existing IK solver on their incoming bone.
@@ -1128,9 +1360,26 @@ fn effector(s: &mut Session, p: &Value) -> Result<Value> {
     let mut arm = (*source).clone();
     let current = arm.joint_effector(joint);
     let desired = clip.unwrap_or(current.map(|v| v.clip));
+    // Calibrate in the same LayerRig coordinates used during evaluation.
+    // An existing driver keeps its offset across strength edits, whereas a
+    // new driver starts at the current authored joint angle without snapping.
+    let rotation_offset = desired.and_then(|id| {
+        if let Some(old) = current.filter(|old| old.clip == id).and_then(|old| old.rotation_offset) { return Some(old); }
+        let found = find_instance(s, id)?;
+        let bones = s.timeline().layer(lid)?;
+        let host = bones.parent.unwrap_or(lid);
+        let stage_to_host = s.timeline().rig_space(host, s.frame, s.doc.stage.fps).inverse()?;
+        let world = s.timeline().rig_space(found.layer, s.frame, s.doc.stage.fps).mul(&found.el.transform);
+        let clip_angle = stage_to_host.mul(&world).decompose().rotation;
+        // Calibrate against the actual current pose (springs and existing
+        // drivers included), not the raw authored key, to avoid a pose jump.
+        let pose = anicraft_doc::layer_rig_pose(&s.doc, s.timeline(), bones, host, s.frame);
+        let offset = pose.joint_rotation(&arm, joint) - clip_angle;
+        offset.is_finite().then_some(offset)
+    });
     arm.joint_effectors.retain(|item| item.joint != joint);
     if let Some(id) = desired {
-        arm.joint_effectors.push(anicraft_doc::armature::JointEffector { joint, clip: id, strength: strength.map_or(current.map_or(1.0, |v| v.strength), |v| v / 100.0) });
+        arm.joint_effectors.push(anicraft_doc::armature::JointEffector { joint, clip: id, strength: strength.map_or(current.map_or(1.0, |v| v.strength), |v| v / 100.0), rotation_offset });
     }
     s.layer_mut(Some(lid))?.set_bone_data(arm);
     Ok(json!({"layer":lid.0,"joint":joint.0,"clip":desired.map(|id|id.0),"strength":strength}))
@@ -1291,7 +1540,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             let first = arm.skins.first();
-            let mut out = json!({"layer": l.id.0, "system": if l.is_layer_rig() { "layer_rig" } else { "legacy" }, "name": l.name, "roots": arm.roots().iter().map(|e| e.0).collect::<Vec<_>>(), "members": arm.members().iter().map(|e| e.0).collect::<Vec<_>>(), "poses": poses(l), "bones": bones, "joints": joints, "angle_links": arm.angle_links.iter().map(|link| json!({"id":link.id,"name":link.name,"enabled":link.enabled,"joint":link.joint.0,"first":link.first.0,"second":link.second.0,"rest_angle":link.rest_angle.to_degrees(),"stiffness":link.stiffness * 100.0})).collect::<Vec<_>>(), "shape": first.map(|k| k.shape.0), "shapes": shapes, "mixed": arm.is_mixed(), "springs": !arm.springs_off, "t_pose": arm.t_pose});
+            let mut out = json!({"layer": l.id.0, "system": if l.is_layer_rig() { "layer_rig" } else { "legacy" }, "name": l.name, "roots": arm.roots().iter().map(|e| e.0).collect::<Vec<_>>(), "members": arm.members().iter().map(|e| e.0).collect::<Vec<_>>(), "poses": poses(l), "bones": bones, "joints": joints, "angle_links": arm.angle_links.iter().map(|link| json!({"id":link.id,"name":link.name,"enabled":link.enabled,"joint":link.joint.0,"first":link.first.0,"second":link.second.0,"rest_angle":link.rest_angle.to_degrees(),"stiffness":link.stiffness * 100.0})).collect::<Vec<_>>(), "shape": first.map(|k| k.shape.0), "shapes": shapes, "mixed": arm.is_mixed(), "springs": !arm.springs_off, "display_opacity": arm.display_opacity * 100.0, "display_width": arm.display_width * 100.0, "t_pose": arm.t_pose});
             if with_points && let Some(k) = first {
                 out["points"] = json!(points(k));
             }

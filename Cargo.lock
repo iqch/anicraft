@@ -1268,7 +1268,7 @@ dependencies = [
 [[package]]
 name = "composecraft-ofx"
 version = "0.3.0"
-source = "git+https://github.com/iqch/craft-compositor?branch=main#ba3a5b6b340f488b5bcfcb900e0dc9748c265e42"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#3d4935c74b3079c022835c152b9f87b208749735"
 dependencies = [
  "cc",
  "composition-core",
@@ -1280,7 +1280,7 @@ dependencies = [
 [[package]]
 name = "composecraft-runtime"
 version = "0.3.0"
-source = "git+https://github.com/iqch/craft-compositor?branch=main#ba3a5b6b340f488b5bcfcb900e0dc9748c265e42"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#3d4935c74b3079c022835c152b9f87b208749735"
 dependencies = [
  "composecraft-ofx",
  "composition-core",
@@ -1295,7 +1295,7 @@ dependencies = [
 [[package]]
 name = "composition-core"
 version = "0.3.0"
-source = "git+https://github.com/iqch/craft-compositor?branch=main#ba3a5b6b340f488b5bcfcb900e0dc9748c265e42"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#3d4935c74b3079c022835c152b9f87b208749735"
 dependencies = [
  "craft-nurbs",
  "craft-patterns",
@@ -1306,7 +1306,7 @@ dependencies = [
 [[package]]
 name = "composition-engine"
 version = "0.3.0"
-source = "git+https://github.com/iqch/craft-compositor?branch=main#ba3a5b6b340f488b5bcfcb900e0dc9748c265e42"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#3d4935c74b3079c022835c152b9f87b208749735"
 dependencies = [
  "composition-core",
  "composition-node-api",
@@ -1319,7 +1319,7 @@ dependencies = [
 [[package]]
 name = "composition-io-files"
 version = "0.3.0"
-source = "git+https://github.com/iqch/craft-compositor?branch=main#ba3a5b6b340f488b5bcfcb900e0dc9748c265e42"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#3d4935c74b3079c022835c152b9f87b208749735"
 dependencies = [
  "composition-core",
  "composition-engine",
@@ -1331,7 +1331,7 @@ dependencies = [
 [[package]]
 name = "composition-node-api"
 version = "0.3.0"
-source = "git+https://github.com/iqch/craft-compositor?branch=main#ba3a5b6b340f488b5bcfcb900e0dc9748c265e42"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#3d4935c74b3079c022835c152b9f87b208749735"
 dependencies = [
  "composition-core",
  "craft-nurbs",
@@ -1341,18 +1341,19 @@ dependencies = [
 [[package]]
 name = "composition-node-basic"
 version = "0.3.0"
-source = "git+https://github.com/iqch/craft-compositor?branch=main#ba3a5b6b340f488b5bcfcb900e0dc9748c265e42"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#3d4935c74b3079c022835c152b9f87b208749735"
 dependencies = [
  "composition-core",
  "composition-node-api",
  "craft-nurbs",
  "craft-patterns",
+ "rayon",
 ]
 
 [[package]]
 name = "composition-node-color-correct"
 version = "0.3.0"
-source = "git+https://github.com/iqch/craft-compositor?branch=main#ba3a5b6b340f488b5bcfcb900e0dc9748c265e42"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#3d4935c74b3079c022835c152b9f87b208749735"
 dependencies = [
  "composition-core",
  "composition-node-api",
@@ -1361,7 +1362,7 @@ dependencies = [
 [[package]]
 name = "composition-node-exposure"
 version = "0.3.0"
-source = "git+https://github.com/iqch/craft-compositor?branch=main#ba3a5b6b340f488b5bcfcb900e0dc9748c265e42"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#3d4935c74b3079c022835c152b9f87b208749735"
 dependencies = [
  "composition-core",
  "composition-node-api",
@@ -1370,7 +1371,7 @@ dependencies = [
 [[package]]
 name = "composition-node-grade"
 version = "0.3.0"
-source = "git+https://github.com/iqch/craft-compositor?branch=main#ba3a5b6b340f488b5bcfcb900e0dc9748c265e42"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#3d4935c74b3079c022835c152b9f87b208749735"
 dependencies = [
  "composition-core",
  "composition-node-api",
@@ -1379,7 +1380,7 @@ dependencies = [
 [[package]]
 name = "composition-node-invert"
 version = "0.3.0"
-source = "git+https://github.com/iqch/craft-compositor?branch=main#ba3a5b6b340f488b5bcfcb900e0dc9748c265e42"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#3d4935c74b3079c022835c152b9f87b208749735"
 dependencies = [
  "composition-core",
  "composition-node-api",
@@ -1388,17 +1389,18 @@ dependencies = [
 [[package]]
 name = "composition-node-io"
 version = "0.3.0"
-source = "git+https://github.com/iqch/craft-compositor?branch=main#ba3a5b6b340f488b5bcfcb900e0dc9748c265e42"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#3d4935c74b3079c022835c152b9f87b208749735"
 dependencies = [
  "composition-core",
  "composition-node-api",
  "craft-nurbs",
+ "serde_json",
 ]
 
 [[package]]
 name = "composition-node-merge"
 version = "0.3.0"
-source = "git+https://github.com/iqch/craft-compositor?branch=main#ba3a5b6b340f488b5bcfcb900e0dc9748c265e42"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#3d4935c74b3079c022835c152b9f87b208749735"
 dependencies = [
  "composition-core",
  "composition-node-api",
@@ -1407,7 +1409,7 @@ dependencies = [
 [[package]]
 name = "composition-node-ofx"
 version = "0.3.0"
-source = "git+https://github.com/iqch/craft-compositor?branch=main#ba3a5b6b340f488b5bcfcb900e0dc9748c265e42"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#3d4935c74b3079c022835c152b9f87b208749735"
 dependencies = [
  "composecraft-ofx",
  "composition-core",
@@ -1418,7 +1420,7 @@ dependencies = [
 [[package]]
 name = "composition-node-pan"
 version = "0.3.0"
-source = "git+https://github.com/iqch/craft-compositor?branch=main#ba3a5b6b340f488b5bcfcb900e0dc9748c265e42"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#3d4935c74b3079c022835c152b9f87b208749735"
 dependencies = [
  "composition-core",
  "composition-node-api",
@@ -1427,7 +1429,7 @@ dependencies = [
 [[package]]
 name = "composition-node-registry"
 version = "0.3.0"
-source = "git+https://github.com/iqch/craft-compositor?branch=main#ba3a5b6b340f488b5bcfcb900e0dc9748c265e42"
+source = "git+https://github.com/iqch/craft-compositor?branch=main#3d4935c74b3079c022835c152b9f87b208749735"
 dependencies = [
  "composition-core",
  "composition-node-api",

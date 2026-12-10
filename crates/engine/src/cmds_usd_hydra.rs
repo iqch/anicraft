@@ -1,7 +1,7 @@
 //! USD objects are ordinary Graphic symbols with a USD specification and a raster child.
 //! The Hydra executable is never linked to (or invoked from) the document engine.
 use crate::{CommandSpec, EngineError, Result, Session};
-use anicraft_doc::{Bitmap, BitmapId, ColorEffect, Element, ElementId, ElementKind, Layer, LayerId, Paint, Shape, Symbol, SymbolId, SymbolKind, Timeline, UsdHydra, UsdHydraSpec, usd_hydra::UsdViewPose};
+use anicraft_doc::{Bitmap, BitmapId, ColorEffect, Element, ElementId, ElementKind, Layer, LayerId, Paint, Shape, Symbol, SymbolId, SymbolKind, Timeline, UsdHydra, UsdHydraSpec, SceneUsdViewOverride, usd_hydra::UsdViewPose};
 use anicraft_geom::{Affine, FillRule, Path as ShapePath};
 use std::path::Path;
 use serde_json::{json, Value};
@@ -40,6 +40,21 @@ fn target(s: &Session, p: &Value) -> Result<SymbolId> {
 
 fn config(s: &Session, symbol: SymbolId) -> Result<UsdHydra> {
     s.doc.symbol(symbol).and_then(|x| x.usd.clone()).ok_or_else(|| invalid("symbol is not a USD/Hydra object"))
+}
+
+/// Update a locally stored view override for one referenced USD definition.
+/// The imported symbol remains transient and the foreign document is never edited.
+fn record_reference_view(s: &mut Session, symbol: SymbolId) {
+    if s.doc.library.iter().any(|entry| entry.id == symbol) { return; }
+    let Some(hydra) = s.doc.resolved_symbols.iter().find(|entry| entry.id == symbol).and_then(|entry| entry.usd.clone()) else { return; };
+    let Some(scene) = s.doc.scenes.get_mut(s.scene) else { return; };
+    let Some(extension) = Arc::make_mut(scene).extension.as_mut() else { return; };
+    let override_view = SceneUsdViewOverride { symbol, spec: hydra.spec, view_keys: hydra.view_keys };
+    if let Some(existing) = extension.usd_views.iter_mut().find(|view| view.symbol == symbol) {
+        *existing = override_view;
+    } else {
+        extension.usd_views.push(override_view);
+    }
 }
 
 fn info(s: &mut Session, p: &Value) -> Result<Value> {
@@ -166,10 +181,11 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     if new_spec.width > anicraft_doc::MAX_BITMAP_EDGE || new_spec.height > anicraft_doc::MAX_BITMAP_EDGE {
         return Err(invalid("USD raster cache dimensions must be at most 8192"));
     }
-    let entry = s.doc.library.iter_mut().find(|x| x.id == symbol).ok_or_else(|| invalid("USD symbol is missing"))?;
+    let entry = s.doc.library.iter_mut().chain(s.doc.resolved_symbols.iter_mut()).find(|x| x.id == symbol).ok_or_else(|| invalid("USD symbol is missing"))?;
     if let Some(hydra) = &mut Arc::make_mut(entry).usd {
         hydra.spec = new_spec;
     }
+    record_reference_view(s, symbol);
     info(s, &json!({"symbol":symbol.0}))
 }
 
@@ -203,8 +219,9 @@ fn replace_scene(s: &mut Session, p: &Value) -> Result<Value> {
         key.view.frame = usd_frame;
     }
     let key_count = state.view_keys.len();
-    let entry = s.doc.library.iter_mut().find(|x| x.id == symbol).ok_or_else(|| invalid("USD symbol missing"))?;
+    let entry = s.doc.library.iter_mut().chain(s.doc.resolved_symbols.iter_mut()).find(|x| x.id == symbol).ok_or_else(|| invalid("USD symbol missing"))?;
     Arc::make_mut(entry).usd = Some(state);
+    record_reference_view(s, symbol);
     Ok(json!({"symbol":symbol.0,"scene":scene,"keys":key_count}))
 }
 
@@ -220,7 +237,7 @@ fn key_set(s: &mut Session, p: &Value) -> Result<Value> {
     for (k,v) in values {dst.insert(k.clone(),v.clone());}
     let result:UsdHydraSpec=serde_json::from_value(merged).map_err(|e|invalid(e.to_string()))?;
     result.validate().map_err(invalid)?;
-    let entry=s.doc.library.iter_mut().find(|sym|sym.id==symbol).ok_or_else(||invalid("USD symbol missing"))?;
+    let entry=s.doc.library.iter_mut().chain(s.doc.resolved_symbols.iter_mut()).find(|sym|sym.id==symbol).ok_or_else(||invalid("USD symbol missing"))?;
     let hydra=Arc::make_mut(entry).usd.as_mut().ok_or_else(||invalid("USD metadata missing"))?;
     // A view key owns only camera and view data. Other controls remain ordinary symbol
     // settings, even when an artist changes them while positioned on a keyed frame.
@@ -228,16 +245,20 @@ fn key_set(s: &mut Session, p: &Value) -> Result<Value> {
     UsdViewPose::from_spec(&hydra.spec).apply(&mut base);
     hydra.spec=base;
     hydra.put_view_key(at as u32,UsdViewPose::from_spec(&result));
-    Ok(json!({"symbol":symbol.0,"at":at,"keys":hydra.view_keys.len()}))
+    let count=hydra.view_keys.len();
+    record_reference_view(s, symbol);
+    Ok(json!({"symbol":symbol.0,"at":at,"keys":count}))
 }
 
 fn key_remove(s: &mut Session, p: &Value) -> Result<Value> {
     let symbol=target(s,p)?;
     let at=p.get("at").and_then(Value::as_u64).unwrap_or(u64::from(s.frame));
-    let entry=s.doc.library.iter_mut().find(|sym|sym.id==symbol).ok_or_else(||invalid("USD symbol missing"))?;
+    let entry=s.doc.library.iter_mut().chain(s.doc.resolved_symbols.iter_mut()).find(|sym|sym.id==symbol).ok_or_else(||invalid("USD symbol missing"))?;
     let hydra=Arc::make_mut(entry).usd.as_mut().ok_or_else(||invalid("USD metadata missing"))?;
     hydra.view_keys.retain(|key|u64::from(key.at)!=at);
-    Ok(json!({"symbol":symbol.0,"at":at,"keys":hydra.view_keys.len()}))
+    let count=hydra.view_keys.len();
+    record_reference_view(s, symbol);
+    Ok(json!({"symbol":symbol.0,"at":at,"keys":count}))
 }
 
 fn cache(s: &mut Session, p: &Value) -> Result<Value> {
@@ -268,7 +289,7 @@ fn cache(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let bitmap = Bitmap::from_rgba(bitmap_id,"Internal USD preview",effective.width,effective.height,bytes)
         .ok_or_else(|| invalid("Hydra returned an invalid/oversized RGBA8 image"))?;
-    let entry = s.doc.library.iter_mut().find(|sym| sym.id == symbol).ok_or_else(|| invalid("USD symbol is missing"))?;
+    let entry = s.doc.library.iter_mut().chain(s.doc.resolved_symbols.iter_mut()).find(|sym| sym.id == symbol).ok_or_else(|| invalid("USD symbol is missing"))?;
     let content = Arc::make_mut(entry);
     let layer = content.timeline.layers.first_mut().ok_or_else(|| invalid("USD symbol has no image layer"))?;
     let key = Arc::make_mut(layer).keyframes.first_mut().ok_or_else(|| invalid("USD symbol has no image frame"))?;
@@ -302,6 +323,32 @@ fn cache(s: &mut Session, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use anicraft_doc::ElementKind;
+
+    #[test]
+    fn referenced_usd_camera_is_stored_as_a_local_extension_override() {
+        use anicraft_doc::{Scene, SceneExtension, SceneSource};
+        let mut session = Session::default();
+        let result = session.execute("usd.create", &json!({"scene":"forest.usda"})).unwrap();
+        let id = SymbolId(result["symbol"].as_u64().unwrap());
+        let inherited = session.doc.library.iter().find(|symbol| symbol.id == id).unwrap().clone();
+        session.doc.library.retain(|symbol| symbol.id != id);
+        session.doc.resolved_symbols.push(inherited);
+        let mut scene = Scene::new("Camera override");
+        scene.extension = Some(SceneExtension { source: SceneSource::Local { scene: 0 },
+            insertions: Vec::new(), overrides: Vec::new(), usd_views: Vec::new() });
+        session.doc.scenes.push(Arc::new(scene));
+        session.scene = 1;
+        set(&mut session, &json!({"symbol":id.0, "values":{"yaw":35.0,"distance":19.0}})).unwrap();
+        let extension = session.doc.scenes[1].extension.as_ref().unwrap();
+        assert_eq!(extension.usd_views.len(), 1);
+        assert_eq!(extension.usd_views[0].symbol, id);
+        assert_eq!(extension.usd_views[0].spec.yaw, 35.0);
+        assert_eq!(extension.usd_views[0].spec.distance, 19.0);
+        assert!(session.doc.library.iter().all(|symbol| symbol.id != id));
+        let written = serde_json::to_value(&session.doc).unwrap();
+        assert_eq!(written["scenes"][1]["extension"]["usd_views"][0]["symbol"], json!(id.0));
+        assert!(written["resolved_symbols"].is_null());
+    }
 
     #[test]
     fn usd_import_creates_hydra_stage_instance_or_library_only_symbol() {
@@ -361,7 +408,11 @@ mod tests {
         installed.expect("cache installed");
         assert!(s.doc.bitmaps.is_empty(),"USD cache must never enter the Library");
         assert!(s.doc.symbol(symbol).and_then(|s|s.usd.as_ref()).and_then(|u|u.embedded_image.as_ref()).is_some());
-        s.execute("modify.break_apart",&json!({})).expect("Break Apart");
+        // Linked Hydra definitions are resolved transiently, not saved to Library.
+        // They must bake their private texture in exactly the same fashion.
+        s.doc.resolved_symbols.extend(s.doc.library.drain(..));
+        assert!(s.doc.library.is_empty());
+        s.execute("modify.break_apart",&json!({})).expect("Break Apart from resolved USD");
         assert_eq!(s.doc.bitmaps.len(),1,"Break Apart creates the first normal Library bitmap");
         let selected=s.selected_elements();
         assert_eq!(selected.len(),1);
@@ -392,6 +443,42 @@ mod tests {
         assert_eq!(state.cached_signature.as_deref(),Some(sampled_signature.as_str()));
         assert!(state.embedded_image.is_some());
         assert!(s.doc.bitmaps.is_empty(),"playback may never create Library bitmaps");
+    }
+
+    #[test]
+    fn referenced_usd_cache_replaces_stage_pixels_after_camera_update() {
+        use anicraft_doc::{Scene, SceneExtension, SceneSource};
+        let mut session = Session::default();
+        let created = session.execute("usd.create", &json!({"scene":"dummy.usd","spec":{"width":2,"height":2},"displayWidth":16})).expect("create");
+        let symbol = SymbolId(created["symbol"].as_u64().expect("symbol"));
+        let inherited = session.doc.library.iter().find(|item| item.id == symbol).unwrap().clone();
+        session.doc.library.retain(|item| item.id != symbol);
+        session.doc.resolved_symbols.push(inherited);
+        let mut scene = Scene::new("Extended USD");
+        scene.extension = Some(SceneExtension { source: SceneSource::Local { scene: 0 }, insertions: Vec::new(), overrides: Vec::new(), usd_views: Vec::new() });
+        session.doc.scenes.push(Arc::new(scene));
+        session.scene = 1;
+        session.doc.rebuild_scene_extensions();
+        let path = std::env::temp_dir().join(format!("usd-reference-stage-r197-{}.rgba", std::process::id()));
+        let read_stage = |s: &Session| -> Vec<u8> {
+            anicraft_doc::evaluate_scene(&s.doc, 1, 0).items.iter().find_map(|item| item.image.as_ref().map(|image| image.rgba.clone())).expect("stage image")
+        };
+        for (yaw, shade) in [(0.0, 36u8), (45.0, 208u8)] {
+            session.execute("usd.set", &json!({"symbol":symbol.0,"values":{"yaw":yaw}})).expect("camera");
+            let signature = config(&session, symbol).unwrap().spec.signature().unwrap();
+            std::fs::write(&path, vec![shade; 16]).expect("rgba");
+            session.execute("usd.cache", &json!({"symbol":symbol.0,"signature":signature,"path":path})).expect("cache");
+            assert_eq!(read_stage(&session), vec![shade; 16], "stage must display the latest cached Hydra pixels");
+            // A referenced bitmap sharing the Hydra internal ID must never mask
+            // the live USD picture. Rendering must use this symbol's own pixels.
+            let private_id = config(&session, symbol).unwrap().embedded_image.unwrap().id;
+            session.doc.resolved_bitmaps.clear();
+            session.doc.resolved_bitmaps.push(Arc::new(Bitmap::from_rgba(private_id, "stale external bitmap", 2, 2, vec![0; 16]).unwrap()));
+            assert_eq!(read_stage(&session), vec![shade; 16], "USD pixels override colliding reference bitmap IDs");
+            session.doc.resolved_bitmaps.clear();
+            assert!(session.doc.bitmaps.is_empty(), "reference USD image stays private");
+        }
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

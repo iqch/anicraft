@@ -1,3 +1,5 @@
+> **Historical diagnostics:** This page describes AC-FX-R21/R22 behavior and the then-current compositor implementation. It does not pin R173 to CORE-R18. For current dependency selection see [the library policy](iqch/current-compositor-dependency.md).
+
 # AniCraft shutdown diagnostics (AC-FX-R21)
 
 In Windows CMD, before starting AniCraft:

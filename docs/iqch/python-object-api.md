@@ -1,6 +1,6 @@
 # Embedded Python object API 1.0
 
-Current source: AC-R76. See [embedding and console](python-embedding.md), [agent object API](agent-object-api.md), and [verification status](verification.md).
+**API documentation originally validated for AC-R76; R173 is the current reviewed source snapshot, not an R76 build.** See [embedding and console](python-embedding.md), [agent object API](agent-object-api.md), and [verification status](verification.md).
 
 Available in the desktop application with the `python` feature. The legacy `anicraft.version` remains `0.2`; `anicraft.object_api_version` is `1.0`. The new API is exposed directly by `import anicraft` with no external Python module to install. Existing `execute`, `get_metadata`, `set_metadata`, `run_steps`, `add_menu`, `find_menu`, Qt and asyncio APIs remain available. `execute` is still an Engine command on the current session, including its existing replacement confirmation semantics for `file.new` / `file.open`; use `documents` for normal multi-tab lifecycle operations.
 

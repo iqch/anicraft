@@ -1,5 +1,6 @@
-# cargo-deny policy: every dependency must be permissively licensed, come from crates.io and
-# carry no copyleft obligation on AniCraft. Run:  cargo deny check licenses bans sources
+# cargo-deny policy: dependencies must use permitted licences and allowed registries/Git
+# sources. Scoped licence exceptions and explicit Git repository exceptions are listed below.
+# Run:  cargo deny check licenses bans sources
 # (and `cargo deny check advisories` when online). See docs/legal/compliance.md.
 
 [graph]

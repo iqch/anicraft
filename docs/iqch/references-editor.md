@@ -1,39 +1,45 @@
-# Reference Manager and Missing-Symbol Relinking
+# Reference Editor — sources, scenes and linked symbols (AC-R208–R210)
 
-Status: integration patch for AniCraft fork.
+**Status:** source-implemented in the AC-R210 snapshot; compile and Windows interaction are **not yet verified** for this review. [Architecture of external links](external-references.md) · [Linked symbol IDs](referenced-symbols.md) · [Review checklist](developer-handoff-r211.md).
 
-## Artists' workflow
+## Creating a reference
 
-1. Save the host `.anicraft` in a project folder.
-2. Open **Window → Reference Manager**.
-3. Add a **Symbol library** reference, specifying a namespace and an absolute or relative `.anicraft` path.
-4. Click **Refresh all** to inspect source contents.
-5. In **Place linked symbol on stage**, choose a source symbol and click **Place**. The normal Selection tool can move or transform it.
-6. To change a source's location or namespace, select its row and edit the fields, then **Apply namespace and path**.
-7. To reload modified artwork, click **Refresh all**. No local Library duplication is performed.
+1. Choose **File → Create Reference…** (immediately after Open), or **Window → Reference Editor → + Create Reference…**.
+2. Select the source `.anicraft` document in the operating-system picker.
+3. The editor immediately calls the registered `reference.add` command, inserts the new source in the list, **selects it**, and opens its properties. No second Create confirmation is required.
+4. **Import scenes** starts **enabled** for a new source (scene references also expose symbols). In the selected entry's properties, turn it off if only the symbol library is wanted.
 
-## Broken references
+Cancelling the file picker leaves the document and selection unchanged. When an automatically derived namespace would collide, the editor chooses a numbered alternative rather than overwriting the previous source.
 
-A missing source or symbol appears as a thin red dashed square, in the original instance transform. Double-click it with Selection to open the replacement dialog. The dialog presents symbols from the **host** library and the **linked** symbol libraries. Select the replacement; the authored keyframes and transforms stay on the host instance.
+## List and per-reference controls
 
-To repair multiple broken instances at once after moving a source, prefer updating the source path in the Reference Manager. If the namespace and names are unchanged, all instances will recover together.
+The old dropdown is replaced by a permanent, scrollable list. The first row creates a reference; each following row shows its namespace, shortened path, and enabled/unloaded state. A tooltip and the properties editor show the **complete source path**, without truncating the saved value. Selecting a row reveals its existing settings below the list: enabled state, namespace/path, scene import mode and **Reload Reference**.
 
-## Scene references
+- **Unload / load:** the icon toggles the registered `reference.set_enabled` command. Links and host-side instances remain; an unavailable source can be loaded again without re-creating its declarations.
+- **Delete:** a distinct row icon asks for confirmation and calls `reference.remove`. This removes the declaration but leaves affected linked instances/sequence entries unresolved so they can later be relinked.
+- **Reload Reference:** refreshes the selected source. The earlier **Refresh All** / **Reload all** UI actions were removed. The headless `reference.refresh` command remains for automation compatibility.
+- **Relink / rename:** select an item and edit namespace/path through the existing properties. Saving the host does not copy its referenced content into the local Library.
 
-Scene references have their own namespaces and are used by the Sequence Editor. They can be repointed or renamed in Reference Manager. Renaming a namespace updates its sequence clips. Removing a source does not delete the clips; they become unresolved until relinked.
+Removing or disabling a currently inspected referenced scene returns the editor to a safe local scene/empty view without modifying the external document.
 
-## Verification checklist
+## Linked symbols and referenced scenes
 
-- Two sources named `hero` (one symbols, one scenes) remain independent.
-- A relative file path resolves relative to the host `.anicraft` location.
-- Place a linked symbol, save, reopen: the source renders and the host local Library has no additional symbol copy.
-- Rename the reference namespace and refresh: placement remains linked.
-- Move the source away and refresh: a red dashed pickable square appears in its old transform.
-- Double-click the square and replace it with a local symbol: position and keyframes remain.
-- Replace it with a different linked symbol: the new target resolves on refresh.
-- Save and reopen the file with missing references: link handles remain serialized and editable.
-- Test a source library containing nested local symbols and bitmap fills.
-- Test export rendering and reference refresh with CPU and GPU backends.
-- Test Save As to a different folder: relative paths re-evaluate against the new folder.
+A linked symbol is a normal host-owned instance with stable local identity, transform and authored keys. Missing sources produce the existing pickable missing-symbol marker; replacement/relinking retains the host instance. For **linked scene-as-MovieClip** instances, the **selection box uses the entire source Stage rectangle**, while a mouse hit tests painted geometry across source layers and selects the host instance, not the referenced contents. The imported source scene remains read-only and can be inspected through the existing Stage/Timeline preview.
 
-Rust compile and tests have **not** yet been run in the preparation environment. Use the author's Windows workspace for validation.
+A derived **Extended Scene** is separate from a MovieClip: it inherits source layers with local visibility, FX and motion-blur overrides while preserving the original source data. [Extended scenes](scene-extension.md).
+
+## Window layout (AC-R210)
+
+The window opens near **720 × 440** logical points and uses a bounded maximum near **920 × 620** on large viewports, adapting downward on small screens. Manual resizing remains available within those limits. The list does not feed its current width back as a new minimum, and long paths cannot force runaway window expansion over successive egui frames.
+
+## Windows verification (not yet performed for this review)
+
+1. Create a reference from both File and the list; verify immediate creation and selection, with **Import scenes** checked and no intermediate form.
+2. Cancel the native picker; verify no changes. Add two files with the same filename stem; verify unique namespaces.
+3. Select, reload, unload, reload again, edit the path and confirm the current host document and links remain valid.
+4. Delete after confirmation, then test unresolved/relinkable symbols; cancel deletion to confirm no change.
+5. Place a linked scene MovieClip with painted content on two different source layers; verify click/drag selects the **host** instance, while Free Transform uses the **full source Stage**.
+6. Leave Reference Editor open for many UI frames with long paths, scroll its list, resize manually, and repeat create/select; confirm its dimensions do not keep expanding.
+7. Save/reopen a host with symbol-only and scene references; verify import flags, namespaces and paths persist as expected.
+
+This page is a description of the code contract, not a report of completed acceptance tests.

@@ -1025,8 +1025,8 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
     }
     // A symbol definition can own native objects directly, without synthetic timeline layers.
     // This pointer identity is stable while a library Symbol is Arc-shared in the Document.
-    let symbol_owner = if doc.native_objects.is_empty() { None } else {
-        doc.library.iter().find(|sym| std::ptr::eq(&sym.timeline, tl)).map(|sym| NativeOwner::Symbol(sym.id))
+    let symbol_owner = if doc.native_objects.is_empty() && doc.resolved_native_objects.is_empty() { None } else {
+        doc.library.iter().chain(doc.resolved_symbols.iter()).find(|sym| std::ptr::eq(&sym.timeline, tl)).map(|sym| NativeOwner::Symbol(sym.id))
     };
     if let Some(owner) = symbol_owner {
         emit_native(doc, owner, NativePlacement::BelowTimeline, cx, LayerId(0), tl, frame, subframe, out, None);
@@ -1062,7 +1062,11 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
         }
         // Guide artwork is listed (marked, for editing) but never drawn; inside mask artwork
         // it plays no part at all.
-        let is_guide = layer.kind == LayerKind::Guide;
+        // Authoring-only controller artwork is never evaluated for the movie,
+        // export, or inside a nested output symbol. On the editor stage it is
+        // guide-marked so the final rasterizer, masks, FX and shutter ignore it.
+        if layer.editor_only && !cx.stage { continue; }
+        let is_guide = layer.kind == LayerKind::Guide || layer.editor_only;
         // The camera layer holds the camera, not artwork (ADR 0027).
         if !layer.visible || matches!(layer.kind, LayerKind::Folder | LayerKind::Camera) || (is_guide && cx.masks.is_some()) || (has_folders && tl.hidden_by_folder(index)) {
             continue;
@@ -1121,7 +1125,7 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
             });
         }
         let native_clock = layer.display_clock(frame).unwrap_or(frame);
-        let has_native = doc.native_objects.iter().any(|obj| obj.owner == NativeOwner::Layer(layer.id) && native_in_keyframe(layer, obj.id, obj.keyed, native_clock));
+        let has_native = doc.native_objects_iter().any(|obj| obj.owner == NativeOwner::Layer(layer.id) && native_in_keyframe(layer, obj.id, obj.keyed, native_clock));
         if shown.is_none() && !has_native { continue; }
         let (kf_start, elements) = shown.unwrap_or_else(|| (frame, Cow::Borrowed(&[])));
         // Data bindings (ADR 0118): a table's column in place of a bound instance's property.
@@ -1130,9 +1134,10 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
         // artwork in the canonical DisplayList used by stage, player and exports.
         if let Some(bones) = tl.bone_sublayer(layer.id) {
             if let Some(arm) = bones.bone_data() {
-                let sampled = bones.displayed_frame(frame).unwrap_or(frame);
-                let base_pose = crate::spring::sprung_pose(bones, sampled, doc.stage.fps).unwrap_or_else(|| crate::armature::pose_at(bones, sampled).unwrap_or_default());
-                let pose = if arm.joint_effectors.is_empty() { base_pose } else { scene_effectored_pose(doc, tl, arm, &base_pose, layer.id, frame) };
+                // Shared with the Stage bone overlay and hit testing: the
+                // evaluated skeleton must use the same clip-effector targets
+                // as the artwork it deforms, not only the keyed/sprung pose.
+                let pose = layer_rig_pose(doc, tl, bones, layer.id, frame);
                 let mut posed = elements.into_owned();
                 if let Some(rig) = &bones.layer_rig { rig.apply(&mut posed, &pose); }
                 else { crate::armature::apply(arm, &mut posed, &pose); }
@@ -1168,7 +1173,7 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
             eval_element(doc, cx, &lc, el, out, play);
         }
         let non_shapes: Vec<_> = elements.iter().filter(|el| !matches!(el.kind, ElementKind::Shape(_))).collect();
-        let native_objects: Vec<_> = doc.native_objects.iter().filter(|obj| obj.owner == NativeOwner::Layer(layer.id) && native_in_keyframe(layer, obj.id, obj.keyed, native_clock)).collect();
+        let native_objects: Vec<_> = doc.native_objects_iter().filter(|obj| obj.owner == NativeOwner::Layer(layer.id) && native_in_keyframe(layer, obj.id, obj.keyed, native_clock)).collect();
         for slot in 0..=non_shapes.len() {
             for obj in &native_objects {
                 let position = obj.stack_position.map(|n| n as usize).unwrap_or_else(|| {
@@ -1198,18 +1203,41 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
 /// is used, not the movable transform pivot. No display-list recursion or
 /// rig feedback is allowed while reading a target: even a clip on the artwork
 /// layer acts as an independently animated controller.
-fn clip_effector_origin(doc: &Document, tl: &Timeline, frame: u32, clip: ElementId) -> Option<Vec2> {
+fn clip_effector_transform(doc: &Document, tl: &Timeline, frame: u32, clip: ElementId) -> Option<Affine> {
     let spaces = tl.has_rig().then(|| tl.rig_spaces(frame, doc.stage.fps));
     for (index, layer) in tl.layers.iter().enumerate() {
-        let Some((_, raw)) = evaluate_layer_elements(layer, frame) else { continue; };
-        let elements = doc.bound_elements(raw, frame);
+        // A bound controller is an animation input, not a rendered layer.
+        // A conventional Off exposure after its last keyframe must not make
+        // the joint suddenly fall back to the un-driven pose: keep the final
+        // authored transform until the link is explicitly changed/removed.
+        let shown = evaluate_layer_elements(layer, frame).map(|(_, raw)| (frame, raw)).or_else(|| {
+            let last = layer.end_frame().checked_sub(1)?;
+            (frame >= layer.end_frame()).then(|| evaluate_layer_elements(layer, last).map(|(_, raw)| (last, raw))).flatten()
+        });
+        let Some((sampled_frame, raw)) = shown else { continue; };
+        let elements = doc.bound_elements(raw, sampled_frame);
         if let Some(el) = elements.iter().find(|el| el.id == clip && matches!(el.kind, ElementKind::Symbol { .. })) {
             let layer_space = spaces.as_ref().and_then(|spaces| spaces.get(index)).copied().unwrap_or(Affine::IDENTITY);
-            let origin = layer_space.mul(&el.transform).apply(Vec2::ZERO);
-            return origin.is_finite().then_some(origin);
+            let transform = layer_space.mul(&el.transform);
+            return transform.is_finite().then_some(transform);
         }
     }
     None
+}
+
+/// Evaluate a Bones sublayer exactly as its host's artwork is evaluated.
+/// This is the single source of pose for both rendering and the interactive
+/// skeleton overlay (including picking and joint markers). Clip-driven joints
+/// are evaluated from the requested scene frame, whereas the bone keyframes
+/// and springs use the Bones sublayer's own display clock.
+pub fn layer_rig_pose(doc: &Document, tl: &Timeline, bones: &Layer, host: LayerId, frame: u32) -> crate::armature::Pose {
+    let sampled = bones.displayed_frame(frame).unwrap_or(frame);
+    let base = crate::spring::sprung_pose(bones, sampled, doc.stage.fps)
+        .unwrap_or_else(|| crate::armature::pose_at(bones, sampled).unwrap_or_default());
+    match bones.bone_data().filter(|arm| !arm.joint_effectors.is_empty()) {
+        Some(arm) => scene_effectored_pose(doc, tl, arm, &base, host, frame),
+        None => base,
+    }
 }
 
 /// Evaluate clip-driven joints after the keyed/sprung pose, without modifying
@@ -1222,18 +1250,44 @@ pub(crate) fn scene_effectored_pose(doc: &Document, tl: &Timeline, arm: &crate::
     let Some(stage_to_host) = host_to_stage.inverse() else { return pose.clone(); };
     let mut targets = Vec::new();
     for item in arm.joint_effectors.iter().take(16) {
-        if arm.joint_pinned(item.joint) || !arm.contains(item.joint) { continue; }
-        let Some(world) = clip_effector_origin(doc, tl, frame, item.clip) else { continue; };
-        let local = stage_to_host.apply(world);
-        if local.is_finite() { targets.push((item.joint, local, item.strength.clamp(0.0, 1.0))); }
+        if !arm.contains(item.joint) { continue; }
+        let Some(world) = clip_effector_transform(doc, tl, frame, item.clip) else { continue; };
+        let relative = stage_to_host.mul(&world);
+        let local = relative.apply(Vec2::ZERO);
+        let orientation = item.rotation_offset.and_then(|offset| {
+            let angle = relative.decompose().rotation + offset;
+            angle.is_finite().then_some(angle)
+        });
+        if local.is_finite() { targets.push((item.joint, local, item.strength.clamp(0.0, 1.0), orientation)); }
     }
     if targets.is_empty() { return pose.clone(); }
     let mut result = pose.clone();
+    // A controller's rotation must be present DURING positional IK. Applying
+    // it after solving moves the descendants away from their controllers,
+    // which looks like a joint detaching on the next animated frame.
+    for &(joint, _, strength, angle) in &targets {
+        if strength <= 0.0 || arm.joint_pinned(joint) { continue; }
+        let Some(target) = angle else { continue; };
+        let current = result.joint_rotation(arm, joint);
+        let delta = (target - current + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+        result.set_joint_rotation(arm, joint, current + delta * strength);
+    }
+    // Independent roots may follow independent controllers. A root already
+    // governed by another active controller must not slide under a sibling's
+    // IK request (the requests may be physically incompatible).
+    let root_of = |mut joint: ElementId| {
+        for _ in 0..arm.bones.len() {
+            let Some(parent) = arm.bone_into(joint).filter(|b| b.layer_joint) else { break; };
+            joint = parent.parent;
+        }
+        joint
+    };
     for _ in 0..2 {
-        for &(joint, target, strength) in &targets {
-            if strength <= 0.0 { continue; }
+        for &(joint, target, strength, _) in &targets {
+            if strength <= 0.0 || arm.joint_pinned(joint) { continue; }
             if let Some(incoming) = arm.bone_into(joint).filter(|b| b.layer_joint) {
-                if let Some(solved) = crate::armature::solve_limited(arm, &[], &result, incoming.id, incoming.tail, target, 28) {
+                let same_root_target = targets.iter().any(|&(other, _, power, _)| other != joint && power > 0.0 && root_of(other) == root_of(joint));
+                if let Some(solved) = crate::armature::solve_effector_target(arm, &[], &result, incoming.id, incoming.tail, target, 28, !same_root_target && strength >= 0.999) {
                     result = result.lerp(&solved.pose, strength, arm);
                 }
             } else {
@@ -1262,7 +1316,7 @@ fn native_in_keyframe(layer: &Layer, native: u64, keyed: bool, frame: u32) -> bo
 /// the CPU renderer and frame export. Each tile inherits the native object's layer/clip,
 /// mask, transform, color and symbol-instance identity. The renderer owns no authored data.
 fn emit_native(doc: &Document, owner: NativeOwner, placement: NativePlacement, cx: &Ctx<'_>, layer: LayerId, tl: &Timeline, frame: u32, subframe: Option<f32>, out: &mut DisplayList, native_filter: Option<u64>) {
-    for obj in doc.native_objects.iter().filter(|obj| obj.owner == owner && obj.placement == placement && native_filter.is_none_or(|id| obj.id == id)) {
+    for obj in doc.native_objects_iter().filter(|obj| obj.owner == owner && obj.placement == placement && native_filter.is_none_or(|id| obj.id == id)) {
         if let NativeOwner::Layer(layer_id) = owner {
             if let Some(layer) = tl.layer(layer_id) {
                 if !native_in_keyframe(layer, obj.id, obj.keyed, layer.display_clock(frame).unwrap_or(frame)) { continue; }
@@ -1537,7 +1591,22 @@ fn eval_element(doc: &Document, cx: &Ctx<'_>, lc: &LayerCtx<'_>, el: &Element, o
                 (SymbolKind::MovieClip, Some(_)) => clip_time,
                 _ => None,
             };
+            let first_item = out.items.len();
             eval_timeline(doc, &sym.timeline, local, &inner, out, child.as_ref(), inner_time);
+            // USD Hydra owns its image inside this symbol. A host document may also
+            // contain a referenced bitmap with the same transient ID: global bitmap
+            // lookup is not authoritative for this private raster. Bind the pixels
+            // from the definition being evaluated, not from an unrelated Library item.
+            if let Some(bitmap) = sym.usd.as_ref().and_then(|usd| usd.embedded_image.as_ref()) {
+                if let Some(pixels) = bitmap.pixels() {
+                    for item in &mut out.items[first_item..] {
+                        if matches!(&item.fill, Some(Paint::Bitmap { bitmap: id, .. }) if *id == bitmap.id) {
+                            item.image = Some(pixels.clone());
+                            item.smooth = bitmap.smoothing;
+                        }
+                    }
+                }
+            }
         }
     }
 }

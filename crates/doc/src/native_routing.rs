@@ -136,7 +136,7 @@ impl Document {
                     return Err(format!("native route {} has no component {component}", route.id));
                 }
             }
-            let target_exists = self.timelines().filter_map(|tl| tl.layer(route.destination_layer)).any(|layer| {
+            let target_exists = self.fx_evaluation_timeline(route.destination_layer).and_then(|tl| tl.layer(route.destination_layer)).is_some_and(|layer| {
                 layer.fx_stack.iter().any(|fx| fx.instance_id == route.destination_fx && fx.package == COMPOSECRAFT_FX_PACKAGE)
             });
             if !target_exists { return Err(format!("native route {} destination FX no longer exists", route.id)); }
@@ -158,7 +158,7 @@ impl Document {
             if !route.include_hidden && !sampled.visible { continue; }
             let timeline = match source.owner {
                 NativeOwner::Symbol(id) => self.library.iter().find(|s| s.id == id).map(|s| &s.timeline),
-                NativeOwner::Layer(id) => self.timelines().find(|tl| tl.layer(id).is_some()),
+                NativeOwner::Layer(id) => self.fx_evaluation_timeline(id),
             }.ok_or("native source timeline no longer exists")?;
             crate::native_motion::apply_bone_anchors(&mut file, source, self, timeline, (frame.floor() as u32).saturating_sub(1))?;
             let representation = route.component.and_then(|id| source.components.iter().find(|entry| entry.id == id).map(|entry| entry.representation)).unwrap_or(source.representation);
@@ -188,12 +188,12 @@ impl Document {
     pub fn fx_curve_files(&self, destination_layer: LayerId, destination_fx: u64, frame: f32) -> Result<Vec<CurveFile>, String> {
         let routed = self.native_route_snapshots(destination_layer, destination_fx, frame)?;
         let mut included: HashSet<u64> = routed.iter().map(|item| item.source).collect();
-        let timeline = self.timelines().find(|timeline| timeline.layer(destination_layer).is_some()).ok_or("FX source layer is missing")?;
+        let timeline = self.fx_evaluation_timeline(destination_layer).ok_or("FX source layer is missing")?;
         let layer = timeline.layer(destination_layer).ok_or("FX source layer is missing")?;
         let current = (frame.floor() as u32).saturating_sub(1);
         let layer_frame = layer.display_clock(current).unwrap_or(current);
         let mut result = Vec::new();
-        for object in self.native_objects.iter().filter(|object| object.owner == NativeOwner::Layer(destination_layer)) {
+        for object in self.native_objects_iter().filter(|object| object.owner == NativeOwner::Layer(destination_layer)) {
             if !included.insert(object.id) { continue; }
             if object.keyed && !layer.keyframe_at(layer_frame).is_some_and(|key| key.native_ids.contains(&object.id)) { continue; }
             let (sampled, mut file) = object.sampled(frame, None)?;

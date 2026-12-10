@@ -575,7 +575,7 @@ pub fn hit_overlay(doc: &Document, st: &PlayerState, tint: Rgba, alpha: f32) -> 
 /// Whether timeline layer `index` takes part in playback: shown, not a folder or guide, not in
 /// a hidden folder (what is drawn is what plays).
 fn plays(tl: &Timeline, index: usize) -> bool {
-    tl.layers.get(index).is_some_and(|l| l.visible && !matches!(l.kind, LayerKind::Folder | LayerKind::Guide)) && !tl.hidden_by_folder(index)
+    tl.layers.get(index).is_some_and(|l| l.visible && !l.editor_only && !matches!(l.kind, LayerKind::Folder | LayerKind::Guide)) && !tl.hidden_by_folder(index)
 }
 
 #[allow(clippy::too_many_arguments)]

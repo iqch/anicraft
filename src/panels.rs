@@ -344,15 +344,17 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
                 ui.set_min_width(240.0);
                 let scenes: Vec<(String, u32)> = app.s.doc.scenes.iter().map(|s| (s.name.clone(), s.frame_count())).collect();
                 for (i, (n, frames)) in scenes.iter().enumerate() {
-                    let r = ui.add(
-                        egui::Button::selectable(app.reference_scene.is_none() && i == app.s.scene, n.as_str())
-                            .right_text(text(Type::DataSmall, format!("{frames} f")).color(T.text_faint))
-                            .min_size(egui::vec2(ui.available_width(), ui.spacing().interact_size.y)),
-                    );
-                    if r.clicked() {
-                        crate::reference_scene_view::select_local(app, i);
-                        ui.close();
-                    }
+                    ui.horizontal(|ui| {
+                        let r = ui.add(egui::Button::selectable(app.reference_scene.is_none() && i == app.s.scene, n.as_str())
+                            .right_text(text(Type::DataSmall, format!("{frames} f")).color(T.text_faint)));
+                        if r.clicked() {
+                            crate::reference_scene_view::select_local(app, i);
+                            ui.close();
+                        }
+                        if ui.button("+ Extend").on_hover_text(tr!("New scene linked to these layers; insert local artwork between them")).clicked() {
+                            if crate::reference_scene_view::create_extended(app, serde_json::json!({"kind":"local","scene":i})) { ui.close(); }
+                        }
+                    });
                 }
                 let external = app.s.doc.references.scenes.iter().map(|source| (source.namespace.clone(), source.scenes.clone())).collect::<Vec<_>>();
                 for (namespace, scenes) in external {
@@ -369,6 +371,9 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
                             if ui.add_enabled(!disabled, egui::Button::new(tr!("+ MovieClip"))).on_hover_text(tr!("Insert this linked scene on the local Timeline at the current frame")).clicked() {
                                 crate::reference_scene_view::place_scene_movieclip(app, &namespace, &name);
                                 ui.close();
+                            }
+                            if ui.add_enabled(!disabled, egui::Button::new("+ Extend")).on_hover_text(tr!("Create an editable scene extension linked to this external scene")).clicked() {
+                                if crate::reference_scene_view::create_extended(app, serde_json::json!({"kind":"referenced","namespace":namespace,"scene":name})) { ui.close(); }
                             }
                         });
                     }
@@ -399,6 +404,50 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
         if app.reference_scene.is_some() {
             crate::reference_scene_view::stage_toolbar(app, ui);
             return;
+        }
+        // A derived scene exposes switch-only controls for inherited source
+        // layers. These are saved in its extension metadata, not the base.
+        if app.s.doc.scenes.get(app.s.scene).is_some_and(|scene| scene.extension.is_some()) && app.s.editing.is_empty() {
+            let controls = app.s.doc.timeline(app.s.scene).layers.iter()
+                .filter(|layer| app.s.doc.scenes[app.s.scene].timeline.layer(layer.id).is_none())
+                .map(|layer| (layer.id.0, layer.name.clone(), layer.visible, layer.motion_blur.enabled,
+                    layer.fx_stack.clone())).collect::<Vec<_>>();
+            ui.menu_button("Inherited layers", |ui| {
+                ui.set_min_width(330.0);
+                ui.label("Base hierarchy is read-only. Switches are local to this scene.");
+                for (id, name, visible, motion_blur, fx_stack) in &controls {
+                    ui.separator();
+                    ui.label(egui::RichText::new(name).strong());
+                    ui.horizontal(|ui| {
+                        let mut shown = *visible;
+                        if ui.checkbox(&mut shown, "Visible").changed() {
+                            app.run("scene.inherit_override", serde_json::json!({"layer":id,"visible":shown}));
+                        }
+                        let mut blur = *motion_blur;
+                        if ui.checkbox(&mut blur, "Motion blur").changed() {
+                            app.run("scene.inherit_override", serde_json::json!({"layer":id,"motion_blur":blur}));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        let enabled = fx_stack.iter().any(|fx|fx.enabled);
+                        let mut fx_on = enabled;
+                        if ui.checkbox(&mut fx_on, "All FX").changed() {
+                            app.run("scene.inherit_override", serde_json::json!({"layer":id,"fx":fx_on}));
+                        }
+                        if ui.button("Insert local layer above").clicked() {
+                            app.run("layer.select", serde_json::json!({"layer":id}));
+                            app.run("layer.new", serde_json::json!({}));
+                            ui.close();
+                        }
+                    });
+                    for fx in fx_stack {
+                        let mut active = fx.enabled;
+                        if ui.checkbox(&mut active, format!("FX {} · #{}", fx.package, fx.instance_id)).changed() {
+                            app.run("scene.inherit_override", serde_json::json!({"layer":id,"instance":fx.instance_id,"enabled":active}));
+                        }
+                    }
+                }
+            });
         }
         // The symbols open for editing (ADR 0045), as in Animate's edit bar: a click on one
         // goes back to it; the last is the one being edited.
@@ -1151,6 +1200,33 @@ fn colour_effect_rows(app: &mut App, ui: &mut egui::Ui, fx: &ColorEffect, m: cra
     }
 }
 
+/// The source clock belongs to a MovieClip *instance*, not to its Library symbol.
+/// Use the same controls on ordinary layers and armatures, including linked scenes.
+fn movieclip_clock_rows(app: &mut App, ui: &mut egui::Ui, playback: &anicraft_engine::doc::MovieClipTiming, frames: u32) {
+    let mut input = playback.in_time;
+    row(ui, tr!("In Time"), |ui| {
+        if ui.add(egui::DragValue::new(&mut input).speed(0.1).range(-1_000_000.0..=1_000_000.0).max_decimals(2)).named(tr!("MovieClip In Time")).changed() {
+            live(app, tr_noop!("MovieClip playback"), "element.set_movieclip_timing", json!({"in_time": input}));
+        }
+    });
+    let mut output = playback.out_time.unwrap_or(frames as f32);
+    row(ui, tr!("Out Time"), |ui| {
+        if ui.add(egui::DragValue::new(&mut output).speed(0.1).range((input + 0.01)..=1_000_000.0).max_decimals(2)).named(tr!("MovieClip Out Time")).changed() {
+            live(app, tr_noop!("MovieClip playback"), "element.set_movieclip_timing", json!({"out_time": output}));
+        }
+        if playback.out_time.is_some() && ui.small_button(tr!("Reset")).clicked() {
+            app.run("element.set_movieclip_timing", json!({"out_time": null}));
+        }
+    });
+    let mut speed = playback.playing_speed;
+    row(ui, tr!("Playing Speed"), |ui| {
+        if ui.add(egui::DragValue::new(&mut speed).speed(0.05).range(-64.0..=64.0).max_decimals(3)).named(tr!("MovieClip Playing Speed")).changed() {
+            live(app, tr_noop!("MovieClip playback"), "element.set_movieclip_timing", json!({"playing_speed": speed}));
+        }
+        ui.label(text(Type::Caption, "×"));
+    });
+}
+
 /// The selection's properties: `e` is the first selected element, `all` the whole selection.
 fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::Element, all: &[std::sync::Arc<anicraft_engine::doc::Element>]) {
     let many = all.len() > 1;
@@ -1168,7 +1244,14 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
             filter_rows(app, ui, filters, m.filters);
             blend_row(app, ui, *blend, m.blend);
         }
-        ui.label(text(Type::Caption, tr!("Posed by its bone: drag it with the Selection tool. Colour effect, blending and filters apply on every pose of the armature.")));
+        if let ElementKind::Symbol { symbol, playback, .. } = &e.kind
+            && playback.puppet_phase.is_none()
+            && let Some(definition) = app.s.doc.symbol(*symbol)
+            && definition.kind == SymbolKind::MovieClip
+        {
+            movieclip_clock_rows(app, ui, playback, definition.timeline.frame_count());
+        }
+        ui.label(text(Type::Caption, tr!("Posed by its bone: drag it with the Selection tool. Colour effect, blending, filters and MovieClip playback apply on every pose of the armature.")));
         return;
     }
     // At the top of a shape's properties (#530): the same command as Modify › Shape ›
@@ -1442,28 +1525,7 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                     });
                 }
             } else if kind == SymbolKind::MovieClip && !puppet {
-                let mut input = playback.in_time;
-                row(ui, tr!("In Time"), |ui| {
-                    if ui.add(egui::DragValue::new(&mut input).speed(0.1).range(-1_000_000.0..=1_000_000.0).max_decimals(2)).named(tr!("MovieClip In Time")).changed() {
-                        live(app, tr_noop!("MovieClip playback"), "element.set_movieclip_timing", json!({"in_time": input}));
-                    }
-                });
-                let mut output = playback.out_time.unwrap_or(frames as f32);
-                row(ui, tr!("Out Time"), |ui| {
-                    if ui.add(egui::DragValue::new(&mut output).speed(0.1).range((input + 0.01)..=1_000_000.0).max_decimals(2)).named(tr!("MovieClip Out Time")).changed() {
-                        live(app, tr_noop!("MovieClip playback"), "element.set_movieclip_timing", json!({"out_time": output}));
-                    }
-                    if playback.out_time.is_some() && ui.small_button(tr!("Reset")).clicked() {
-                        app.run("element.set_movieclip_timing", json!({"out_time": null}));
-                    }
-                });
-                let mut speed = playback.playing_speed;
-                row(ui, tr!("Playing Speed"), |ui| {
-                    if ui.add(egui::DragValue::new(&mut speed).speed(0.05).range(-64.0..=64.0).max_decimals(3)).named(tr!("MovieClip Playing Speed")).changed() {
-                        live(app, tr_noop!("MovieClip playback"), "element.set_movieclip_timing", json!({"playing_speed": speed}));
-                    }
-                    ui.label(text(Type::Caption, "×"));
-                });
+                movieclip_clock_rows(app, ui, playback, frames);
                 if playback.in_time < 0.0 {
                     crate::theme::section_closed(ui, "clip_before_first", crate::theme::Section::Rule, tr!("Before First"), None, |ui| {
                         let mut on = playback.before_first.is_some();
@@ -2794,6 +2856,20 @@ fn warp_props(app: &mut App, ui: &mut egui::Ui, target: Option<anicraft_engine::
 fn joint_props(app: &mut App, ui: &mut egui::Ui, layer_id: anicraft_engine::doc::LayerId, joint: anicraft_engine::doc::ElementId) {
     let Some(layer) = app.s.timeline().layer(layer_id).cloned() else { return };
     let Some(arm) = layer.bone_data() else { return };
+    // The control is offered before constraints: the most common operation
+    // for a newly selected joint is to create its visual controller.
+    if layer.is_layer_rig() {
+        if ui.button(tr!("Create Joint Effector")).on_hover_text(tr!("Places a Locator MovieClip on the non-rendering Effectors child layer and binds its position and rotation to this joint")).clicked() {
+            app.run("bone.create_joint_effector", json!({"layer":layer_id.0,"joint":joint.0}));
+        }
+        let mut name = arm.joint_style(joint).map(|style| style.name.clone()).filter(|name| !name.is_empty())
+            .unwrap_or_else(|| format!("Joint_{}", joint.0));
+        row(ui, tr!("Joint name"), |ui| {
+            if ui.text_edit_singleline(&mut name).changed() {
+                live(app, tr_noop!("Rename Joint"), "bone.rename_joint", json!({"layer":layer_id.0,"joint":joint.0,"name":name}));
+            }
+        });
+    }
     // Pin and Sticky are mutually exclusive; neither changes Timeline keys.
     let previous_mode = if arm.joint_pinned(joint) { 1u8 } else if arm.joint_stickiness(joint).is_some() { 2 } else { 0 };
     let mut mode = previous_mode;
@@ -2825,7 +2901,11 @@ fn joint_props(app: &mut App, ui: &mut egui::Ui, layer_id: anicraft_engine::doc:
         let mut selected = current.map(|effect| effect.clip);
         let mut clips: Vec<(anicraft_engine::doc::ElementId, String)> = Vec::new();
         for source_layer in &app.s.timeline().layers {
-            if let Some((_, elements)) = anicraft_engine::doc::evaluate_layer_elements(source_layer, app.s.frame) {
+            let shown = anicraft_engine::doc::evaluate_layer_elements(source_layer, app.s.frame).or_else(|| {
+                let last = source_layer.end_frame().checked_sub(1)?;
+                (app.s.frame >= source_layer.end_frame()).then(|| anicraft_engine::doc::evaluate_layer_elements(source_layer, last)).flatten()
+            });
+            if let Some((_, elements)) = shown {
                 for el in elements.iter() {
                     if !matches!(el.kind, anicraft_engine::doc::ElementKind::Symbol { .. }) { continue; }
                     let name = if el.name.is_empty() { format!("Clip #{}", el.id.0) } else { el.name.clone() };
@@ -2835,13 +2915,22 @@ fn joint_props(app: &mut App, ui: &mut egui::Ui, layer_id: anicraft_engine::doc:
         }
         let selected_name = selected.and_then(|id| clips.iter().find(|(clip, _)| *clip == id).map(|(_, label)| label.clone()))
             .or_else(|| selected.map(|id| format!("Missing clip #{}", id.0))).unwrap_or_else(|| tr!("None").to_string());
+        let mut create_new_effector = false;
         row(ui, tr!("Effector clip"), |ui| {
             egui::ComboBox::from_id_salt(("joint_effector_clip", joint.0)).width(crate::theme::fit(ui, 175.0)).selected_text(selected_name).show_ui(ui, |ui| {
                 ui.selectable_value(&mut selected, None, tr!("None"));
                 for (id, label) in &clips { ui.selectable_value(&mut selected, Some(*id), label); }
+                ui.separator();
+                if ui.selectable_label(false, tr!("Create New Joint Effector…")).clicked() {
+                    create_new_effector = true;
+                }
             });
         });
-        if selected != current.map(|effector| effector.clip) {
+        if create_new_effector {
+            // Use the same creation/binding path as the button above, so the
+            // generated clip is immediately selected by its stable ID.
+            app.run("bone.create_joint_effector", json!({"layer":layer_id.0,"joint":joint.0}));
+        } else if selected != current.map(|effector| effector.clip) {
             app.run("bone.effector", json!({"layer":layer_id.0,"joint":joint.0,"clip":selected.map(|id| id.0)}));
         }
         if let Some(effect) = current {
@@ -2853,6 +2942,20 @@ fn joint_props(app: &mut App, ui: &mut egui::Ui, layer_id: anicraft_engine::doc:
             });
             if arm.joint_pinned(joint) { ui.label(text(Type::Caption, tr!("Pinned overrides the effector until it is released."))); }
         }
+    }
+    // Joint rotation has its own authored Timeline channel. It does not
+    // overwrite a bone's local bend; in T-pose it edits the rest subtree.
+    if layer.is_layer_rig() {
+        let pose = anicraft_engine::doc::armature::pose_at(&layer, app.s.frame).unwrap_or_default();
+        let mut rotation = if arm.t_pose { arm.joint_style(joint).map_or(0.0, |style| style.rest_rotation) }
+            else { pose.joint_rotation(arm, joint) }.to_degrees();
+        row(ui, tr!("Joint rotation"), |ui| {
+            if ui.add(egui::DragValue::new(&mut rotation).suffix("°").speed(0.5).max_decimals(2)).named(tr!("Joint rotation angle"))
+                .on_hover_text(tr!("Turns every outgoing bone together; in T-pose edits the rest skeleton, otherwise keys the joint's animation channel")).changed() {
+                live(app, tr_noop!("Rotate Joint"), "bone.rotate_joint", json!({"layer":layer_id.0,"joint":joint.0,"angle":rotation}));
+            }
+        });
+        ui.label(text(Type::Caption, tr!("Drag the circular handle beside the selected joint to rotate. Drag the joint itself to move it. Rotation is keyed on the Bones Timeline.")));
     }
     let rest = crate::bone_tool::joint_rest(arm, joint);
     if let Some(rest) = rest {
@@ -2962,6 +3065,12 @@ fn angle_spring_props(app: &mut App, ui: &mut egui::Ui, layer: anicraft_engine::
 fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId) {
     let tl = app.s.timeline();
     let Some((layer, bone)) = tl.layers.iter().find_map(|l| l.bone_data().and_then(|a| a.bone(id)).map(|b| (l.clone(), b.clone()))) else { return };
+    let mut name = if bone.name.is_empty() { format!("Bone_{}",id.0) } else { bone.name.clone() };
+    row(ui, tr!("Bone name"), |ui| {
+        if ui.text_edit_singleline(&mut name).changed() {
+            live(app, tr_noop!("Rename Bone"), "bone.rename_bone", json!({"bone":id.0,"name":name}));
+        }
+    });
     let pose = anicraft_engine::doc::armature::pose_at(&layer, app.s.frame).unwrap_or_default();
     let mut angle = bone.allow(pose.angle(id)).to_degrees();
     row(ui, tr!("Angle"), |ui| {
@@ -3007,18 +3116,43 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
     let mut constrain = bone.limits.is_some();
     ui.horizontal_wrapped(|ui| {
         if crate::theme::checkbox(ui, &mut constrain, tr!("Constrain rotation")).on_hover_text(tr!("Limit how far the joint turns, in every pose")).changed() {
-            app.run("bone.set_limits", json!({"bone": id.0, "constrain": constrain}));
+            if constrain {
+                // Capturing the present pose must not clamp it to the old ±90° default.
+                let current = pose.angle(id).to_degrees().clamp(-360.0, 360.0);
+                app.run("bone.set_limits", json!({"bone":id.0,"constrain":true,"min":(-90.0_f32).min(current),"max":90.0_f32.max(current)}));
+            } else {
+                app.run("bone.set_limits", json!({"bone":id.0,"constrain":false}));
+            }
         }
     });
     if let Some(l) = bone.limits {
         let (mut min, mut max) = (l.min.to_degrees(), l.max.to_degrees());
+        let mut changed_limits = false;
         row(ui, tr!("Limits"), |ui| {
-            let a = ui.add(egui::DragValue::new(&mut min).prefix("min ").suffix("°").speed(0.5).range(-360.0..=max).max_decimals(0)).named(tr!("Joint minimum angle"));
-            let b = ui.add(egui::DragValue::new(&mut max).prefix("max ").suffix("°").speed(0.5).range(min..=360.0).max_decimals(0)).named(tr!("Joint maximum angle"));
-            if a.changed() || b.changed() {
-                live(app, tr_noop!("Joint Limits"), "bone.set_limits", json!({"bone": id.0, "min": min, "max": max}));
-            }
+            let a = ui.add(egui::DragValue::new(&mut min).prefix("min ").suffix("°").speed(0.5).range(-360.0..=max).max_decimals(1)).named(tr!("Joint minimum angle"));
+            changed_limits |= a.changed();
+            a.context_menu(|ui| {
+                if ui.button(tr!("Use current angle as minimum")).clicked() {
+                    min = angle;
+                    if min > max { max = min; }
+                    changed_limits = true;
+                    ui.close();
+                }
+            });
+            let b = ui.add(egui::DragValue::new(&mut max).prefix("max ").suffix("°").speed(0.5).range(min..=360.0).max_decimals(1)).named(tr!("Joint maximum angle"));
+            changed_limits |= b.changed();
+            b.context_menu(|ui| {
+                if ui.button(tr!("Use current angle as maximum")).clicked() {
+                    max = angle;
+                    if max < min { min = max; }
+                    changed_limits = true;
+                    ui.close();
+                }
+            });
         });
+        if changed_limits {
+            live(app, tr_noop!("Joint Limits"), "bone.set_limits", json!({"bone": id.0, "min": min, "max": max}));
+        }
     }
     // Joint translation (ADR 0084): the joint may slide along X and Y, within limits.
     let slide = bone.allow_slide(pose.slide(id));

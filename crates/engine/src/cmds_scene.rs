@@ -3,7 +3,7 @@
 
 use crate::params::*;
 use crate::{CommandSpec, EngineError, Result, Session};
-use anicraft_doc::{ElementId, Layer, LayerId, MAX_SCENES, Scene, Timeline};
+use anicraft_doc::{ElementId, Layer, LayerId, MAX_SCENES, Scene, SceneExtension, SceneInheritedSwitch, SceneLayerInsertion, SceneSource, Timeline};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -11,6 +11,9 @@ pub fn specs() -> Vec<CommandSpec> {
     let c = |id, label, menu, shortcut, params, mutates, run| CommandSpec { id, label, menu, shortcut, params, mutates, run };
     vec![
         c("scene.new", "New Scene", "Insert", None, "{name?}", true, new_scene as crate::RunFn),
+        c("scene.extend", "Create Extended Scene", "Insert", None, "{source:{kind:local,scene:index}|{kind:referenced,namespace,scene},name?}: linked source layers plus local editable overlays", true, extend_scene),
+        c("scene.inherit_override", "Override Inherited Layer", "Modify/Scene", None, "{layer,visible?|fx?|motion_blur?|instance?,enabled?}: source remains read only", true, inherit_override),
+        c("scene.insert_local_layer", "Position Local Layer in Extended Scene", "Modify/Scene", None, "{layer,before?: inherited layer id|null}", true, position_overlay),
         c("scene.duplicate", "Duplicate Scene", "Modify/Scene", None, "{scene?}", true, duplicate_scene),
         c("scene.rename", "Rename Scene", "Modify/Scene", None, "{name, scene?}", true, rename_scene),
         c("scene.set_duration", "Set Scene Duration", "Modify/Scene", None, "{frames: positive integer (1..100000) | 0 (automatic), scene?}: minimum movie length independent of layers' last authored frame", true, set_duration),
@@ -64,6 +67,17 @@ fn check_room(s: &Session) -> Result<()> {
     Ok(())
 }
 
+// Scene sources are stored by index; regular scene insertion/removal must
+// remap those indices so links remain attached to the original source.
+fn shift_source_indices(s: &mut Session, at: usize, inserted: bool) {
+    for item in &mut s.doc.scenes {
+        if let Some(SceneExtension { source: SceneSource::Local { scene }, .. }) = &mut Arc::make_mut(item).extension {
+            if inserted && *scene >= at { *scene += 1; }
+            if !inserted && *scene > at { *scene -= 1; }
+        }
+    }
+}
+
 /// Insert › Scene: an empty scene after the current one, opened.
 fn new_scene(s: &mut Session, p: &Value) -> Result<Value> {
     check_room(s)?;
@@ -76,8 +90,84 @@ fn new_scene(s: &mut Session, p: &Value) -> Result<Value> {
     scene.timeline.layers.push(Arc::new(Layer::new(id, "Layer 1")));
     let at = (s.scene + 1).min(s.doc.scenes.len());
     s.doc.scenes.insert(at, Arc::new(scene));
+    shift_source_indices(s, at, true);
     open_scene(s, at);
     Ok(scene_json(s))
+}
+
+/// Create a genuine expanded scene, not a wrapped MovieClip. Only the local
+/// layers and source/override metadata are stored in the destination document.
+fn extend_scene(s: &mut Session, p: &Value) -> Result<Value> {
+    check_room(s)?;
+    let source: SceneSource = serde_json::from_value(p.get("source").cloned()
+        .ok_or_else(|| EngineError::Param("source is required".into()))?)
+        .map_err(|e| EngineError::Param(format!("invalid scene source: {e}")))?;
+    match &source {
+        SceneSource::Local { scene } if *scene >= s.doc.scenes.len() => return Err(EngineError::Param("source scene does not exist".into())),
+        SceneSource::Referenced { namespace, scene } => {
+            let Some(reference) = s.doc.references.scene_source(namespace) else { return Err(EngineError::Param("unknown external scene namespace".into())); };
+            if !reference.enabled || !reference.scenes.contains(scene) { return Err(EngineError::Param("external source scene is not enabled or not found".into())); }
+        }
+        _ => {},
+    }
+    let proposed = match &source {
+        SceneSource::Local { scene } => format!("{} extended", s.doc.scenes[*scene].name),
+        SceneSource::Referenced { scene, .. } => format!("{scene} extended"),
+    };
+    let name = unused_name(s, opt_str(p, "name")?.filter(|v| !v.trim().is_empty()).unwrap_or(&proposed));
+    let mut derived = Scene::new(name);
+    derived.extension = Some(SceneExtension { source, insertions: Vec::new(), overrides: Vec::new() , usd_views: Vec::new() });
+    // Append rather than shifting existing local source indices. This also
+    // guarantees every local base precedes its extension (acyclic resolution).
+    let at = s.doc.scenes.len();
+    s.doc.scenes.insert(at, Arc::new(derived));
+    crate::reference_symbols::refresh(&mut s.doc, s.path.as_deref());
+    open_scene(s, at);
+    Ok(scene_json(s))
+}
+
+fn inherit_override(s: &mut Session, p: &Value) -> Result<Value> {
+    let layer = LayerId(opt_u64(p, "layer")?.ok_or_else(|| EngineError::Param("layer is required".into()))?);
+    let is_inherited = s.doc.timeline(s.scene).layer(layer).is_some()
+        && s.doc.scenes[s.scene].timeline.layer(layer).is_none();
+    if !is_inherited { return Err(EngineError::State("select an inherited source layer".into())); }
+    let visible = opt_bool(p, "visible")?;
+    let fx = opt_bool(p, "fx")?;
+    let blur = opt_bool(p, "motion_blur")?;
+    let instance = opt_u64(p, "instance")?;
+    let enabled = opt_bool(p, "enabled")?;
+    if visible.is_none() && fx.is_none() && blur.is_none() && instance.is_none() {
+        return Err(EngineError::Param("pass visible, fx, motion_blur, or instance plus enabled".into()));
+    }
+    if instance.is_some() && enabled.is_none() { return Err(EngineError::Param("instance requires enabled".into())); }
+    let Some(extension) = Arc::make_mut(&mut s.doc.scenes[s.scene]).extension.as_mut() else { return Err(EngineError::State("scene is not extended".into())); };
+    let choice = if let Some(choice) = extension.overrides.iter_mut().find(|item| item.layer == layer) { choice }
+        else { extension.overrides.push(SceneInheritedSwitch::new(layer));
+            extension.overrides.last_mut().ok_or_else(|| EngineError::State("override was not stored".into()))? };
+    if let Some(value) = visible { choice.visible = Some(value); }
+    if let Some(value) = fx { choice.fx = Some(value); }
+    if let Some(value) = blur { choice.motion_blur = Some(value); }
+    if let (Some(instance), Some(enabled)) = (instance, enabled) {
+        if let Some(item) = choice.instances.iter_mut().find(|(id, _)| *id == instance) { item.1 = enabled; }
+        else { choice.instances.push((instance, enabled)); }
+    }
+    s.doc.rebuild_scene_extensions();
+    Ok(json!({"layer":layer.0,"visible":visible,"fx":fx,"motion_blur":blur,"instance":instance}))
+}
+
+fn position_overlay(s: &mut Session, p: &Value) -> Result<Value> {
+    let layer = LayerId(opt_u64(p, "layer")?.ok_or_else(|| EngineError::Param("layer is required".into()))?);
+    let before = opt_u64(p, "before")?.map(LayerId);
+    let scene = &s.doc.scenes[s.scene];
+    if scene.extension.is_none() || scene.timeline.layer(layer).is_none() { return Err(EngineError::State("select a local overlay layer".into())); }
+    if before.is_some_and(|id| s.doc.timeline(s.scene).layer(id).is_none() || scene.timeline.layer(id).is_some()) {
+        return Err(EngineError::Param("before must refer to an inherited source layer".into()));
+    }
+    let Some(ext) = Arc::make_mut(&mut s.doc.scenes[s.scene]).extension.as_mut() else { return Err(EngineError::State("scene extension disappeared".into())); };
+    if let Some(entry) = ext.insertions.iter_mut().find(|entry| entry.layer == layer) { entry.before = before; entry.after_all = false; }
+    else { ext.insertions.push(SceneLayerInsertion { layer, before, after_all: false }); }
+    s.doc.rebuild_scene_extensions();
+    Ok(json!({"layer":layer.0,"before":before.map(|value|value.0)}))
 }
 
 /// A copy of `tl` with fresh layer and element ids (ids are unique across the whole document),
@@ -238,7 +328,8 @@ fn duplicate_scene(s: &mut Session, p: &Value) -> Result<Value> {
     let mut timeline = reid(s, &src.timeline);
     copy_native_for_reid(s, &src.timeline, &mut timeline)?;
     let name = unused_name(s, &format!("{} copy", src.name));
-    s.doc.scenes.insert(i + 1, Arc::new(Scene { name, description: src.description.clone(), duration_frames: src.duration_frames, timeline, guides: src.guides.clone() }));
+    s.doc.scenes.insert(i + 1, Arc::new(Scene { name, description: src.description.clone(), duration_frames: src.duration_frames, timeline, extension: None, resolved_timeline: None, inherited_source: None, guides: src.guides.clone() }));
+    shift_source_indices(s, i + 1, true);
     open_scene(s, i + 1);
     Ok(scene_json(s))
 }
@@ -275,9 +366,14 @@ fn delete_scene(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::State("a movie needs at least one scene".into()));
     }
     let i = target_scene(s, p)?;
+    if s.doc.scenes.iter().any(|scene| matches!(&scene.extension,
+        Some(SceneExtension { source: SceneSource::Local { scene }, .. }) if *scene == i)) {
+        return Err(EngineError::State("Cannot delete a scene used as the base of an extended scene; delete its extensions first".into()));
+    }
     let mut removed_layers = std::collections::HashSet::new();
     layer_ids_deep(&s.doc.scenes[i].timeline, &mut removed_layers);
     s.doc.scenes.remove(i);
+    shift_source_indices(s, i, false);
     if s.doc.native_objects.iter().any(|o| matches!(o.owner, anicraft_doc::NativeOwner::Layer(id) if removed_layers.contains(&id))) {
         Arc::make_mut(&mut s.doc.native_objects).retain(|o| !matches!(o.owner, anicraft_doc::NativeOwner::Layer(id) if removed_layers.contains(&id)));
     }
@@ -298,7 +394,20 @@ fn move_scene(s: &mut Session, p: &Value, d: i64) -> Result<Value> {
         return Ok(json!({"scene": i}));
     }
     let j = j as usize;
+    let swapped = |index: usize| if index == i { j } else if index == j { i } else { index };
+    for (at, scene) in s.doc.scenes.iter().enumerate() {
+        if let Some(SceneExtension { source: SceneSource::Local { scene: source }, .. }) = &scene.extension {
+            if swapped(*source) >= swapped(at) {
+                return Err(EngineError::State("A base scene must precede its extension; move dependent scenes first".into()));
+            }
+        }
+    }
     s.doc.scenes.swap(i, j);
+    for item in &mut s.doc.scenes {
+        if let Some(SceneExtension { source: SceneSource::Local { scene }, .. }) = &mut Arc::make_mut(item).extension {
+            *scene = swapped(*scene);
+        }
+    }
     // The scene being edited stays the one being edited.
     if s.scene == i {
         s.scene = j;
@@ -364,6 +473,58 @@ mod tests {
         assert_edit(&s, 1, 2);
         s.redo().unwrap();
         assert_edit(&s, 0, 1);
+    }
+
+    #[test]
+    fn extended_scene_can_insert_local_layer_without_mutating_source() {
+        let mut session = Session::default();
+        let source = session.doc.timeline(0).layers[0].id;
+        session.execute("scene.extend", &json!({"source":{"kind":"local","scene":0}})).unwrap();
+        assert_eq!(session.doc.scenes[1].timeline.layers.len(), 0);
+        assert!(session.doc.timeline(1).layer(source).unwrap().locked);
+        assert!(session.execute("layer.delete", &json!({"layer":source.0})).is_err());
+        session.execute("scene.inherit_override", &json!({"layer":source.0,"visible":false})).unwrap();
+        assert!(!session.doc.timeline(1).layer(source).unwrap().visible);
+        session.execute("layer.new", &json!({"name":"Overlay"})).unwrap();
+        let overlay = session.layer;
+        assert_ne!(source, overlay);
+        assert_eq!(session.doc.timeline(1).layers[0].id, overlay);
+        assert_eq!(session.doc.scenes[0].timeline.layers.len(), 1);
+        assert!(session.doc.scenes[0].timeline.layer(source).unwrap().visible);
+        session.execute("scene.select", &json!({"scene":0})).unwrap();
+        session.execute("layer.rename", &json!({"layer":source.0,"name":"Updated base"})).unwrap();
+        assert_eq!(session.doc.timeline(1).layer(source).unwrap().name, "Updated base");
+    }
+
+    #[test]
+    fn extended_local_overlay_moves_and_deletes_without_touching_inherited_rows() {
+        let mut session = Session::default();
+        let bottom = session.layer;
+        session.execute("layer.new", &json!({"name":"Upper source"})).unwrap();
+        let top = session.layer;
+        session.execute("scene.extend", &json!({"source":{"kind":"local","scene":0}})).unwrap();
+        session.execute("layer.new", &json!({"name":"Middle overlay"})).unwrap();
+        let middle = session.layer;
+        session.execute("layer.move", &json!({"layer":middle.0,"after":top.0})).unwrap();
+        assert_eq!(session.doc.timeline(1).layers.iter().map(|l| l.id).collect::<Vec<_>>(), vec![top,middle,bottom]);
+        assert_eq!(session.doc.scenes[1].timeline.layers.len(), 1);
+        let before = session.doc.clone();
+        assert!(session.execute("layer.delete", &json!({"layer":bottom.0,"confirm":true})).is_err());
+        assert_eq!(session.doc, before);
+        assert!(session.execute("layer.move", &json!({"layer":top.0,"after":bottom.0})).is_err());
+        assert_eq!(session.doc, before);
+        session.execute("layer.move", &json!({"layer":middle.0,"after":bottom.0})).unwrap();
+        assert_eq!(session.doc.timeline(1).layers.iter().map(|l| l.id).collect::<Vec<_>>(), vec![top,bottom,middle]);
+        let saved = serde_json::to_value(&session.doc).unwrap();
+        let mut restored: anicraft_doc::Document = serde_json::from_value(saved).unwrap();
+        restored.rebuild_scene_extensions();
+        assert_eq!(restored.timeline(1).layers.iter().map(|l| l.id).collect::<Vec<_>>(), vec![top,bottom,middle]);
+        session.execute("layer.move", &json!({"layer":middle.0,"before":bottom.0})).unwrap();
+        assert_eq!(session.doc.timeline(1).layers.iter().map(|l| l.id).collect::<Vec<_>>(), vec![top,middle,bottom]);
+        session.execute("layer.delete", &json!({"layer":middle.0,"confirm":true})).unwrap();
+        assert_eq!(session.doc.timeline(1).layers.iter().map(|l| l.id).collect::<Vec<_>>(), vec![top,bottom]);
+        assert!(session.doc.scenes[1].timeline.layers.is_empty());
+        assert_eq!(session.doc.timeline(0).layers.iter().map(|l| l.id).collect::<Vec<_>>(), vec![top,bottom]);
     }
 
     #[test]

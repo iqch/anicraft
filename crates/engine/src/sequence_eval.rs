@@ -2,8 +2,8 @@
 //! cached outside the document. Existing sequential `evaluate` and export stay unchanged.
 
 use crate::format;
-use anicraft_doc::{DisplayList, Document, Group, LayerId, SceneSource, SequenceClip, evaluate_scene_camera};
-use anicraft_doc::references::{SceneLayerVisibility, SceneLayerMotionBlur, apply_scene_visibility, apply_scene_motion_blur};
+use anicraft_doc::{DisplayList, Document, Group, SceneSource, SequenceClip, evaluate_scene_camera};
+use anicraft_doc::references::{References, SceneLayerVisibility, SceneLayerMotionBlur, SceneFxOverride, SceneBlurOverride, apply_scene_overrides};
 use anicraft_render::{Pixmap, View};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -14,9 +14,28 @@ use std::sync::Arc;
 pub struct SequenceResolver {
     files: BTreeMap<PathBuf, std::result::Result<Arc<Document>, String>>,
     /// Cache prepared source-document views by resolved file, namespace and scene.
-    /// Signature includes the host's visibility overrides, so edits invalidate the view
+    /// Signature includes all host overrides, so edits invalidate the view
     /// without requiring a file reload or reloading every frame of an export.
-    views: BTreeMap<(PathBuf, String, String), ((Vec<(LayerId, bool)>, Vec<(LayerId, bool)>), Arc<Document>)>,
+    views: BTreeMap<(PathBuf, String, String), (SceneOverrideSignature, Arc<Document>)>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SceneOverrideSignature {
+    visibility: Vec<SceneLayerVisibility>,
+    motion: Vec<SceneLayerMotionBlur>,
+    fx: Vec<SceneFxOverride>,
+    blur: Vec<SceneBlurOverride>,
+}
+
+impl SceneOverrideSignature {
+    fn for_scene(refs: &References, namespace: &str, scene: &str) -> Self {
+        Self {
+            visibility: refs.scene_visibility.iter().filter(|item| item.namespace == namespace && item.scene == scene).cloned().collect(),
+            motion: refs.scene_motion_blur.iter().filter(|item| item.namespace == namespace && item.scene == scene).cloned().collect(),
+            fx: refs.scene_fx.iter().filter(|item| item.namespace == namespace && item.scene == scene).cloned().collect(),
+            blur: refs.scene_blur.iter().filter(|item| item.namespace == namespace && item.scene == scene).cloned().collect(),
+        }
+    }
 }
 
 impl SequenceResolver {
@@ -45,24 +64,18 @@ impl SequenceResolver {
     pub fn referenced_scene<'a>(
         &'a mut self,
         document_path: Option<&Path>, reference_path: &str,
-        namespace: &str, scene: &str, overrides: &[SceneLayerVisibility], motion_overrides: &[SceneLayerMotionBlur],
+        namespace: &str, scene: &str, refs: &References,
     ) -> std::result::Result<(&'a Document, usize), String> {
         let path = crate::reference_symbols::resolve_path(document_path, reference_path)?;
         let key = (path, namespace.to_owned(), scene.to_owned());
-        let signature: (Vec<(LayerId, bool)>, Vec<(LayerId, bool)>) = (
-            overrides.iter().filter(|item| item.namespace == namespace && item.scene == scene)
-                .map(|item| (item.layer, item.visible)).collect(),
-            motion_overrides.iter().filter(|item| item.namespace == namespace && item.scene == scene)
-                .map(|item| (item.layer, item.enabled)).collect(),
-        );
+        let signature = SceneOverrideSignature::for_scene(refs, namespace, scene);
         let stale = self.views.get(&key).is_none_or(|(old, _)| old != &signature);
         if stale {
             let mut prepared = self.source(document_path, reference_path)?.clone();
             let index = prepared.scenes.iter().position(|s| s.name == scene)
                 .ok_or_else(|| format!("scene '{namespace}::{scene}' was not found in {reference_path}"))?;
             let timeline = &mut Arc::make_mut(&mut prepared.scenes[index]).timeline;
-            apply_scene_visibility(timeline, overrides, namespace, scene);
-            apply_scene_motion_blur(timeline, motion_overrides, namespace, scene);
+            apply_scene_overrides(timeline, refs, namespace, scene);
             self.views.insert(key.clone(), (signature, Arc::new(prepared)));
         }
         let prepared = self.views.get(&key).ok_or_else(|| "reference scene cache unavailable".to_string())?;
@@ -84,7 +97,7 @@ fn eval_clip(doc: &Document, document_path: Option<&Path>, clip: &SequenceClip, 
             let source_ref = doc.references.scene_source(namespace).ok_or_else(|| format!("scene namespace '{namespace}' is missing"))?;
             if !source_ref.enabled { return Ok(None); }
             let (foreign, index) = resolver.referenced_scene(document_path, &source_ref.path,
-                namespace, scene, &doc.references.scene_visibility, &doc.references.scene_motion_blur)?;
+                namespace, scene, &doc.references)?;
             let Some(t) = clip.source_time(frame, doc.stage.fps, foreign.stage.fps) else { return Ok(None); };
             Ok(Some(evaluate_scene_camera(foreign, index, t.floor() as u32)))
         }
@@ -122,10 +135,58 @@ pub fn evaluate_sequence(doc: &Document, document_path: Option<&Path>, frame: u3
     (display, warnings)
 }
 
-/// CPU preview, matching the same pure compositing used by sequence evaluation.
+/// Render a source shot through its own LayerFx pipeline before combining it with
+/// the other sequence clips. Flattening all sources into one DisplayList and then
+/// calling `render` silently dropped both native and ComposeCraft FX.
+fn render_clip(doc: &Document, document_path: Option<&Path>, clip: &SequenceClip, frame: u32, resolver: &mut SequenceResolver, target: &View) -> std::result::Result<Option<Pixmap>, String> {
+    let (source, scene, local) = match &clip.source {
+        SceneSource::Local { scene } => {
+            if doc.scenes.get(*scene).is_none() { return Err(format!("local scene {scene} is missing")); }
+            let Some(time) = clip.source_time(frame, doc.stage.fps, doc.stage.fps) else { return Ok(None); };
+            (doc, *scene, time.floor() as u32)
+        }
+        SceneSource::Referenced { namespace, scene } => {
+            let source_ref = doc.references.scene_source(namespace).ok_or_else(|| format!("scene namespace '{namespace}' is missing"))?;
+            if !source_ref.enabled { return Ok(None); }
+            let (foreign, index) = resolver.referenced_scene(document_path, &source_ref.path, namespace, scene, &doc.references)?;
+            let Some(time) = clip.source_time(frame, doc.stage.fps, foreign.stage.fps) else { return Ok(None); };
+            (foreign, index, time.floor() as u32)
+        }
+    };
+    let absolute = source.scene_start(scene).saturating_add(local);
+    let temporal = source.timeline(scene).layers.iter().any(|layer| layer.visible && layer.motion_blur.enabled && layer.motion_blur.valid() && layer.motion_blur.shutter > 0.0);
+    if temporal {
+        anicraft_render::motion_blur::render_view_motion_blur_with_filters(source, absolute, target, true, true).map(Some).map_err(|error| error.to_string())
+    } else {
+        let display = evaluate_scene_camera(source, scene, local);
+        anicraft_render::render_stage_with_layer_fx(source, absolute, &display, target).map(|(pixels, _)| Some(pixels)).map_err(|error| error.to_string())
+    }
+}
+
+/// CPU sequence preview: source FX and per-source motion blur are evaluated before
+/// the clip opacity blend. Each shot is isolated, so the host FX override cannot
+/// leak into another namespace or another clip using the same file.
 pub fn render_sequence(doc: &Document, document_path: Option<&Path>, frame: u32, scale: f32, resolver: &mut SequenceResolver) -> std::result::Result<(Pixmap, Vec<String>), crate::EngineError> {
-    let (display, warnings) = evaluate_sequence(doc, document_path, frame, resolver);
-    let (pixels, _) = anicraft_render::render(&display, &View::stage(doc, scale))?;
+    let mut view = View::stage(doc, scale);
+    let mut pixels = Pixmap::new(view.width, view.height)?;
+    if let Some(background) = view.background { pixels.fill(background); }
+    view.background = None;
+    let mut warnings = Vec::new();
+    for clip in doc.sequence.active_clips(frame) {
+        match render_clip(doc, document_path, clip, frame, resolver, &view) {
+            Ok(Some(shot)) => {
+                let opacity = clip.opacity.clamp(0.0, 1.0);
+                for (dst, source) in pixels.data.iter_mut().zip(shot.data) {
+                    let alpha = (source[3] * opacity).clamp(0.0, 1.0);
+                    let remain = 1.0 - alpha;
+                    for channel in 0..3 { dst[channel] = (source[channel] * opacity + dst[channel] * remain).clamp(0.0, 1.0); }
+                    dst[3] = (alpha + dst[3] * remain).clamp(0.0, 1.0);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => warnings.push(format!("{}: {error}", clip.name)),
+        }
+    }
     Ok((pixels, warnings))
 }
 
@@ -198,15 +259,52 @@ mod tests {
         if let Some(l) = source.timeline_mut(0).layer_mut(layer) { l.motion_blur.enabled = true; }
         crate::format::save(&source, &source_file).unwrap();
         let mut resolver = SequenceResolver::default();
-        let (doc, index) = resolver.referenced_scene(Some(&host_file), "source.anicraft", "shots", &scene, &[], &[]).unwrap();
+        let (doc, index) = resolver.referenced_scene(Some(&host_file), "source.anicraft", "shots", &scene, &References::default()).unwrap();
         assert!(doc.timeline(index).layers[0].motion_blur.enabled);
         let override_off = SceneLayerMotionBlur { namespace: "shots".into(), scene: scene.clone(), layer, enabled: false };
-        let (doc, index) = resolver.referenced_scene(Some(&host_file), "source.anicraft", "shots", &scene, &[], &[override_off]).unwrap();
+        let (doc, index) = resolver.referenced_scene(Some(&host_file), "source.anicraft", "shots", &scene, &References { scene_motion_blur: vec![override_off], ..Default::default() }).unwrap();
         assert!(!doc.timeline(index).layers[0].motion_blur.enabled);
-        let (doc, index) = resolver.referenced_scene(Some(&host_file), "source.anicraft", "other", &scene, &[], &[]).unwrap();
+        let (doc, index) = resolver.referenced_scene(Some(&host_file), "source.anicraft", "other", &scene, &References::default()).unwrap();
         assert!(doc.timeline(index).layers[0].motion_blur.enabled);
         assert!(crate::format::load_unresolved(&source_file).unwrap().timeline(0).layers[0].motion_blur.enabled);
         let _ = std::fs::remove_file(&source_file);
+        let _ = std::fs::remove_dir(&folder);
+    }
+
+    #[test]
+    fn referenced_fx_visibility_and_blur_changes_invalidate_only_that_scene_cache() {
+        use anicraft_doc::references::{SceneFxOverride, SceneBlurOverride};
+        let folder = std::env::temp_dir().join(format!("anicraft-r175-sequence-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let source_file = folder.join("shot.anicraft");
+        let host_file = folder.join("host.anicraft");
+        let mut source = anicraft_doc::sample::demo();
+        let scene = source.scenes[0].name.clone();
+        let layer = source.timeline(0).layers[0].id;
+        source.timeline_mut(0).layer_mut(layer).unwrap().fx_stack.push(anicraft_doc::LayerFx {
+            instance_id: 13, package: "anicraft.builtin.tint".into(), enabled: true, parameters: Default::default(),
+        });
+        crate::format::save(&source, &source_file).unwrap();
+        let mut resolver = SequenceResolver::default();
+        let mut refs = References::default();
+        let (full, index) = resolver.referenced_scene(Some(&host_file), "shot.anicraft", "shots", &scene, &refs).unwrap();
+        assert!(full.timeline(index).layers[0].fx_stack[0].enabled);
+        assert!(full.timeline(index).layers[0].visible);
+        refs.scene_fx.push(SceneFxOverride { namespace: "shots".into(), scene: scene.clone(), layer: Some(layer), instance: Some(13), enabled: false });
+        refs.scene_visibility.push(SceneLayerVisibility { namespace: "shots".into(), scene: scene.clone(), layer, visible: false });
+        refs.scene_blur.push(SceneBlurOverride { namespace: "shots".into(), scene: scene.clone(), enabled: false });
+        let (off, index) = resolver.referenced_scene(Some(&host_file), "shot.anicraft", "shots", &scene, &refs).unwrap();
+        assert!(!off.timeline(index).layers[0].fx_stack[0].enabled);
+        assert!(!off.timeline(index).layers[0].visible);
+        let (other, index) = resolver.referenced_scene(Some(&host_file), "shot.anicraft", "other", &scene, &refs).unwrap();
+        assert!(other.timeline(index).layers[0].fx_stack[0].enabled);
+        assert!(other.timeline(index).layers[0].visible);
+        refs.scene_fx.clear();
+        refs.scene_visibility.clear();
+        let (restored, index) = resolver.referenced_scene(Some(&host_file), "shot.anicraft", "shots", &scene, &refs).unwrap();
+        assert!(restored.timeline(index).layers[0].fx_stack[0].enabled);
+        assert!(restored.timeline(index).layers[0].visible);
+        std::fs::remove_file(&source_file).unwrap();
         let _ = std::fs::remove_dir(&folder);
     }
 

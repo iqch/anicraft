@@ -159,10 +159,12 @@ pub fn render_frame_with_background(doc: &Document, frame: u32, scale: f32, back
 /// Render once and report whether any display list used by the frame exhausted
 /// its evaluation budget. Temporal samples contribute to the same flag.
 pub fn render_frame_with_background_noting(doc: &Document, frame: u32, scale: f32, background: Option<Rgba>) -> Result<(Pixmap, bool), RenderError> {
+    let composed = prepare_linked_scene_movieclips(doc, frame)?;
+    let doc = composed.as_ref().unwrap_or(doc);
     let (scene, local) = doc.locate(frame);
     let mut view = View::stage(doc, scale);
     view.background = background;
-    if doc.timeline(scene).layers.iter().any(|layer| layer.visible && layer.motion_blur.valid() && layer.motion_blur.enabled && layer.motion_blur.shutter > 0.0 && matches!(layer.kind, LayerKind::Normal | LayerKind::Armature | LayerKind::Folder)) {
+    if doc.timeline(scene).layers.iter().any(|layer| layer.visible && !layer.editor_only && layer.motion_blur.valid() && layer.motion_blur.enabled && layer.motion_blur.shutter > 0.0 && matches!(layer.kind, LayerKind::Normal | LayerKind::Armature | LayerKind::Folder)) {
         let left_out = std::sync::atomic::AtomicBool::new(false);
         let pixels = motion_blur::render_view_motion_blur_noting(doc, frame, &view, true, true, &left_out)?;
         return Ok((pixels, left_out.load(std::sync::atomic::Ordering::Relaxed)));
@@ -179,10 +181,191 @@ pub fn render_frame_with_background_noting(doc: &Document, frame: u32, scale: f3
 }
 
 
+// The source of a linked MovieClip is immutable while its host instance moves.
+// Cache the *finished, FX-composited* source pixels by source identity, source frame
+// and live USD generations, not by the host Document state or instance transform.
+// Keep the source Arc alive to prevent pointer reuse and bound decoded+PNG memory.
+#[cfg(not(target_arch = "wasm32"))]
+const LINKED_SCENE_CACHE_BYTES: usize = 192 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct LinkedSceneImage {
+    source: Arc<Document>,
+    scene: usize,
+    frame: u32,
+    overrides: Vec<(anicraft_doc::SymbolId, anicraft_doc::SymbolId, u64)>,
+    image: Arc<anicraft_doc::Bitmap>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn linked_scene_images() -> &'static Mutex<VecDeque<LinkedSceneImage>> {
+    static IMAGES: OnceLock<Mutex<VecDeque<LinkedSceneImage>>> = OnceLock::new();
+    IMAGES.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn linked_scene_cached(source: &Arc<Document>, scene: usize, frame: u32,
+    overrides: &[(anicraft_doc::SymbolId, anicraft_doc::SymbolId, u64)]) -> Option<Arc<anicraft_doc::Bitmap>> {
+    let mut cache = linked_scene_images().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let at = cache.iter().position(|entry| Arc::ptr_eq(&entry.source, source)
+        && entry.scene == scene && entry.frame == frame && entry.overrides == overrides)?;
+    let entry = cache.remove(at)?;
+    let image = Arc::clone(&entry.image);
+    cache.push_back(entry);
+    Some(image)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn remember_linked_scene(source: &Arc<Document>, scene: usize, frame: u32,
+    overrides: Vec<(anicraft_doc::SymbolId, anicraft_doc::SymbolId, u64)>, image: Arc<anicraft_doc::Bitmap>) -> Arc<anicraft_doc::Bitmap> {
+    let mut cache = linked_scene_images().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(at) = cache.iter().position(|entry| Arc::ptr_eq(&entry.source, source)
+        && entry.scene == scene && entry.frame == frame && entry.overrides == overrides) {
+        if let Some(entry) = cache.remove(at) {
+            let existing = Arc::clone(&entry.image);
+            cache.push_back(entry);
+            return existing;
+        }
+    }
+    cache.push_back(LinkedSceneImage { source: Arc::clone(source), scene, frame, overrides, image: Arc::clone(&image) });
+    let mut bytes: usize = cache.iter().map(|entry| entry.image.png.len().saturating_add(
+        entry.image.width as usize * entry.image.height as usize * 4)).sum();
+    while bytes > LINKED_SCENE_CACHE_BYTES && cache.len() > 1 {
+        if let Some(old) = cache.pop_front() {
+            bytes = bytes.saturating_sub(old.image.png.len().saturating_add(
+                old.image.width as usize * old.image.height as usize * 4));
+        }
+    }
+    image
+}
+
+/// Prepare one complete source-scene picture per placed scene MovieClip before
+/// the normal host DisplayList is evaluated. Flattening the foreign Timeline
+/// directly discards its layer FX and all Document-owned Native NURBS. A temporary
+/// bitmap symbol instead gives the host a correctly filtered, native-resolution
+/// scene while preserving its instance transform and layer stacking. The bitmap,
+/// like the resolved foreign scene itself, is never serialized.
+pub fn prepare_linked_scene_movieclips(doc: &Document, frame: u32) -> Result<Option<Document>, RenderError> {
+    if doc.resolved_scene_sources.is_empty() { return Ok(None); }
+    let (scene_index, local_frame) = doc.locate(frame);
+    let timeline = doc.timeline(scene_index);
+    let mut prepared: Option<Document> = None;
+    for (i, binding) in doc.resolved_scene_sources.iter().enumerate() {
+        let Some(original_scene) = binding.document.scenes.get(binding.scene) else { continue };
+        let mut playhead = None;
+        for layer in &timeline.layers {
+            if !layer.visible || layer.editor_only { continue; }
+            let Some(shown_at) = layer.displayed_frame(local_frame) else { continue };
+            let Some(key) = layer.keyframe_at(shown_at) else { continue };
+            for element in &key.elements {
+                if let anicraft_doc::ElementKind::Symbol { symbol, playback, .. } = &element.kind {
+                    if *symbol == binding.symbol {
+                        // MovieClip elapsed time is local to the instance exposure.
+                        let elapsed = local_frame.saturating_sub(key.start) as f32;
+                        playhead = playback.sample(elapsed, original_scene.frame_count());
+                        break;
+                    }
+                }
+            }
+            if playhead.is_some() { break; }
+        }
+        let Some(time) = playhead else { continue };
+        let source_frame = (time.floor() as u32).min(original_scene.frame_count().saturating_sub(1));
+        // The clip's imported Document is an immutable snapshot. Host-side USD
+        // camera controls and Hydra render results live in resolved_symbols, not
+        // in that snapshot. Resolve only the matching USD definitions into an
+        // ephemeral source copy so the clip's final pixels use the current image.
+        let mut live_source = None;
+        let mut latest: std::collections::BTreeMap<anicraft_doc::SymbolId, &anicraft_doc::Symbol> = std::collections::BTreeMap::new();
+        for &(foreign_id, host_id) in &binding.usd_symbols {
+            let Some(symbol) = doc.symbol(host_id).filter(|symbol| symbol.usd.is_some()) else { continue };
+            let generation = symbol.usd.as_ref().map_or(0, |usd| usd.cache_generation);
+            if latest.get(&foreign_id).is_none_or(|existing| existing.usd.as_ref().map_or(0, |usd| usd.cache_generation) < generation) {
+                latest.insert(foreign_id, symbol);
+            }
+        }
+        // The tuple includes the winning host definition: an instance position
+        // change cannot invalidate these pixels; an updated Hydra image does.
+        let overrides: Vec<_> = latest.iter().map(|(&foreign, symbol)|
+            (foreign, symbol.id, symbol.usd.as_ref().map_or(0, |usd| usd.cache_generation))).collect();
+        #[cfg(not(target_arch = "wasm32"))]
+        let hit = linked_scene_cached(&binding.document, binding.scene, source_frame, &overrides);
+        #[cfg(target_arch = "wasm32")]
+        let hit: Option<Arc<anicraft_doc::Bitmap>> = None;
+        if hit.is_none() { for (foreign_id, host_symbol) in latest {
+            let source = live_source.get_or_insert_with(|| binding.document.as_ref().clone());
+            let Some(original) = source.library.iter_mut().find(|symbol| symbol.id == foreign_id) else { continue };
+            let target = Arc::make_mut(original);
+            target.usd = host_symbol.usd.clone();
+            // usd.cache also changes the child rectangle's Bitmap fill and
+            // image-to-object matrix; its old paint cannot render new pixels.
+            if let (Some(host_layer), Some(target_layer)) = (host_symbol.timeline.layers.first(), target.timeline.layers.first_mut()) {
+                if let (Some(host_key), Some(target_key)) = (host_layer.keyframes.first(), Arc::make_mut(target_layer).keyframes.first_mut()) {
+                    if let (Some(host_element), Some(target_element)) = (host_key.elements.first(), Arc::make_mut(target_key).elements.first_mut()) {
+                        if let (anicraft_doc::ElementKind::Shape(host_shape), anicraft_doc::ElementKind::Shape(target_shape)) =
+                            (&host_element.kind, &mut Arc::make_mut(target_element).kind) {
+                            target_shape.fill = host_shape.fill.clone();
+                        }
+                    }
+                }
+            }
+        }
+        }
+        let bitmap_id = anicraft_doc::BitmapId(u64::MAX.saturating_sub(i as u64));
+        let shared = if let Some(cached) = hit { cached } else {
+            let source = live_source.as_ref().unwrap_or(binding.document.as_ref());
+            let source_scene = &source.scenes[binding.scene];
+            let source_view = View { transform: Affine::IDENTITY,
+                width: source.stage.width.max(1), height: source.stage.height.max(1), background: None };
+            let has_blur = source.timeline(binding.scene).layers.iter().any(|layer| layer.visible && !layer.editor_only && layer.motion_blur.enabled && layer.motion_blur.shutter > 0.0);
+            let picture = if has_blur {
+                motion_blur::render_view_motion_blur_with_filters(source, source.scene_start(binding.scene).saturating_add(source_frame), &source_view, true, true)?
+            } else {
+                let source_display = anicraft_doc::evaluate_scene_camera(source, binding.scene, source_frame);
+                let source_fx = active_layer_fx(source, binding.scene);
+                if source_fx.is_empty() { render(&source_display, &source_view)?.0 }
+                else { render_with_layer_fx(source, binding.scene,
+                    FxClock::new(source_frame as i32, 0.0), &source_display, &source_view, &source_fx)?.0 }
+            };
+            let Some(bitmap) = anicraft_doc::Bitmap::from_rgba(anicraft_doc::BitmapId(0),
+                format!("Referenced scene {}", source_scene.name), picture.width, picture.height, picture.to_rgba8())
+            else { return Err(RenderError::TooLarge(picture.width, picture.height)); };
+            let image = Arc::new(bitmap);
+            #[cfg(not(target_arch = "wasm32"))]
+            let image = remember_linked_scene(&binding.document, binding.scene, source_frame, overrides, image);
+            image
+        };
+        // The prepared host may have multiple linked scenes. Give each a local
+        // BitmapId but share the immutable encoded and decoded source bytes.
+        let mut bitmap = (*shared).clone();
+        bitmap.id = bitmap_id;
+        let host = prepared.get_or_insert_with(|| doc.clone());
+        host.resolved_bitmaps.push(std::sync::Arc::new(bitmap));
+        if let Some(symbol) = host.resolved_symbols.iter_mut().find(|symbol| symbol.id == binding.symbol) {
+            let mut layer = anicraft_doc::Layer::new(anicraft_doc::LayerId(u64::MAX.saturating_sub(10000 + i as u64)), "Composited referenced scene");
+            if let Some(key) = layer.keyframe_mut(0) {
+                key.duration = u32::MAX;
+                key.elements.push(std::sync::Arc::new(anicraft_doc::Element {
+                    id: anicraft_doc::ElementId(u64::MAX.saturating_sub(20000 + i as u64)),
+                    name: binding.document.scenes[binding.scene].name.clone(), transform: Affine::IDENTITY,
+                    color: anicraft_doc::ColorEffect::default(),
+                    kind: anicraft_doc::ElementKind::Shape(anicraft_doc::Shape {
+                        path: std::sync::Arc::new(anicraft_geom::Path::rect(0.0, 0.0, shared.width as f32, shared.height as f32)),
+                        fill: Some(anicraft_doc::Paint::Bitmap { bitmap: bitmap_id, repeat: false, matrix: Affine::IDENTITY }),
+                        stroke: None, fill_rule: anicraft_geom::FillRule::NonZero, merge: false, warp: None,
+                    }),
+                }));
+            }
+            std::sync::Arc::make_mut(symbol).timeline = anicraft_doc::Timeline { layers: vec![std::sync::Arc::new(layer)] };
+        }
+    }
+    Ok(prepared)
+}
+
 /// Whether an authored scene can enter the embedded compositor. This deliberately
 /// follows the same visible/enabled predicate as the Stage and CPU layer renderer.
 pub fn scene_uses_composecraft_fx(doc: &Document, scene: usize) -> bool {
-    doc.timeline(scene).layers.iter().any(|layer| layer.visible && layer.fx_stack.iter().any(|fx| fx.enabled && fx.package == anicraft_doc::COMPOSECRAFT_FX_PACKAGE))
+    doc.timeline(scene).layers.iter().any(|layer| layer.visible && !layer.editor_only && layer.fx_stack.iter().any(|fx| fx.enabled && fx.package == anicraft_doc::COMPOSECRAFT_FX_PACKAGE))
 }
 
 /// Movie export must not launch a Rayon frame fan-out around the separate ROI
@@ -201,7 +384,7 @@ fn active_layer_fx(doc: &Document, scene: usize) -> Vec<(LayerId, Vec<LayerFx>)>
     doc.timeline(scene)
         .layers
         .iter()
-        .filter(|layer| layer.visible && !layer.fx_stack.is_empty())
+        .filter(|layer| layer.visible && !layer.editor_only && !layer.fx_stack.is_empty())
         .map(|layer| (layer.id, layer.fx_stack.clone()))
         .collect()
 }
@@ -727,8 +910,14 @@ fn composecraft_convert_premul(pixel: Premul, transfer: fn(f32) -> f32) -> Premu
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn render_composecraft_fx(pm: &mut Pixmap, doc: Option<&Document>, view: Option<&View>, script: &Value, clock: FxClock, fields: Option<&Value>, fx_instance: Option<u64>) -> Result<(), String> {
-    let context = composecraft_context(clock, doc, fields)?;
+fn render_composecraft_fx(pm: &mut Pixmap, doc: Option<&Document>, view: Option<&View>, script: &Value, clock: FxClock, fields: Option<&Value>, fx_instance: Option<u64>, layer_hint: Option<LayerId>) -> Result<(), String> {
+    let target_layer = layer_hint.or_else(|| match (doc, fx_instance) {
+        (Some(document), Some(instance)) => document.scenes.iter().flat_map(|scene| scene.resolved_timeline.as_ref().unwrap_or(&scene.timeline).layers.iter()).find(|layer| {
+            layer.fx_stack.iter().any(|fx| fx.instance_id == instance && fx.package == anicraft_doc::COMPOSECRAFT_FX_PACKAGE)
+        }).map(|layer| layer.id),
+        _ => None,
+    });
+    let context = composecraft_context_in_layer(clock, doc, target_layer, fields)?;
     let stage = match (doc, view) {
         (Some(document), Some(render_view)) => composecraft_stage_bounds(pm, document, render_view)?.map(|(x0, y0, x1, y1, inverse)| (x0, y0, x1, y1, Some((inverse, document.stage.width as f32, document.stage.height as f32)))),
         _ => Some((0, 0, pm.width, pm.height, None)),
@@ -740,15 +929,10 @@ fn render_composecraft_fx(pm: &mut Pixmap, doc: Option<&Document>, view: Option<
     let input = composecraft_stage_input(pm, x0, y0, x1, y1, stage_mask, composecraft_runtime::srgb_premul_to_linear);
     // Source geometry is an immutable, typed frame snapshot; the FX graph never owns it.
     // Render with both channels when routes are enabled, otherwise preserve the old API.
-    let native_curves = match (doc, fx_instance) {
-        (Some(document), Some(instance)) => {
-            let target = document.timelines().flat_map(|timeline| timeline.layers.iter()).find(|layer| {
-                layer.fx_stack.iter().any(|fx| fx.instance_id == instance && fx.package == anicraft_doc::COMPOSECRAFT_FX_PACKAGE)
-            });
-            match target {
-                Some(layer) => document.fx_curve_files(layer.id, instance, (clock.scene_position + 1.0) as f32)?,
-                None => Vec::new(),
-            }
+    let native_curves = match (doc, fx_instance, target_layer) {
+        (Some(document), Some(instance), Some(layer)) => {
+            let empty = serde_json::json!({});
+            anicraft_doc::geometry_context::composecraft_curve_files(document, layer, instance, (clock.scene_position + 1.0) as f32, fields.unwrap_or(&empty))?
         }
         _ => Vec::new(),
     };
@@ -789,21 +973,29 @@ impl FxClock {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn composecraft_context(clock: FxClock, _doc: Option<&Document>, fields: Option<&Value>) -> Result<composecraft_runtime::ContextNode, String> {
+fn composecraft_context(clock: FxClock, doc: Option<&Document>, fields: Option<&Value>) -> Result<composecraft_runtime::ContextNode, String> {
+    composecraft_context_in_layer(clock, doc, None, fields)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn composecraft_context_in_layer(clock: FxClock, doc: Option<&Document>, layer: Option<anicraft_doc::LayerId>, fields: Option<&Value>) -> Result<composecraft_runtime::ContextNode, String> {
     let empty = serde_json::json!({});
     let fields = fields.unwrap_or(&empty);
     anicraft_doc::validate_composecraft_context(fields)?;
-    // Both Context coordinates use the one-based scene timeline.
+    let resolved = match (doc, layer) {
+        (Some(document), Some(id)) => anicraft_doc::geometry_context::resolve_composecraft_geometry_context_for_scene(document, document.locate(clock.render_frame.max(0) as u32).0, id, clock.scene_position.floor().max(0.0) as u32, fields)?,
+        _ => fields.clone(),
+    };
     let frame = (clock.scene_position.floor() as i32).saturating_add(1);
-    composecraft_runtime::ContextNode::from_json(frame, clock.scene_position + 1.0, fields)
+    composecraft_runtime::ContextNode::from_json(frame, clock.scene_position + 1.0, &resolved)
 }
 
 #[cfg(test)]
 pub(crate) fn apply_layer_fx_to_pixmap(pm: &mut Pixmap, doc: Option<&Document>, fx_stack: &[LayerFx], stage_to_pixel: f32, frame: i32) -> Result<(), RenderError> {
-    apply_layer_fx_to_pixmap_in_view(pm, doc, fx_stack, stage_to_pixel, FxClock::new(frame, f64::from(frame)), None)
+    apply_layer_fx_to_pixmap_in_view(pm, doc, fx_stack, stage_to_pixel, FxClock::new(frame, f64::from(frame)), None, None)
 }
 
-pub(crate) fn apply_layer_fx_to_pixmap_in_view(pm: &mut Pixmap, doc: Option<&Document>, fx_stack: &[LayerFx], stage_to_pixel: f32, clock: FxClock, view: Option<&View>) -> Result<(), RenderError> {
+pub(crate) fn apply_layer_fx_to_pixmap_in_view(pm: &mut Pixmap, doc: Option<&Document>, fx_stack: &[LayerFx], stage_to_pixel: f32, clock: FxClock, view: Option<&View>, source_layer: Option<LayerId>) -> Result<(), RenderError> {
     #[cfg(target_arch = "wasm32")]
     let _ = (clock.render_frame, clock.scene_position);
     let scale = if stage_to_pixel.is_finite() && stage_to_pixel > 0.0 { stage_to_pixel } else { 1.0 };
@@ -814,7 +1006,7 @@ pub(crate) fn apply_layer_fx_to_pixmap_in_view(pm: &mut Pixmap, doc: Option<&Doc
                 {
                     let context = format!("FX #{} frame={} input={}x{}", fx.instance_id, clock.render_frame, pm.width, pm.height);
                     let result = fx.parameters.get("script").ok_or_else(|| "missing composition script".to_owned())
-                        .and_then(|script| render_composecraft_fx(pm, doc, view, script, clock, fx.parameters.get(anicraft_doc::COMPOSECRAFT_CONTEXT_PARAM), Some(fx.instance_id)));
+                        .and_then(|script| render_composecraft_fx(pm, doc, view, script, clock, fx.parameters.get(anicraft_doc::COMPOSECRAFT_CONTEXT_PARAM), Some(fx.instance_id), source_layer));
                     if let Err(message) = result {
                         let message = format!("{context}: {message}");
                         report_composecraft_error(message.clone());
@@ -861,13 +1053,42 @@ pub(crate) fn apply_layer_fx_to_pixmap_in_view(pm: &mut Pixmap, doc: Option<&Doc
 /// Used by the CPU Stage and by GPU fallback; custom WGSL packages need the GPU path.
 /// The caller keeps preview bypass and onion/on-stage editing choices in control.
 pub fn render_stage_with_layer_fx(doc: &Document, frame: u32, display: &DisplayList, view: &View) -> Result<(Pixmap, RenderStats), RenderError> {
+    let prepared = prepare_linked_scene_movieclips(doc, frame)?;
+    let doc = prepared.as_ref().unwrap_or(doc);
+    let (scene, local) = doc.locate(frame);
+    let embedded_display;
+    let display = if prepared.is_some() {
+        embedded_display = anicraft_doc::evaluate_scene(doc, scene, local);
+        &embedded_display
+    } else { display };
+    render_prepared_stage_with_layer_fx(doc, frame, display, view)
+}
+
+/// Same final compositor as `render_stage_with_layer_fx`, for a Document
+/// whose linked sources were already prepared once for this render batch.
+/// The caller may rasterize independent tiles concurrently without repeatedly
+/// preparing or re-encoding the referenced source scene.
+pub fn render_prepared_stage_with_layer_fx(doc: &Document, frame: u32, display: &DisplayList, view: &View) -> Result<(Pixmap, RenderStats), RenderError> {
     let (scene, local) = doc.locate(frame);
     let fx_layers = active_layer_fx(doc, scene);
     if fx_layers.is_empty() {
+        // Independent, flat layers can recycle their already-rendered tile
+        // surfaces even without any FX. Keep the original ordered rasterizer
+        // for symbol groups, masks and very large full-resolution views, where
+        // partitioning a single display list would either alter semantics or
+        // allocate too much intermediate memory.
+        let layers = &doc.timeline(scene).layers;
+        let independent = layers.iter().filter(|layer| layer.visible
+            && matches!(layer.kind, LayerKind::Normal | LayerKind::Armature)).count() > 1;
+        let flat = layers.iter().all(|layer| layer.parent.is_none() && layer.kind != LayerKind::Folder);
+        let no_cross_layer_groups = display.groups.is_empty() && display.clip_parents.is_empty()
+            && display.items.iter().all(|item| item.clip.is_none() && item.masks.is_none());
+        if independent && flat && no_cross_layer_groups
+            && u64::from(view.width) * u64::from(view.height) <= 2_500_000 {
+            return render_layer_fx_composite(doc, scene, FxClock::new(frame as i32, f64::from(local)), display, view, &[]);
+        }
         render(display, view)
-    } else {
-        render_with_layer_fx(doc, scene, FxClock::new(frame as i32, f64::from(local)), display, view, &fx_layers)
-    }
+    } else { render_with_layer_fx(doc, scene, FxClock::new(frame as i32, f64::from(local)), display, view, &fx_layers) }
 }
 
 /// Walk through mask parents to the nearest folder. The folder is a compositing
@@ -884,6 +1105,111 @@ pub(crate) fn parent_folder(timeline: &anicraft_doc::Timeline, mut parent: Optio
 
 /// Render a folder's children into a single transparent surface before applying
 /// folder FX. Effects on each child execute first and keep their authored order.
+// A layer's isolated pixels depend on the *evaluated items in that layer*, its
+// own enabled effects and the view, not on a global host state ID. A change in
+// another layer must therefore not discard this surface. Masks are included in
+// the layer display list; changes to a mask invalidate every affected layer.
+// Dynamic/external FX are deliberately not cached: they can read other layers
+// or external files without changing the isolated layer's display list.
+#[cfg(not(target_arch = "wasm32"))]
+const LAYER_SURFACE_CACHE_BYTES: usize = 160 * 1024 * 1024;
+
+#[cfg(not(target_arch = "wasm32"))]
+struct LayerSurface {
+    display: DisplayList,
+    view: View,
+    fx: Vec<LayerFx>,
+    frame: i32,
+    position: f64,
+    pixels: Arc<Pixmap>,
+    stats: RenderStats,
+}
+
+fn same_layer_artwork(a: &DisplayList, b: &DisplayList) -> bool {
+    if a.items.len() != b.items.len() || a.clip_parents != b.clip_parents
+        || a.clip_modes != b.clip_modes || a.groups != b.groups || a.links != b.links
+        || a.left_out != b.left_out { return false; }
+    a.items.iter().zip(&b.items).all(|(x, y)| {
+        let same_image = match (&x.image, &y.image) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        let same_warp = match (&x.warp, &y.warp) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        (Arc::ptr_eq(&x.path, &y.path) || x.path == y.path)
+            && x.transform == y.transform && x.fill == y.fill && x.stroke == y.stroke
+            && x.fill_rule == y.fill_rule && x.color == y.color
+            && x.layer == y.layer && x.element == y.element && x.outline == y.outline
+            && x.clip == y.clip && x.masks == y.masks && x.guide == y.guide
+            && x.group == y.group && x.smooth == y.smooth && same_image && same_warp
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn layer_surface_cache() -> &'static Mutex<VecDeque<LayerSurface>> {
+    static SURFACES: OnceLock<Mutex<VecDeque<LayerSurface>>> = OnceLock::new();
+    SURFACES.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+// Only built-in effects without document-dependent texture lookups are safe to
+// treat as pure functions of this layer and its clock. Other FX still benefit
+// from the source-scene cache, but remain live for external dependencies.
+fn isolated_fx_cacheable(fx: &[LayerFx]) -> bool {
+    fx.iter().filter(|effect| effect.enabled).all(|effect| {
+        effect.package.starts_with("anicraft.builtin.")
+            && effect.package != "anicraft.builtin.environment_mapping"
+    })
+}
+
+fn render_independent_layer(doc: &Document, layer: LayerId, display: &DisplayList, view: &View,
+    fx: &[LayerFx], clock: FxClock) -> Result<Option<(Arc<Pixmap>, RenderStats)>, RenderError> {
+    let subset = select_layer_with_masks(display.clone(), layer);
+    // A ComposeCraft graph can generate a raster from context/geometry even
+    // when its owning layer has no artwork. Do not skip its FX evaluation.
+    if subset.items.is_empty() && !fx.iter().any(|effect| effect.enabled && effect.package == anicraft_doc::COMPOSECRAFT_FX_PACKAGE) { return Ok(None); }
+    #[cfg(not(target_arch = "wasm32"))]
+    let cacheable = isolated_fx_cacheable(fx);
+    #[cfg(not(target_arch = "wasm32"))]
+    if cacheable {
+        let mut cache = layer_surface_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(at) = cache.iter().position(|entry| entry.view.width == view.width
+            && entry.view.height == view.height && entry.view.transform == view.transform
+            && entry.view.background == view.background && entry.fx == fx
+            && (fx.is_empty() || (entry.frame == clock.render_frame && entry.position == clock.scene_position))
+            && same_layer_artwork(&entry.display, &subset)) {
+            if let Some(entry) = cache.remove(at) {
+                let result = (Arc::clone(&entry.pixels), entry.stats);
+                cache.push_back(entry);
+                return Ok(Some(result));
+            }
+        }
+    }
+    let (mut pixels, stats) = render(&subset, view)?;
+    if !fx.is_empty() {
+        apply_layer_fx_to_pixmap_in_view(&mut pixels, Some(doc), fx, view.transform.mean_scale(), clock, Some(view), Some(layer))?;
+    }
+    let pixels = Arc::new(pixels);
+    #[cfg(not(target_arch = "wasm32"))]
+    if cacheable {
+        let mut cache = layer_surface_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.push_back(LayerSurface { display: subset, view: *view, fx: fx.to_vec(),
+            frame: clock.render_frame, position: clock.scene_position,
+            pixels: Arc::clone(&pixels), stats });
+        let mut bytes: usize = cache.iter().map(|entry|
+            entry.pixels.data.len().saturating_mul(std::mem::size_of::<[f32; 4]>())).sum();
+        while bytes > LAYER_SURFACE_CACHE_BYTES && cache.len() > 1 {
+            if let Some(old) = cache.pop_front() {
+                bytes = bytes.saturating_sub(old.pixels.data.len().saturating_mul(std::mem::size_of::<[f32; 4]>()));
+            }
+        }
+    }
+    Ok(Some((pixels, stats)))
+}
+
 fn render_layer_fx_composite(doc: &Document, scene: usize, clock: FxClock, display: &DisplayList, view: &View, fx_layers: &[(LayerId, Vec<LayerFx>)]) -> Result<(Pixmap, RenderStats), RenderError> {
     let mut out = Pixmap::new(view.width, view.height)?;
     if let Some(bg) = view.background { out.fill(bg); }
@@ -893,36 +1219,52 @@ fn render_layer_fx_composite(doc: &Document, scene: usize, clock: FxClock, displ
     let mut folders: std::collections::HashMap<LayerId, Pixmap> = std::collections::HashMap::new();
     let mut transparent = *view;
     transparent.background = None;
-    for (i, layer) in timeline.layers.iter().enumerate().rev() {
-        if !layer.visible || timeline.hidden_by_folder(i) { continue; }
-        let group = if layer.kind == LayerKind::Folder {
-            let Some(mut surface) = folders.remove(&layer.id) else { continue; };
-            if let Some(fx) = layer_map.get(&layer.id) {
-                apply_layer_fx_to_pixmap_in_view(&mut surface, Some(doc), fx, view.transform.mean_scale(), clock, Some(view))?;
+    let ordered: Vec<_> = timeline.layers.iter().enumerate().rev().collect();
+    // Bound concurrent full-resolution surfaces. Their preparation can run on
+    // separate Rayon workers; the completed surfaces are still blended strictly
+    // bottom-to-top. A custom/ComposeCraft FX executes serially, since its plugin
+    // may have external state and already uses an internal parallel ROI pool.
+    let surface_bytes = view.width as usize * view.height as usize * std::mem::size_of::<[f32; 4]>();
+    let parallel = (128 * 1024 * 1024usize / surface_bytes.max(1)).clamp(1, 4);
+    for chunk in ordered.chunks(parallel) {
+        let prepare = |&(i, layer): &(usize, &Arc<anicraft_doc::Layer>)| {
+            if !layer.visible || timeline.hidden_by_folder(i)
+                || !matches!(layer.kind, LayerKind::Normal | LayerKind::Armature) {
+                return Ok(None);
             }
-            surface
-        } else if matches!(layer.kind, LayerKind::Normal | LayerKind::Armature) {
-            let subset = select_layer_with_masks(display.clone(), layer.id);
-            if subset.items.is_empty() { continue; }
-            let (mut surface, st) = render(&subset, &transparent)?;
-            if let Some(fx) = layer_map.get(&layer.id) {
-                apply_layer_fx_to_pixmap_in_view(&mut surface, Some(doc), fx, view.transform.mean_scale(), clock, Some(view))?;
-            }
-            stats.items += st.items;
-            stats.drawn += st.drawn;
-            stats.culled += st.culled;
-            stats.edges += st.edges;
-            stats.pixels_touched += st.pixels_touched;
-            surface
-        } else {
-            continue;
+            render_independent_layer(doc, layer.id, display, &transparent,
+                layer_map.get(&layer.id).map_or(&[], |fx| fx.as_slice()), clock)
         };
-        let into = parent_folder(timeline, layer.parent);
-        if let Some(folder_id) = into {
-            if !folders.contains_key(&folder_id) { folders.insert(folder_id, Pixmap::new(view.width, view.height)?); }
-            if let Some(dst) = folders.get_mut(&folder_id) { composite_over(&mut dst.data, &group.data); }
+        let parallel_safe = chunk.iter().all(|(_, layer)|
+            layer_map.get(&layer.id).is_none_or(|fx| isolated_fx_cacheable(fx)));
+        let prepared: Vec<_> = if parallel_safe && parallel > 1 {
+            chunk.par_iter().map(prepare).collect()
         } else {
-            composite_over(&mut out.data, &group.data);
+            chunk.iter().map(prepare).collect()
+        };
+        for ((i, layer), ready) in chunk.iter().zip(prepared) {
+            if !layer.visible || timeline.hidden_by_folder(*i) { continue; }
+            let group = if layer.kind == LayerKind::Folder {
+                let Some(mut surface) = folders.remove(&layer.id) else { continue; };
+                if let Some(fx) = layer_map.get(&layer.id) {
+                    apply_layer_fx_to_pixmap_in_view(&mut surface, Some(doc), fx, view.transform.mean_scale(), clock, Some(view), Some(layer.id))?;
+                }
+                Arc::new(surface)
+            } else if matches!(layer.kind, LayerKind::Normal | LayerKind::Armature) {
+                let Some((surface, st)) = ready? else { continue; };
+                stats.items += st.items;
+                stats.drawn += st.drawn;
+                stats.culled += st.culled;
+                stats.edges += st.edges;
+                stats.pixels_touched += st.pixels_touched;
+                surface
+            } else { continue; };
+            if let Some(folder_id) = parent_folder(timeline, layer.parent) {
+                if !folders.contains_key(&folder_id) { folders.insert(folder_id, Pixmap::new(view.width, view.height)?); }
+                if let Some(dst) = folders.get_mut(&folder_id) { composite_over(&mut dst.data, &group.data); }
+            } else {
+                composite_over(&mut out.data, &group.data);
+            }
         }
     }
     Ok((out, stats))
@@ -1887,6 +2229,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn editor_only_effector_layer_never_enters_export_fx_or_motion_blur() {
+        use anicraft_doc::{ColorEffect, Element, ElementId, ElementKind, Layer, Shape};
+        use std::sync::Arc;
+        let mut doc = Document::default();
+        doc.stage.width = 32;
+        doc.stage.height = 32;
+        let base = render_frame(&doc, 0, 1.0).expect("render blank document");
+        let mut eff = Layer::new(LayerId(912), "Effectors");
+        eff.editor_only = true;
+        eff.motion_blur.enabled = true;
+        eff.motion_blur.shutter = 2.0;
+        eff.fx_stack.push(LayerFx {
+            instance_id: 1, package: anicraft_doc::COMPOSECRAFT_FX_PACKAGE.into(),
+            enabled: true, parameters: Default::default(),
+        });
+        eff.keyframe_mut(0).expect("first keyframe").elements.push(Arc::new(Element {
+            id: ElementId(913), name: "editor cross".into(),
+            transform: Affine::IDENTITY, color: ColorEffect::default(),
+            kind: ElementKind::Shape(Shape::filled(
+                anicraft_geom::Path::rect(0.0, 0.0, 31.0, 31.0),
+                Paint::Solid(Rgba::new(1.0, 0.0, 0.0, 1.0)),
+            )),
+        }));
+        doc.timeline_mut(0).layers.insert(0, Arc::new(eff));
+        assert!(!scene_uses_composecraft_fx(&doc, 0));
+        assert!(active_layer_fx(&doc, 0).is_empty());
+        let exported = render_frame(&doc, 0, 1.0).expect("editor-only invalid FX must not run");
+        assert_eq!(exported.to_rgba8(), base.to_rgba8(), "even a fully opaque editor-only layer must never affect exported pixels");
+    }
+
+    #[test]
     fn environment_sdf_keeps_a_straight_diagonal_planar() {
         let (w, h) = (48usize, 48usize);
         let mut pixels = vec![[0.0f32; 4]; w * h];
@@ -2529,7 +2902,7 @@ mod layer_fx_cpu_tests {
         let fx = LayerFx { instance_id: 992, package: anicraft_doc::COMPOSECRAFT_FX_PACKAGE.into(), enabled: true, parameters: BTreeMap::from([("script".into(), script)]) };
         let mut image = Pixmap { width: 4, height: 2, data: vec![[0.2, 0.3, 0.4, 1.0]; 8] };
         let view = View { transform: Affine::translate(1.0, 0.0), width: 4, height: 2, background: None };
-        apply_layer_fx_to_pixmap_in_view(&mut image, Some(&doc), &[fx], 1.0, FxClock::new(1, 1.0), Some(&view)).unwrap();
+        apply_layer_fx_to_pixmap_in_view(&mut image, Some(&doc), &[fx], 1.0, FxClock::new(1, 1.0), Some(&view), None).unwrap();
         assert_eq!(image.data[0], [0.2, 0.3, 0.4, 1.0]);
         assert_eq!(image.data[3], [0.2, 0.3, 0.4, 1.0]);
         let middle = image.data[1];
@@ -2728,4 +3101,249 @@ mod layer_fx_cpu_tests {
             }
         }
     }
+}
+
+#[cfg(test)]
+mod linked_scene_movieclip_tests {
+    use super::*;
+    use anicraft_doc::{BlendMode, ColorEffect, Element, ElementId, ElementKind, LoopMode,
+        MovieClipTiming, ResolvedSceneSource, Shape, Symbol, SymbolId, SymbolKind};
+    use anicraft_geom::{Affine, Path};
+    use std::sync::Arc;
+
+    #[test]
+    fn linked_movieclip_uses_live_host_hydra_pixels_not_stale_source_snapshot() {
+        use anicraft_doc::{Bitmap, BitmapId, Layer, LayerId, UsdHydra};
+        let foreign_id = SymbolId(201);
+        let virtual_id = SymbolId(202);
+        let clip_id = SymbolId(777);
+        let mut source = Document::default();
+        source.stage.width = 32;
+        source.stage.height = 24;
+        let mut symbol_layer = Layer::new(LayerId(301), "USD image");
+        let original_image = Bitmap::from_rgba(BitmapId(401), "old USD", 32, 24, vec![0, 0, 255, 255].repeat(32 * 24)).unwrap();
+        symbol_layer.keyframe_mut(0).unwrap().elements.push(Arc::new(Element {
+            id: ElementId(302), name: String::new(), transform: Affine::IDENTITY,
+            color: ColorEffect::default(), kind: ElementKind::Shape(Shape::filled(
+                Path::rect(4.0, 4.0, 20.0, 12.0), Paint::Bitmap {
+                    bitmap: original_image.id, repeat: false, matrix: Affine::IDENTITY,
+                })),
+        }));
+        let original = Symbol {
+            id: foreign_id, name: "USD tree".into(), kind: SymbolKind::Graphic,
+            linkage: None, scale_grid: None, scale_grid_kept: None,
+            timeline: anicraft_doc::Timeline { layers: vec![Arc::new(symbol_layer)] },
+            usd: Some(UsdHydra { spec: Default::default(), cached_signature: None,
+                embedded_image: Some(original_image), cache_generation: 1, view_keys: Vec::new() }),
+        };
+        source.library.push(Arc::new(original.clone()));
+        let scene_layer = Arc::make_mut(&mut Arc::make_mut(&mut source.scenes[0]).timeline.layers[0]);
+        scene_layer.keyframe_mut(0).unwrap().elements.push(Arc::new(Element {
+            id: ElementId(303), name: String::new(), transform: Affine::IDENTITY,
+            color: ColorEffect::default(), kind: ElementKind::Symbol {
+                symbol: foreign_id, loop_mode: LoopMode::Loop, first_frame: 0,
+                playback: MovieClipTiming::default(), blend: BlendMode::Normal,
+                filters: Vec::new(), events: Vec::new(), pivot: None,
+            },
+        }));
+        let mut host = Document::default();
+        host.stage.width = 32;
+        host.stage.height = 24;
+        let instance = Element { id: ElementId(778), name: "clip".into(),
+            transform: Affine::IDENTITY, color: ColorEffect::default(),
+            kind: ElementKind::Symbol { symbol: clip_id, loop_mode: LoopMode::Loop,
+                first_frame: 0, playback: MovieClipTiming::default(), blend: BlendMode::Normal,
+                filters: Vec::new(), events: Vec::new(), pivot: None },
+        };
+        Arc::make_mut(&mut Arc::make_mut(&mut host.scenes[0]).timeline.layers[0])
+            .keyframe_mut(0).unwrap().elements.push(Arc::new(instance));
+        host.resolved_symbols.push(Arc::new(Symbol { id: clip_id, name: "linked scene".into(),
+            kind: SymbolKind::MovieClip, linkage: None, scale_grid: None, scale_grid_kept: None,
+            timeline: source.timeline(0).clone(), usd: None }));
+        let mut current = original;
+        current.id = virtual_id;
+        let updated_image = Bitmap::from_rgba(BitmapId(402), "new USD", 32, 24,
+            vec![255, 0, 0, 255].repeat(32 * 24)).unwrap();
+        current.usd.as_mut().unwrap().embedded_image = Some(updated_image.clone());
+        current.usd.as_mut().unwrap().cache_generation += 1;
+        let layer = Arc::make_mut(&mut current.timeline.layers[0]);
+        let key = Arc::make_mut(&mut layer.keyframes[0]);
+        let ElementKind::Shape(shape) = &mut Arc::make_mut(&mut key.elements[0]).kind else { panic!("missing Hydra image rectangle") };
+        shape.fill = Some(Paint::Bitmap { bitmap: updated_image.id, repeat: false, matrix: Affine::IDENTITY });
+        host.resolved_symbols.push(Arc::new(current.clone()));
+        host.resolved_scene_sources.push(ResolvedSceneSource { symbol: clip_id,
+            document: Arc::new(source), scene: 0, usd_symbols: vec![(foreign_id, virtual_id)] });
+        let at = (8 * 32 + 8) * 4;
+        let pix = render_frame_with_background(&host, 0, 1.0, None).unwrap();
+        assert_eq!(&pix.to_rgba8()[at..at + 4], &[255, 0, 0, 255],
+            "the linked scene must draw the host's updated Hydra image");
+        // A linked Library proxy is another host-side copy of the same foreign
+        // definition. Whichever copy was rendered most recently must win.
+        let proxy_id = SymbolId(203);
+        let mut proxy = current;
+        proxy.id = proxy_id;
+        let newer = Bitmap::from_rgba(BitmapId(403), "proxy render", 32, 24,
+            vec![0, 255, 0, 255].repeat(32 * 24)).unwrap();
+        proxy.usd.as_mut().unwrap().embedded_image = Some(newer.clone());
+        proxy.usd.as_mut().unwrap().cache_generation += 1;
+        let layer = Arc::make_mut(&mut proxy.timeline.layers[0]);
+        let key = Arc::make_mut(&mut layer.keyframes[0]);
+        let ElementKind::Shape(shape) = &mut Arc::make_mut(&mut key.elements[0]).kind else { panic!("missing proxy image rectangle") };
+        shape.fill = Some(Paint::Bitmap { bitmap: newer.id, repeat: false, matrix: Affine::IDENTITY });
+        host.resolved_symbols.push(Arc::new(proxy));
+        host.resolved_scene_sources[0].usd_symbols.push((foreign_id, proxy_id));
+        let pix = render_frame_with_background(&host, 0, 1.0, None).unwrap();
+        assert_eq!(&pix.to_rgba8()[at..at + 4], &[0, 255, 0, 255],
+            "the newer linked USD proxy image must take precedence");
+        let old = host.resolved_scene_sources[0].document.library[0].usd.as_ref()
+            .unwrap().embedded_image.as_ref().unwrap().pixels().unwrap();
+        assert_eq!(&old.rgba[at..at + 4], &[0, 0, 255, 255],
+            "the foreign document snapshot is never modified");
+    }
+
+    #[test]
+    fn linked_movieclip_prepares_a_bitmap_of_the_actual_source_document() {
+        let mut source = Document::default();
+        source.stage.width = 32;
+        source.stage.height = 24;
+        let source_layer = Arc::make_mut(&mut source.scenes[0]);
+        let layer = Arc::make_mut(&mut source_layer.timeline.layers[0]);
+        layer.keyframe_mut(0).unwrap().elements.push(Arc::new(Element {
+            id: ElementId(33), name: "red-shape".into(), transform: Affine::IDENTITY,
+            color: ColorEffect::default(), kind: ElementKind::Shape(Shape::filled(
+                Path::rect(4.0, 4.0, 20.0, 12.0), Paint::Solid(Rgba::new(1.0, 0.0, 0.0, 1.0)))),
+        }));
+        let id = SymbolId(777);
+        let mut host = Document::default();
+        host.stage.width = 32;
+        host.stage.height = 24;
+        let instance = Element { id: ElementId(778), name: "linked".into(),
+            transform: Affine::IDENTITY, color: ColorEffect::default(),
+            kind: ElementKind::Symbol { symbol:id, loop_mode:LoopMode::Loop,
+                first_frame:0, playback:MovieClipTiming::default(), blend:BlendMode::Normal,
+                filters:Vec::new(), events:Vec::new(), pivot:None },
+        };
+        Arc::make_mut(&mut Arc::make_mut(&mut host.scenes[0]).timeline.layers[0])
+            .keyframe_mut(0).unwrap().elements.push(Arc::new(instance));
+        host.resolved_symbols.push(Arc::new(Symbol {id, name:"linked".into(),
+            kind:SymbolKind::MovieClip, linkage:None, scale_grid:None,
+            scale_grid_kept:None, timeline:source.timeline(0).clone(), usd:None}));
+        host.resolved_scene_sources.push(ResolvedSceneSource {
+            symbol:id, document:Arc::new(source), scene:0, usd_symbols: Vec::new(),
+        });
+        let prepared = prepare_linked_scene_movieclips(&host,0).unwrap().unwrap();
+        assert_eq!(prepared.resolved_bitmaps.len(), 1);
+        assert_eq!(prepared.resolved_bitmaps[0].width, 32);
+        let pix = render_frame_with_background(&host, 0, 1.0, None).unwrap();
+        let rgba = pix.to_rgba8();
+        let at = (8 * 32 + 8) * 4;
+        assert_eq!(&rgba[at..at+4], &[255, 0, 0, 255]);
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn linked_scene_source_pixels_survive_unrelated_host_transform() {
+        let mut source = Document::default();
+        source.stage.width = 16;
+        source.stage.height = 16;
+        let clip = SymbolId(88);
+        let instance = Element { id: ElementId(89), name: "instance".into(),
+            transform: Affine::IDENTITY, color: ColorEffect::default(),
+            kind: ElementKind::Symbol { symbol: clip, loop_mode: LoopMode::Loop,
+                first_frame: 0, playback: MovieClipTiming::default(), blend: BlendMode::Normal,
+                filters: Vec::new(), events: Vec::new(), pivot: None } };
+        let source_layer = Arc::make_mut(&mut Arc::make_mut(&mut source.scenes[0]).timeline.layers[0]);
+        source_layer.keyframe_mut(0).unwrap().elements.push(Arc::new(Element {
+            id: ElementId(45), name: "source fill".into(), transform: Affine::IDENTITY,
+            color: ColorEffect::default(), kind: ElementKind::Shape(Shape::filled(
+                Path::rect(0.0, 0.0, 16.0, 16.0), Paint::Solid(Rgba::new(0.0, 1.0, 0.0, 1.0)))) }));
+        let mut host = Document::default();
+        Arc::make_mut(&mut Arc::make_mut(&mut host.scenes[0]).timeline.layers[0])
+            .keyframe_mut(0).unwrap().elements.push(Arc::new(instance));
+        host.resolved_symbols.push(Arc::new(Symbol { id: clip, name: "linked".into(),
+            kind: SymbolKind::MovieClip, linkage: None, scale_grid: None, scale_grid_kept: None,
+            timeline: source.timeline(0).clone(), usd: None }));
+        host.resolved_scene_sources.push(ResolvedSceneSource {
+            symbol: clip, document: Arc::new(source), scene: 0, usd_symbols: Vec::new() });
+        let first = prepare_linked_scene_movieclips(&host, 0).unwrap().unwrap();
+        let before = &first.resolved_bitmaps[0];
+        let key = &mut Arc::make_mut(&mut Arc::make_mut(&mut host.scenes[0]).timeline.layers[0]).keyframes[0];
+        let previous = (**key.elements.first().unwrap()).clone();
+        Arc::make_mut(key).elements[0] = Arc::new(Element {
+            transform: Affine::translate(4.0, 6.0), ..previous });
+        let moved = prepare_linked_scene_movieclips(&host, 0).unwrap().unwrap();
+        assert!(Arc::ptr_eq(&before.png, &moved.resolved_bitmaps[0].png),
+            "changing the instance affine must reuse the source frame PNG and FX");
+    }
+
+    #[test]
+    fn flat_parallel_layer_blend_preserves_ordered_raster_pixels() {
+        let mut doc = Document::default();
+        doc.stage.width = 32;
+        doc.stage.height = 32;
+        Arc::make_mut(&mut Arc::make_mut(&mut doc.scenes[0]).timeline.layers[0])
+            .keyframe_mut(0).unwrap().elements.push(Arc::new(Element {
+                id: ElementId(66), name: "background".into(), transform: Affine::IDENTITY,
+                color: ColorEffect::default(), kind: ElementKind::Shape(Shape::filled(
+                    Path::rect(3.0, 3.0, 22.0, 22.0), Paint::Solid(Rgba::new(0.0, 0.8, 0.0, 0.8)))) }));
+        let mut upper = anicraft_doc::Layer::new(LayerId(99), "top");
+        upper.keyframe_mut(0).unwrap().elements.push(Arc::new(Element {
+            id: ElementId(67), name: "foreground".into(), transform: Affine::IDENTITY,
+            color: ColorEffect::default(), kind: ElementKind::Shape(Shape::filled(
+                Path::rect(9.0, 9.0, 18.0, 17.0), Paint::Solid(Rgba::new(0.8, 0.0, 0.0, 0.5)))) }));
+        Arc::make_mut(&mut doc.scenes[0]).timeline.layers.insert(0, Arc::new(upper));
+        let list = anicraft_doc::evaluate_scene(&doc, 0, 0);
+        let view = View::stage(&doc, 1.0);
+        let expected = render(&list, &view).unwrap().0;
+        let layered = render_prepared_stage_with_layer_fx(&doc, 0, &list, &view).unwrap().0;
+        assert_eq!(layered.to_rgba8(), expected.to_rgba8(),
+            "parallel surface preparation must preserve deterministic paint order and alpha");
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn empty_layer_still_evaluates_its_composecraft_generator() {
+        let mut doc = Document::default();
+        doc.stage.width = 8;
+        doc.stage.height = 4;
+        let id = doc.timeline(0).layers[0].id;
+        let script = composecraft_runtime::template(8, 4).unwrap();
+        let fx = LayerFx {
+            instance_id: 44, package: anicraft_doc::COMPOSECRAFT_FX_PACKAGE.into(), enabled: true,
+            parameters: std::collections::BTreeMap::from([("script".to_owned(), script)]),
+        };
+        let display = anicraft_doc::evaluate_scene(&doc, 0, 0);
+        let view = View { transform: Affine::IDENTITY, width: 8, height: 4, background: None };
+        let result = render_independent_layer(&doc, id, &display, &view, &[fx], FxClock::new(0, 0.0)).unwrap();
+        assert!(result.is_some(), "a generator on an empty layer must still be evaluated");
+        assert!(result.unwrap().0.data.iter().all(|rgba| rgba[3] == 0.0));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn identical_layer_pixels_are_reused_across_other_layer_changes() {
+        let mut doc = Document::default();
+        doc.stage.width = 16;
+        doc.stage.height = 16;
+        let id = doc.timeline(0).layers[0].id;
+        Arc::make_mut(&mut Arc::make_mut(&mut doc.scenes[0]).timeline.layers[0])
+            .keyframe_mut(0).unwrap().elements.push(Arc::new(Element {
+                id: ElementId(40), name: "static".into(), transform: Affine::IDENTITY,
+                color: ColorEffect::default(), kind: ElementKind::Shape(Shape::filled(
+                    Path::rect(0.0, 0.0, 10.0, 10.0), Paint::Solid(Rgba::new(1.0, 0.0, 0.0, 1.0)))) }));
+        let view = View { transform: Affine::IDENTITY, width: 16, height: 16, background: None };
+        let list = anicraft_doc::evaluate_scene(&doc, 0, 0);
+        let first = render_independent_layer(&doc, id, &list, &view, &[], FxClock::new(0, 0.0)).unwrap().unwrap().0;
+        // A new unrelated element on a different layer is not part of the
+        // original layer's evaluated display list or its dependencies.
+        let mut other = anicraft_doc::Layer::new(anicraft_doc::LayerId(99), "changed layer");
+        other.keyframe_mut(0).unwrap().elements.push(Arc::new(Element {
+            id: ElementId(98), name: "other".into(), transform: Affine::IDENTITY,
+            color: ColorEffect::default(), kind: ElementKind::Shape(Shape::filled(
+                Path::rect(12.0, 12.0, 3.0, 3.0), Paint::Solid(Rgba::new(0.0, 0.0, 1.0, 1.0)))) }));
+        Arc::make_mut(&mut doc.scenes[0]).timeline.layers.push(Arc::new(other));
+        let updated_list = anicraft_doc::evaluate_scene(&doc, 0, 0);
+        let second = render_independent_layer(&doc, id, &updated_list, &view, &[], FxClock::new(0, 0.0)).unwrap().unwrap().0;
+        assert!(Arc::ptr_eq(&first, &second), "untouched isolated layer pixels must stay cached");
+    }
+
 }

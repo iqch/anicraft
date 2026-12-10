@@ -1,3 +1,5 @@
+> **Historical integration log:** AC-FX-R01–R16 instructions in this page refer to earlier ComposeCraft application releases and a former sibling path checkout. **They are not current R173 build prerequisites.** Current native packages are downloaded from `iqch/craft-compositor/main` and resolved via AniCraft `Cargo.lock`. For current dependency instructions see [current compositor policy](../iqch/current-compositor-dependency.md). External ComposeCraft is optional for editing graphs.
+
 # ComposeCraft composition as an AniCraft layer / folder FX (AC-FX-R09)
 
 ## Concept
@@ -17,23 +19,11 @@ References to other AniCraft layers are not automatically provided as inputs.
 The embedded engine overrides the working canvas and frame on each call;
 there is no implicit color-space conversion.
 
-## Native development / build
+## Native development / build (current R173 source)
 
-Check out **two separate repositories as siblings**:
+The **native runtime** is built from GitHub `https://github.com/iqch/craft-compositor`, branch `main`, through the three direct workspace dependencies `composecraft-runtime`, `composition-core` and `composition-engine`. There is no requirement to clone ComposeCraft beside AniCraft or to install a numbered editor release. To obtain the latest available GitHub commit, refresh `Cargo.lock` **before** building; see [current dependency policy](../iqch/current-compositor-dependency.md). `cargo build --locked` alone will not advance the lockfile.
 
-```
-C:\Users\papoi\Documents\GitHub\composecraft
-C:\Users\papoi\Documents\GitHub\anicraft
-```
-
-AniCraft `Cargo.toml` and `crates/render/Cargo.toml` refer to
-`../composecraft/crates/composecraft-runtime` (adjust the two `path` dependencies
-if using a different folder layout). ComposeCraft R12.29 must be applied alongside AniCraft AC-FX-R09;
-the native crate is shared via the sibling source checkout. The initial
-AC-FX-R01 integration required at least ComposeCraft R12.21. No vendor product or upstream
-Natron/OpenFX sources are modified. The native OFX host loads installed OFX
-bundles locally in AniCraft's process, independently of the editor. On WebAssembly
-this integration is intentionally disabled in the first iteration.
+The GUI editor is **separate and optional**, required only to open and modify graphs externally. Its compatibility with the shared library must be integration-tested against the actual installed editor. The native OFX host loads locally installed compatible plug-ins in AniCraft's process. WebAssembly embedding of this native runtime is outside the original implementation scope.
 
 Set `COMPOSECRAFT_EDITOR_EXE` to the complete path of the executable produced by
 the ComposeCraft GUI build, for example:

@@ -499,6 +499,20 @@ impl MenuKeys {
     }
 }
 
+/// Whether the current layer selection can be removed without affecting
+/// inherited source rows. Also used by the Timeline footer, not only menus.
+pub(crate) fn can_delete_selected_layer(app: &App) -> bool {
+    if !app.s.editing.is_empty() { return true; }
+    let Some(scene) = app.s.doc.scenes.get(app.s.scene) else { return false; };
+    let Some(extension) = &scene.extension else { return true; };
+    let inherited = match &extension.source {
+        anicraft_engine::doc::SceneSource::Local { scene: index } => Some(app.s.doc.timeline(*index)),
+        anicraft_engine::doc::SceneSource::Referenced { .. } => scene.inherited_source.as_ref(),
+    };
+    let selected = app.s.picked_layers();
+    !selected.is_empty() && selected.iter().all(|id| scene.timeline.layer(*id).is_some() && !inherited.is_some_and(|base| base.layer(*id).is_some()))
+}
+
 fn enabled(app: &App, id: &str) -> bool {
     // With Edit Multiple Frames on, the selection is on several keyframes (ADR 0051).
     if let Some(on) = crate::onion::enabled(app, id) {
@@ -520,7 +534,7 @@ fn enabled(app: &App, id: &str) -> bool {
         // Data bindings (ADR 0118): one instance and a table to bind; bindings to remove or bake.
         "data.bind" => crate::data_ui::can_bind(app),
         "data.unbind" | "data.bake" => crate::data_ui::has_bindings(app),
-        "layer.delete" => app.s.timeline().layers.len() > 1,
+        "layer.delete" => app.s.timeline().layers.len() > 1 && can_delete_selected_layer(app),
         "scene.delete" => app.s.doc.scenes.len() > 1,
         // Ctrl+E opens the selected instance, or goes back to the document (ADR 0045).
         "symbol.exit" => !app.s.editing.is_empty(),
@@ -660,6 +674,9 @@ fn registry_items(app: &mut App, ui: &mut egui::Ui, top: &str, cmds: &[CommandSp
     for spec in cmds.iter().filter(|c| c.menu == top) {
         item(app, ui, spec);
         if spec.id == "file.open" {
+            if ui_item(ui, tr!("Create Reference…"), "", None) {
+                app.references_editor.request_create();
+            }
             // Below Open, as in Animate: the recent files, and the start screen (ADR 0059).
             ui.menu_button(tr!("Open Recent"), |ui| crate::recent::menu(app, ui));
             if ui_item(ui, tr!("Start Screen"), "", None) {
@@ -765,6 +782,17 @@ pub(crate) fn menu_contents(app: &mut App, ui: &mut egui::Ui, top: &str, cmds: &
                 app.toggle_camera_preview();
             }
             ui.menu_button(tr!("Stage Rendering"), |ui| {
+                ui.label(text(Type::Caption, tr!("Completed Stage picture cache")));
+                let mut cache_mb = app.prefs.stage_cache_mb;
+                if ui.add(egui::Slider::new(&mut cache_mb, 128..=4096).text(tr!("MiB"))).changed() {
+                    app.prefs.stage_cache_mb = cache_mb;
+                    app.save_prefs();
+                }
+                if let Some((images, mib, _)) = app.stage_cache.stats() {
+                    ui.label(text(Type::Caption, tr!("{images} pictures, {mib} MiB in memory", images = images, mib = format!("{mib:.1}"))));
+                }
+                ui.label(text(Type::Caption, tr!("Dark-green marks above Timeline frames show fully cached Stage images.")));
+                ui.separator();
                 for (mode, name, tip) in crate::prefs::RenderMode::ALL {
                     if ui_item(ui, crate::i18n::t(name), "", Some(app.prefs.render_mode == mode)) {
                         let mut p = app.prefs.clone();
@@ -842,7 +870,7 @@ pub(crate) fn menu_contents(app: &mut App, ui: &mut egui::Ui, top: &str, cmds: &
                 }
             }
             ui.separator();
-            if ui_item(ui, tr!("Reference Manager"), "", Some(app.references_editor.open)) {
+            if ui_item(ui, tr!("Reference Editor"), "", Some(app.references_editor.open)) {
                 app.references_editor.open = !app.references_editor.open;
             }
             // Every panel at once (F4, as in Animate): the stage takes the window.

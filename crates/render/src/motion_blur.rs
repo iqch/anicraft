@@ -270,7 +270,7 @@ pub(crate) fn render_view_motion_blur_noting(doc: &Document, frame: u32, base: &
     // Layers appear from back to front. Only opted-in layers are evaluated at subframe times.
     for layer in timeline.layers.iter().rev() {
         let Some(index) = timeline.layers.iter().position(|item| item.id == layer.id) else { continue; };
-        if !layer.visible || timeline.hidden_by_folder(index) || has_enabled_folder_parent(timeline, layer.parent) { continue; }
+        if !layer.visible || layer.editor_only || timeline.hidden_by_folder(index) || has_enabled_folder_parent(timeline, layer.parent) { continue; }
         if layer.kind == LayerKind::Folder {
             let mut composite = if layer.motion_blur.enabled {
                 render_folder_exposure(doc, scene, local, frame, layer.id, &layer.motion_blur, base, camera, apply_filters, left_out)?
@@ -279,7 +279,7 @@ pub(crate) fn render_view_motion_blur_noting(doc: &Document, frame: u32, base: &
                 surface
             };
             if apply_filters && !layer.fx_stack.is_empty() {
-                apply_layer_fx_to_pixmap_in_view(&mut composite, Some(doc), &layer.fx_stack, base.transform.mean_scale(), FxClock::new(frame as i32, f64::from(local)), Some(base))?;
+                apply_layer_fx_to_pixmap_in_view(&mut composite, Some(doc), &layer.fx_stack, base.transform.mean_scale(), FxClock::new(frame as i32, f64::from(local)), Some(base), Some(layer.id))?;
             }
             blend_inside_folder(&mut folders, &mut result, timeline, layer.parent, &composite)?;
             continue;
@@ -301,7 +301,7 @@ pub(crate) fn render_view_motion_blur_noting(doc: &Document, frame: u32, base: &
             // Spatial FX must run on the accumulated full layer, NOT a 1x1
             // stochastic ray: a blur applied to a single pixel has no neighbors.
             if apply_filters && !layer.fx_stack.is_empty() {
-                apply_layer_fx_to_pixmap_in_view(&mut layer_pm, Some(doc), &layer.fx_stack, base.transform.mean_scale(), FxClock::new(frame as i32, f64::from(local)), Some(base))?;
+                apply_layer_fx_to_pixmap_in_view(&mut layer_pm, Some(doc), &layer.fx_stack, base.transform.mean_scale(), FxClock::new(frame as i32, f64::from(local)), Some(base), Some(layer.id))?;
             }
             blend_inside_folder(&mut folders, &mut result, timeline, layer.parent, &layer_pm)?;
             continue;
@@ -362,7 +362,7 @@ pub(crate) fn render_view_motion_blur_noting(doc: &Document, frame: u32, base: &
         // Evaluate the ordered FX stack once after accumulation so filters have
         // access to neighboring pixels across 64x64 temporal render chunks.
         if apply_filters && !layer.fx_stack.is_empty() {
-            apply_layer_fx_to_pixmap_in_view(&mut layer_pm, Some(doc), &layer.fx_stack, base.transform.mean_scale(), FxClock::new(frame as i32, f64::from(local)), Some(base))?;
+            apply_layer_fx_to_pixmap_in_view(&mut layer_pm, Some(doc), &layer.fx_stack, base.transform.mean_scale(), FxClock::new(frame as i32, f64::from(local)), Some(base), Some(layer.id))?;
         }
         blend_inside_folder(&mut folders, &mut result, timeline, layer.parent, &layer_pm)?;
     }
