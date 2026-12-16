@@ -1,8 +1,8 @@
-//! Scene and layer notes for Movie Explorer. Notes live in the document model, not shell state.
+//! Scene, layer, symbol and keyframe notes. Notes live in the document model, not shell state.
 //! Export is a small, versioned JSON tree; merge preserves existing artwork and layer ids.
 
 use crate::{CommandSpec, EngineError, Result, Session};
-use anicraft_doc::{Document, Layer, LayerId, LayerKind, MAX_LAYER_DEPTH, MAX_SCENES, Scene, Timeline};
+use anicraft_doc::{Document, Layer, LayerId, LayerKind, MAX_LAYER_DEPTH, MAX_SCENES, Scene, SymbolId, Timeline};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -38,7 +38,10 @@ struct LayerNotes {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        CommandSpec { id: "description.set", label: "Edit Description", menu: "", shortcut: None, params: "{scene: index, layer?: id, text: string}", mutates: true, run: set },
+        CommandSpec { id: "frame.python.get", label: "Read Frame Python", menu: "", shortcut: None, params: "{scene:index | symbol:id, layer:id, frame:zero-based key start} -> {source}", mutates: false, run: python_get },
+        CommandSpec { id: "frame.python.set", label: "Edit Frame Python", menu: "", shortcut: None, params: "{scene:index | symbol:id, layer:id, frame:zero-based key start, source:string}", mutates: true, run: python_set },
+        CommandSpec { id: "description.set", label: "Edit Description", menu: "", shortcut: None, params: "{scene: index | symbol: id, layer?: id, frame?: zero-based key start, text: string}", mutates: true, run: set },
+        CommandSpec { id: "description.get", label: "Read Description", menu: "", shortcut: None, params: "{scene: index | symbol: id, layer?: id, frame?: zero-based key start} -> {text}", mutates: false, run: get },
         CommandSpec { id: "description.export", label: "Export Descriptions", menu: "", shortcut: None, params: "{} -> {version:1, scenes:[...]} nested scene and layer descriptions", mutates: false, run: export },
         CommandSpec { id: "description.merge", label: "Import Descriptions", menu: "", shortcut: None, params: "{version:1, scenes:[...]} merge by scene and hierarchical layer names, never delete existing work", mutates: true, run: merge },
     ]
@@ -49,25 +52,100 @@ fn scene_index(s: &Session, p: &Value) -> Result<usize> {
     usize::try_from(raw).ok().filter(|&i| i < s.doc.scenes.len()).ok_or_else(|| EngineError::State("scene no longer exists".into()))
 }
 
-fn set(s: &mut Session, p: &Value) -> Result<Value> {
-    let index = scene_index(s, p)?;
-    let text = p.get("text").and_then(Value::as_str).ok_or_else(|| EngineError::Param("'text' must be a string".into()))?;
-    if text.len() > MAX_NOTE_BYTES {
-        return Err(EngineError::Param("a description cannot exceed 8 MiB".into()));
-    }
-    let layer_id = match p.get("layer") {
+#[derive(Clone, Copy)]
+enum Owner { Scene(usize), Symbol(SymbolId) }
+#[derive(Clone, Copy)]
+struct Target { owner: Owner, layer: Option<LayerId>, frame: Option<u32> }
+
+fn target(s: &Session, p: &Value) -> Result<Target> {
+    let owner = if let Some(symbol) = p.get("symbol") {
+        if p.get("scene").is_some() { return Err(EngineError::Param("choose either scene or symbol".into())); }
+        Owner::Symbol(SymbolId(symbol.as_u64().ok_or_else(|| EngineError::Param("'symbol' must be an integer ID".into()))?))
+    } else { Owner::Scene(scene_index(s, p)?) };
+    let layer = match p.get("layer") {
         None | Some(Value::Null) => None,
-        Some(value) => Some(value.as_u64().ok_or_else(|| EngineError::Param("'layer' must be an integer layer id".into()))?),
+        Some(v) => Some(LayerId(v.as_u64().ok_or_else(|| EngineError::Param("'layer' must be an integer ID".into()))?)),
     };
-    let scene = s.doc.scenes.get_mut(index).ok_or_else(|| EngineError::State("scene no longer exists".into()))?;
-    let scene = Arc::make_mut(scene);
-    if let Some(id) = layer_id {
-        let layer = scene.timeline.layer_mut(LayerId(id)).ok_or_else(|| EngineError::State("layer no longer exists".into()))?;
-        layer.description = text.to_owned();
-    } else {
-        scene.description = text.to_owned();
-    }
-    Ok(json!({"scene": index, "layer": layer_id, "bytes": text.len()}))
+    let frame = match p.get("frame") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| *n <= crate::MAX_FRAME)
+            .ok_or_else(|| EngineError::Param("'frame' must be a valid zero-based keyframe start".into()))?),
+    };
+    if frame.is_some() && layer.is_none() { return Err(EngineError::Param("a frame requires a layer ID".into())); }
+    Ok(Target { owner, layer, frame })
+}
+
+fn missing() -> EngineError { EngineError::State("description target no longer exists or is read-only".into()) }
+
+fn read<'a>(doc: &'a Document, t: Target) -> Result<&'a str> {
+    let (note, timeline) = match t.owner {
+        Owner::Scene(i) => { let scene = doc.scenes.get(i).ok_or_else(missing)?; (&scene.description, doc.timeline(i)) },
+        Owner::Symbol(id) => { let symbol = doc.symbol(id).ok_or_else(missing)?; (&symbol.description, &symbol.timeline) },
+    };
+    let Some(id) = t.layer else { return Ok(note); };
+    let layer = timeline.layer(id).ok_or_else(missing)?;
+    let Some(frame) = t.frame else { return Ok(&layer.description); };
+    let index = layer.keyframe_starting_at(frame).ok_or_else(missing)?;
+    Ok(&layer.keyframes.get(index).ok_or_else(missing)?.description)
+}
+
+fn get(s: &mut Session, p: &Value) -> Result<Value> {
+    Ok(json!({"text": read(&s.doc, target(s, p)?)?}))
+}
+
+fn set(s: &mut Session, p: &Value) -> Result<Value> {
+    let t = target(s, p)?;
+    let text = p.get("text").and_then(Value::as_str).ok_or_else(|| EngineError::Param("'text' must be a string".into()))?;
+    if text.len() > MAX_NOTE_BYTES { return Err(EngineError::Param("a description cannot exceed 8 MiB".into())); }
+    // Only authored definitions are writable, never a resolved external symbol or inherited layer.
+    let (note, timeline) = match t.owner {
+        Owner::Scene(i) => { let scene = Arc::make_mut(s.doc.scenes.get_mut(i).ok_or_else(missing)?); (&mut scene.description, &mut scene.timeline) },
+        Owner::Symbol(id) => { let sym = Arc::make_mut(s.doc.library.iter_mut().find(|s| s.id == id).ok_or_else(missing)?); (&mut sym.description, &mut sym.timeline) },
+    };
+    if let Some(id) = t.layer {
+        if let Some(frame) = t.frame {
+            let layer = timeline.layer_mut(id).ok_or_else(missing)?;
+            let index = layer.keyframe_starting_at(frame).ok_or_else(missing)?;
+            layer.keyframe_mut(index).ok_or_else(missing)?.description = text.to_owned();
+        } else {
+            timeline.layer_mut(id).ok_or_else(missing)?.description = text.to_owned();
+        }
+    } else { *note = text.to_owned(); }
+    let mut result = match t.owner {
+        Owner::Scene(i) => json!({"scene": i}),
+        Owner::Symbol(id) => json!({"symbol": id.0}),
+    };
+    result["layer"] = json!(t.layer.map(|id| id.0));
+    if let Some(frame) = t.frame { result["frame"] = json!(frame); }
+    result["bytes"] = json!(text.len());
+    Ok(result)
+}
+
+fn python_get(s: &mut Session, p: &Value) -> Result<Value> {
+    let t = target(s, p)?;
+    let (Some(layer), Some(frame)) = (t.layer, t.frame) else { return Err(EngineError::Param("Python source requires an authored keyframe".into())); };
+    let timeline = match t.owner {
+        Owner::Scene(i) => s.doc.timeline(i),
+        Owner::Symbol(id) => &s.doc.symbol(id).ok_or_else(missing)?.timeline,
+    };
+    let l = timeline.layer(layer).ok_or_else(missing)?;
+    let k = l.keyframe_starting_at(frame).and_then(|i| l.keyframes.get(i)).ok_or_else(missing)?;
+    Ok(json!({"source":k.python_source}))
+}
+
+fn python_set(s: &mut Session, p: &Value) -> Result<Value> {
+    let t = target(s, p)?;
+    let (Some(layer), Some(frame)) = (t.layer, t.frame) else { return Err(EngineError::Param("Python source requires an authored keyframe".into())); };
+    let source = p["source"].as_str().ok_or_else(|| EngineError::Param("source must be a string".into()))?;
+    if source.len() > 4 * 1024 * 1024 || source.contains('\0') { return Err(EngineError::Param("invalid Python source (4 MiB maximum, no NUL)".into())); }
+    let timeline = match t.owner {
+        Owner::Scene(i) => &mut Arc::make_mut(s.doc.scenes.get_mut(i).ok_or_else(missing)?).timeline,
+        Owner::Symbol(id) => &mut Arc::make_mut(s.doc.library.iter_mut().find(|sym| sym.id == id).ok_or_else(missing)?).timeline,
+    };
+    let l = timeline.layer_mut(layer).ok_or_else(missing)?;
+    let i = l.keyframe_starting_at(frame).ok_or_else(missing)?;
+    l.keyframe_mut(i).ok_or_else(missing)?.python_source = source.to_owned();
+    Ok(json!({"bytes":source.len()}))
 }
 
 fn kind_label(k: LayerKind) -> &'static str {
@@ -224,6 +302,101 @@ fn merge(s: &mut Session, p: &Value) -> Result<Value> {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbol_and_named_frame_descriptions_survive_undo_save_and_duplicate() {
+        use anicraft_doc::{Keyframe, Symbol, SymbolKind};
+        let mut s = Session::default();
+        let id = SymbolId(s.doc.alloc_id());
+        let layer = LayerId(s.doc.alloc_id());
+        let mut labels = Layer::new(layer, "Phases");
+        labels.puppet_labels = true;
+        let mut a = Keyframe::new(0, 1);
+        a.label = "START".into();
+        let mut b = Keyframe::new(1, 1);
+        b.label = "ON".into();
+        labels.keyframes = vec![Arc::new(a), Arc::new(b)];
+        s.doc.library.push(Arc::new(Symbol { description: String::new(), id, name: "Puppet".into(),
+            kind: SymbolKind::MovieClip, linkage: None, scale_grid: None, scale_grid_kept: None,
+            timeline: Timeline { layers: vec![Arc::new(labels)] }, usd: None }));
+        let symbol = json!({"symbol": id.0});
+        let first = json!({"symbol": id.0, "layer": layer.0, "frame": 0});
+        let second = json!({"symbol": id.0, "layer": layer.0, "frame": 1});
+        let note = "{\n  \"title\": \"Фаза\"\n}\n";
+        let mut p = symbol.clone(); p["text"] = json!("Symbol text");
+        s.execute("description.set", &p).unwrap();
+        let mut p = first.clone(); p["text"] = json!(note);
+        s.execute("description.set", &p).unwrap();
+        assert_eq!(s.execute("description.get", &first).unwrap()["text"], json!(note));
+        assert_eq!(s.execute("description.get", &second).unwrap()["text"], json!(""));
+        s.undo().unwrap();
+        assert_eq!(s.execute("description.get", &first).unwrap()["text"], json!(""));
+        s.redo().unwrap();
+        let inspected = s.execute("puppet.inspect", &json!({"symbol": id.0, "phase": 0})).unwrap();
+        assert_eq!(inspected["name"], json!("START"));
+        assert_eq!(inspected["symbol_description"], json!("Symbol text"));
+        assert_eq!(inspected["phase_description"], json!(note));
+        assert_eq!(crate::format::version_for(&s.doc), crate::format::FRAME_SYMBOL_DESCRIPTION_VERSION);
+        let mut doc = crate::format::from_json(&crate::format::to_json(&s.doc).unwrap()).unwrap();
+        assert_eq!(read(&doc, target(&s, &first).unwrap()).unwrap(), note);
+        let copy_id = doc.duplicate_symbol(id, "Copy".into()).unwrap();
+        let copy = doc.symbol(copy_id).unwrap();
+        assert_eq!(copy.description, "Symbol text");
+        assert_eq!(copy.timeline.layers[0].keyframes[0].description, note);
+    }
+
+    #[test]
+    fn frame_python_module_is_separate_undoable_and_versioned() {
+        use anicraft_doc::{Keyframe, Symbol, SymbolKind};
+        let mut s = Session::default();
+        let id = SymbolId(s.doc.alloc_id());
+        let layer = LayerId(s.doc.alloc_id());
+        let mut labels = Layer::new(layer, "Phases");
+        labels.puppet_labels = true;
+        let mut a = Keyframe::new(0, 1);
+        a.label = "START".into();
+        a.description = "metadata".into();
+        let mut b = Keyframe::new(1, 1);
+        b.label = "ON".into();
+        labels.keyframes = vec![Arc::new(a), Arc::new(b)];
+        s.doc.library.push(Arc::new(Symbol { description: String::new(), id, name: "Puppet".into(),
+            kind: SymbolKind::MovieClip, linkage: None, scale_grid: None, scale_grid_kept: None,
+            timeline: Timeline { layers: vec![Arc::new(labels)] }, usd: None }));
+        let first = json!({"symbol":id.0,"layer":layer.0,"frame":0});
+        let second = json!({"symbol":id.0,"layer":layer.0,"frame":1});
+        let source = "def greet(puppet):\n\tprint('Привет', puppet.phase)\n\treturn\n";
+        let mut p = first.clone(); p["source"] = json!(source);
+        s.execute("frame.python.set", &p).unwrap();
+        assert_eq!(s.execute("frame.python.get", &first).unwrap()["source"], source);
+        assert_eq!(s.execute("frame.python.get", &second).unwrap()["source"], "");
+        assert_eq!(s.execute("description.get", &first).unwrap()["text"], "metadata");
+        s.undo().unwrap();
+        assert_eq!(s.execute("frame.python.get", &first).unwrap()["source"], "");
+        s.redo().unwrap();
+        assert_eq!(s.execute("puppet.inspect", &json!({"symbol":id.0,"phase":0})).unwrap()["phase_python"], source);
+        assert_eq!(crate::format::version_for(&s.doc), crate::format::FRAME_PYTHON_VERSION);
+        let mut back = crate::format::from_json(&crate::format::to_json(&s.doc).unwrap()).unwrap();
+        let copy = back.duplicate_symbol(id, "Copy".into()).unwrap();
+        assert_eq!(back.symbol(copy).unwrap().timeline.layers[0].keyframes[0].python_source, source);
+        let old: Keyframe = serde_json::from_value(json!({"start":0,"duration":1})).unwrap();
+        assert!(old.python_source.is_empty());
+    }
+
+    #[test]
+    fn frame_notes_do_not_create_keys_or_require_valid_json() {
+        let mut s = Session::default();
+        let layer = s.doc.scenes[0].timeline.layers[0].id;
+        let key = Arc::make_mut(&mut Arc::make_mut(&mut s.doc.scenes[0]).timeline.layers[0]).keyframe_mut(0).unwrap();
+        key.duration = 5;
+        let n = s.doc.scenes[0].timeline.layers[0].keyframes.len();
+        assert!(set(&mut s, &json!({"scene":0,"layer":layer.0,"frame":2,"text":"wrong frame"})).is_err());
+        let raw = "{ unfinished JSON\n";
+        set(&mut s, &json!({"scene":0,"layer":layer.0,"frame":0,"text":raw})).unwrap();
+        assert_eq!(s.doc.scenes[0].timeline.layers[0].keyframes.len(), n);
+        assert_eq!(get(&mut s, &json!({"scene":0,"layer":layer.0,"frame":0})).unwrap()["text"], json!(raw));
+        let key: anicraft_doc::Keyframe = serde_json::from_value(json!({"start":0,"duration":1})).unwrap();
+        assert!(key.description.is_empty());
+    }
 
     #[test]
     fn roundtrip_merges_without_removing_existing_layers() {

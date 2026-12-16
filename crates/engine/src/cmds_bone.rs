@@ -1243,7 +1243,7 @@ fn effector_symbol(s: &mut Session) -> SymbolId {
     let key = layer.keyframe_mut(0).expect("new layer has first keyframe");
     key.elements.push(make_line(horizontal, Vec2::new(-9.0,0.0), Vec2::new(9.0,0.0)));
     key.elements.push(make_line(vertical, Vec2::new(0.0,-9.0), Vec2::new(0.0,9.0)));
-    s.doc.library.push(Arc::new(Symbol {
+    s.doc.library.push(Arc::new(Symbol { description: String::new(),
         id, name: "Joint Effector Locator".into(), kind: SymbolKind::MovieClip,
         linkage: None, scale_grid: None, scale_grid_kept: None,
         timeline: Timeline { layers: vec![Arc::new(layer)] }, usd: None,

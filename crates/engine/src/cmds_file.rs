@@ -708,7 +708,7 @@ pub(crate) fn import_svg_symbol(s: &mut Session, path: &std::path::Path, name: O
     let mut timeline = Timeline { layers };
     timeline.repair_masks();
     let id = SymbolId(s.doc.alloc_id());
-    s.doc.library.push(Arc::new(Symbol { usd: None,  id, name: name.clone(), kind: SymbolKind::Graphic, linkage: None, scale_grid: None, scale_grid_kept: None, timeline }));
+    s.doc.library.push(Arc::new(Symbol { description: String::new(), usd: None,  id, name: name.clone(), kind: SymbolKind::Graphic, linkage: None, scale_grid: None, scale_grid_kept: None, timeline }));
     Ok(json!({"symbol": id.0, "name": name, "elements": count, "layers": timeline_len(s, id), "width": width, "height": height, "report": report.summary(), "skipped": report.skipped}))
 }
 
@@ -1428,7 +1428,7 @@ fn bridge_import_svg(s: &mut Session, p: &Value) -> Result<Value> {
         let timeline = make_timeline(s);
         let symbol_id = SymbolId(s.doc.alloc_id());
         let name = s.doc.unique_name(None, name);
-        s.doc.library.push(Arc::new(Symbol { usd: None,  id:symbol_id, name:name.clone(), kind:SymbolKind::Graphic, linkage:None,
+        s.doc.library.push(Arc::new(Symbol { description: String::new(), usd: None,  id:symbol_id, name:name.clone(), kind:SymbolKind::Graphic, linkage:None,
             scale_grid:None, scale_grid_kept:None, timeline }));
         let instance_id = ElementId(s.doc.alloc_id());
         s.editable_keyframe()?.elements.push(Arc::new(Element { id:instance_id, name:name.clone(), transform:place,
@@ -1486,7 +1486,7 @@ fn bridge_import_svg(s: &mut Session, p: &Value) -> Result<Value> {
     let mut timeline = Timeline { layers };
     timeline.repair_masks();
     let symbol_id = SymbolId(s.doc.alloc_id());
-    s.doc.library.push(Arc::new(Symbol { usd: None,  id:symbol_id,name:"VectorCraft artwork".into(),kind:SymbolKind::Graphic,
+    s.doc.library.push(Arc::new(Symbol { description: String::new(), usd: None,  id:symbol_id,name:"VectorCraft artwork".into(),kind:SymbolKind::Graphic,
         linkage:None,scale_grid:None,scale_grid_kept:None,timeline }));
     let instance_id = ElementId(s.doc.alloc_id());
     s.editable_keyframe()?.elements.push(Arc::new(Element { id:instance_id,name:"VectorCraft artwork".into(),transform:place,

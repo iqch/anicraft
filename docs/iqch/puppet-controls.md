@@ -1,0 +1,67 @@
+# AC-R224–R231 — phase-local Puppet controls
+
+1. Open a local MovieClip definition. Create a dedicated empty top-level normal or guide layer with a distinct nonempty label on a one-frame key for every frame of the clip. Select this layer and click Puppet on the Timeline toolbar. A sole valid candidate can be designated automatically. The toolbar context menu selects a different candidate.
+2. Select artwork on the desired named frame. In Puppet authoring mode the P buttons expose supported fields; compound color and filter controls use a P menu. Declarations are stored on that phase's label key, not globally across the symbol.
+3. Place a MovieClip instance. In Properties choose Type → Puppet (disabled if the definition is unprepared); the first named frame is selected. Open the adjacent **Puppet Controls** tab (R229) and select the phase in its dropdown (R230); it lists declared, currently available visible targets, with grouped color/vector editors, numeric values and Reset. Overrides are absolute values in the corresponding property units, not deltas. They apply only to this instance and named phase. A second instance uses the source values until overridden.
+
+Supported in this iteration: ordinary element position, scale, rotation, skew, opacity, applicable numeric color-effect and filter fields, solid shape fill/stroke RGBA and stroke width; native object position, scale, rotation and opacity, curve stroke width/opacity/miter, CV position/weight/RGBA. Numeric values are applied to evaluated copies before display/export, not to the Library source. Controls use existing command/undo infrastructure. Phase changes preserve overrides for other phases. Reset removes the override on a held frame; in a Motion Tween it keys the current source value. Classic tween endpoints may store the source value explicitly.
+
+Implementation: `Layer.puppet_labels`, `Keyframe.puppet_controls`, `MovieClipTiming.puppet_values`. `puppet.set_label_layer`, `puppet.expose`, `element.set_puppet_value`, existing `puppet.phases` and `puppet.inspect`. Command frame indices are zero-based. Native format v11 is written if declarations/overrides exist; old documents retain default empty fields. Previously authored fixed-phase instances remain readable; re-entering Puppet requires readiness. Earlier readers may reject v11.
+
+Limitations: this is the direct-artwork numeric subset, not a recursive property system for every object. Nested group/clip contents, gradient stops, text layout, attachment/profile fields and discrete options are not universally exposed. R226 adds the controls described below; individual external curves are not yet exposed as draggable rows in the Motion Editor. CVs use indices; changing topology requires reviewing declarations. Phase names are override keys: renaming a label requires recreating corresponding overrides; reordering frames requires checking the selected phase. Rigged and referenced/linked definitions need separate acceptance. No automatic conversion of legacy clips. Rust unit tests are present; no Cargo or Windows interactive acceptance run was performed in the generation environment.
+
+
+## R225 documentation handoff
+
+R225 makes no functional change. See the [development checkpoint](checkpoint-puppet-20261215_0512.md) and the [historical acceptance matrix](developer-handoff-r225.md).
+
+### Implementation boundaries
+
+Authoring mode is temporary UI state, while layer designation and per-phase declarations persist. The prepared symbol must be a local non-USD MovieClip with exactly one designated valid label layer. Control addresses pair an element (layer and element ID) or native-object ID with a field; native CV fields currently include a curve ID and CV index. The instance stores a phase label, control address and finite numeric override; phase selection itself uses a zero-based frame index. The limits are 4,096 declarations per phase and 16,384 stored values per instance. `puppet.inspect` reports source targets as an inventory; its filtered `controls` list is the relevant list of exposed, available fields. It is not a promise that all reported target properties are exposable. A symbol replacement clears phase selection and overrides.
+
+### Acceptance checklist (not yet executed)
+
+- Reject missing, duplicate, held or incomplete labels and ambiguous layer designation; check the valid Normal/Guide label-layer path.
+- Expose distinct properties in START/ON/TW/STOP; compare authoring and instance lists. Test visibility, deleted targets and unavailable fields.
+- Place two instances, change position, color, stroke width, opacity and native CV values independently, switch phases, reset values, remove declarations and verify Library immutability.
+- Verify undo/redo, save/reopen, v11 handling, old fixed-phase documents, replacement of symbols and invalid values. Review phase rename/reordering and CV topology changes.
+- Verify Stage/export parity, rigged objects, linked/referenced symbols, cache invalidation and motion blur/FX before claiming production readiness.
+
+No test result, published release or universal property support is asserted by this documentation update.
+
+## R226 — animation, compound editors and child selectability
+
+- Animate placed Puppet values on the host timeline. In Motion Tween, editing an exposed property creates/updates an ordinary `PropertyKey` in a `PuppetTrack` addressed by symbol, phase and control. The first late key seeds the span start. Each compound edit is atomic. The row diamond adds a key at the playhead; its context menu removes that key or sets the outgoing segment's ease. Span stretching and splitting include these tracks. Classic Tween resolves a missing endpoint from the source phase at evaluation time, in either direction, including already saved documents. Reset removes an override and can interpolate back to the source. F6 captures the evaluated Puppet state for Classic spans and keys exposed Puppet controls in Motion spans, including controls without previous tracks. No interpolation across a discrete phase change.
+- Expose whole properties through **P → All components**, or individual channels. Complete RGB/RGBA sets use standard color pickers, XY and other supported groups share a row. The `…` menu keeps individual channels available. Partially exposed groups remain individual fields.
+- Inside a prepared MovieClip, enable Puppet authoring and select a direct child MovieClip. **Selectable in Puppet mode** belongs to the current named frame. Place the parent as Puppet and choose that phase. Clicking the opted-in painted child with Selection selects it; Free Transform uses the child's bounds. Translation/scale/rotation/skew write only exposed transform fields, in the child's local layer space, through the same command and undo path. The contextual Puppet Controls tab shows the selected child’s exposed controls. **Outer Puppet** returns to the parent instance. No source modification, and ordinary playback/selection are unchanged.
+- New document fields: `Keyframe.puppet_selectable`, `MotionTween.puppet_tracks`. Format v12 is selected if either is nonempty; v11 and older read defaults. Commands: `puppet.expose_many`, `puppet.set_selectable`, `element.set_puppet_values`, `element.remove_puppet_key`, `element.set_puppet_ease`. `puppet.inspect` includes the phase's selectable targets.
+
+Limits: direct visible local children only; masked, bone-controlled or nine-slice parent cases are not covered by direct manipulation. No arbitrary recursive property path or editing unexposed attributes. Numeric controls still work on the supported R224 property set. Motion Editor dedicated curves/key dragging, and general tween joins are not complete. Changing a discrete phase does not interpolate; held spans without a tween remain held. Selectability is phase-specific, not a global document flag.
+
+Acceptance additions (source tests added; not executed): two motion keys including color, easing and midpoint; source remains immutable; two independent instances; phase changes; compound reset/undo; direct child selection and constrained transforms; normal MovieClip selection unchanged; v12 round trip; Stage/export parity. See [current acceptance matrix](developer-handoff-r226.md).
+
+## R227 — authored metadata
+
+The named phase key and its MovieClip definition can each carry arbitrary multiline description text (including JSON). `puppet.inspect` exposes both raw strings; R227 does not interpret the text; R228 adds the optional declarative layout described below. See [authored descriptions](frame-and-symbol-descriptions.md).
+
+## R228 — custom layouts
+
+A JSON object with `controls` in the named frame Description configures the tabs, labels and presentation of existing exposed properties. It does not change the property declarations, values or tween engine. See [protocol and acceptance](puppet-json-layout.md).
+
+## R229 — contextual inspector tab
+
+The outer **Puppet Controls** tab is beside **Properties** in the same dock group. It appears only for one selected MovieClip instance with Puppet mode enabled (including an opted-in child selection). Click Properties to edit ordinary instance settings and to change Type or Phase; click Puppet Controls to edit exposed values and nested JSON layout tabs. While a direct child is selected, its exposed controls are filtered as before; Outer Puppet returns to the parent. Leaving Puppet, clearing selection or selecting ordinary artwork hides the tab and resets its active state. It follows Properties into floating and collapsed docks; it is not independently dockable and is never stored in a workspace or document. The authoring P buttons and Selectability remain in ordinary Properties.
+
+Acceptance: select a regular clip, enter Puppet, open the new tab and change an exposed animated value; verify the existing JSON layout, phase switching, child filtering and Reset. Clear the selection, select multiple objects, or return Type to Movie Clip; the tab must disappear. Reselect a Puppet and confirm Properties is the default tab. Repeat with floating and collapsed Properties. The UI regression is supplied in source but has not been run.
+
+## R230 — phase selector and layout extensions
+
+Phase is now at the top of Puppet Controls, not Properties; switching phases clears direct-child selection and updates the active layout. Type remains in Properties. The [JSON layout protocol](puppet-json-layout.md#r230--layout-and-actions) now supports inline rows, spacing, hidden entries, rich labels, local icons and explicit Python action buttons. Authored property permissions and animation are unchanged. Python buttons require explicit interaction and first-use approval per exact source and open-document session.
+
+## R231 — frame Python modules
+
+See the [Python action protocol](puppet-json-layout.md#r231--python-modules-and-calls). The named frame can store its own module, and named callbacks receive the live Puppet instance. Inline code moves to `python:run`. The normal host-timeline control/animation path is retained.
+
+## R233 — Interactive validation
+
+Exposed controls can be assigned a named `python:onChange` validator in the phase JSON layout. It is checked before interactive edits, including direct-child transforms, but not by animation evaluation or the scripting API. See [the callback contract](puppet-json-layout.md#r233--interactive-python-validation).

@@ -76,3 +76,7 @@ The **authoritative format** is the JSON returned by the currently running `desc
 - `crates/doc/src/lib.rs`: `Scene::description`, `Layer::description`.
 - `src/movie_explorer.rs`: editor windows, edit icon, `description.set`, JSON file dialogs, status summaries.
 - Engine command registry: `description.set`, `description.export`, `description.merge`.
+
+## R227 extension
+
+Symbol and keyframe descriptions, including named Puppet frames, are now stored independently. See [authored descriptions](frame-and-symbol-descriptions.md) for Properties, command addresses, v13 persistence and the deliberately unchanged v1 hierarchy exchange.

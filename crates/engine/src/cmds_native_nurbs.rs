@@ -166,7 +166,7 @@ mod tests {
     fn native_import_save_reopen_undo_redo_and_remove() {
         let mut s = Session::new(Document::default());
         let sym = s.doc.alloc_id();
-        s.doc.library.push(Arc::new(anicraft_doc::Symbol { usd: None,  id: SymbolId(sym), name: "NURBS owner".into(), kind: Default::default(), linkage: None, scale_grid: None, scale_grid_kept: None, timeline: Default::default() }));
+        s.doc.library.push(Arc::new(anicraft_doc::Symbol { description: String::new(), usd: None,  id: SymbolId(sym), name: "NURBS owner".into(), kind: Default::default(), linkage: None, scale_grid: None, scale_grid_kept: None, timeline: Default::default() }));
         let fixture = curve_file();
         let v = s.execute("native.import_curve_file", &json!({"symbol":sym,"curve_file":fixture})).unwrap();
         let id = v["native"].as_u64().unwrap();
@@ -209,7 +209,7 @@ mod tests {
         assert_eq!(s.doc.native_objects[0].id, first);
         s.doc.validate_native_objects().unwrap();
         let symbol = s.doc.alloc_id();
-        s.doc.library.push(Arc::new(anicraft_doc::Symbol { usd: None,  id: SymbolId(symbol), name: "NURBS owner".into(), kind: Default::default(), linkage: None, scale_grid: None, scale_grid_kept: None, timeline: Default::default() }));
+        s.doc.library.push(Arc::new(anicraft_doc::Symbol { description: String::new(), usd: None,  id: SymbolId(symbol), name: "NURBS owner".into(), kind: Default::default(), linkage: None, scale_grid: None, scale_grid_kept: None, timeline: Default::default() }));
         s.execute("native.import_curve_file", &json!({"symbol":symbol,"curve_file":curve_file()})).unwrap();
         let duplicate = s.doc.duplicate_symbol(SymbolId(symbol), "NURBS owner copy".into()).unwrap();
         assert_eq!(s.doc.native_objects.iter().filter(|o| o.owner == NativeOwner::Symbol(duplicate)).count(), 1);

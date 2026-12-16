@@ -353,6 +353,14 @@ pub(crate) fn remove(s: &mut Session, items: &[LibraryItem], folders: &[FolderId
             Arc::make_mut(&mut s.doc.native_objects).retain(|o| !matches!(o.owner, anicraft_doc::NativeOwner::Symbol(id) if gone.contains(&LibraryItem::Symbol(id))));
         }
         s.doc.prune_native_routing();
+        if s.doc.native_objects.iter().any(|o| o.region_bitmap_ids().any(|id| gone.contains(&LibraryItem::Bitmap(BitmapId(id))))) {
+            for o in Arc::make_mut(&mut s.doc.native_objects) {
+                for style in o.region_styles.values_mut() {
+                    if style.bitmap.is_some_and(|id| gone.contains(&LibraryItem::Bitmap(BitmapId(id)))) { style.bitmap = None; uses += 1; }
+                }
+                o.sampled_region_style = None;
+            }
+        }
         s.doc.bitmaps.retain(|x| !gone.contains(&LibraryItem::Bitmap(x.id)));
         s.doc.sounds.retain(|x| !gone.contains(&LibraryItem::Sound(x.id)));
         // A data table goes with the bindings that read it (ADR 0118): each counts as a use.
@@ -446,7 +454,8 @@ fn swap_symbol(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut swapped = 0;
     for e in s.selected_elements_mut()? {
-        if let ElementKind::Symbol { symbol, .. } = &mut e.kind {
+        if let ElementKind::Symbol { symbol, playback, .. } = &mut e.kind {
+            if *symbol != to { playback.puppet_phase = None; playback.puppet_values.clear(); }
             *symbol = to;
             swapped += 1;
         }

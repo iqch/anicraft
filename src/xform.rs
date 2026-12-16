@@ -109,13 +109,13 @@ pub fn frame(app: &App) -> Option<Frame> {
     let (m, r) = app.s.transform_frame()?;
     let (mut point, mut moved) = app.s.transformation_point()?;
     let selected = app.s.selected_elements();
-    let keeps = matches!(selected.as_slice(), [(_, e)] if matches!(e.kind, ElementKind::Symbol { .. }));
+    let keeps = app.s.puppet_child_target().is_none() && matches!(selected.as_slice(), [(_, e)] if matches!(e.kind, ElementKind::Symbol { .. }));
     if !keeps
         && let Some(h) = app.xf.held.filter(|h| h.selection == selection_key(app))
     {
         (point, moved) = (h.at, true);
     }
-    let movable = app.s.style.transform_origin == TransformOrigin::Selection;
+    let movable = app.s.puppet_child_target().is_none() && app.s.style.transform_origin == TransformOrigin::Selection;
     Some(Frame { m, b: [r.min.x, r.min.y, r.max.x, r.max.y], point, keeps, moved, movable })
 }
 

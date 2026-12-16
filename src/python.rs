@@ -1,6 +1,9 @@
 //! Embedded CPython 3.14 host: commands, document objects, menus and metadata.
 //! Python accesses the GUI only during callbacks on the owning thread.
 use crate::app::App;
+use crate::asset_icons::{dedup_roots, find_menu_icon as find_icon, path_identity};
+#[cfg(test)]
+use crate::asset_icons::icon_asset_roots;
 use pyo3::{exceptions::{PyRuntimeError, PyValueError}, prelude::*, types::{PyDict, PyModule}};
 use serde_json::{Value, json};
 use std::{cell::RefCell, collections::HashMap, ffi::CString, path::{Path, PathBuf}, io::Write, sync::{OnceLock, atomic::{AtomicUsize, Ordering}}};
@@ -145,6 +148,44 @@ fn _execute(command: String, params: String) -> PyResult<String> {
         let v = app.s.execute(&command, &payload).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
         if crate::tabs::opens_document(&command) { crate::tabs::api_replaced_active(app); }
         Ok(v.to_string())
+    })
+}
+
+/// A live, selection-scoped Puppet handle. Never retain an App or Element pointer in Python.
+fn puppet_context(app: &App) -> PyResult<Value> {
+    use anicraft_engine::doc::{ElementKind, puppet};
+    let s = &app.s;
+    let selected = s.selected_elements();
+    let [(layer, el)] = selected.as_slice() else { return Err(PyRuntimeError::new_err("Select one Puppet instance")); };
+    let ElementKind::Symbol { symbol, playback, .. } = &el.kind else { return Err(PyRuntimeError::new_err("Select a Puppet MovieClip")); };
+    let frame = playback.puppet_phase.ok_or_else(|| PyRuntimeError::new_err("Select a Puppet phase"))?;
+    let sym = s.doc.library.iter().find(|sym| sym.id == *symbol && puppet::ready(sym)).ok_or_else(|| PyRuntimeError::new_err("Puppet definition unavailable"))?;
+    let label_layer = puppet::label_layer(&sym.timeline).ok_or_else(|| PyRuntimeError::new_err("Puppet label layer unavailable"))?;
+    let phase = puppet::phase(&sym.timeline, frame).ok_or_else(|| PyRuntimeError::new_err("Puppet phase unavailable"))?;
+    let scope: Vec<Value> = s.editing.iter().map(|level| json!({"symbol":level.symbol().map(|id|id.0),"instance":level.instance.map(|(l,e)|[l.0,e.0]),"group_frame":if level.symbol().is_none(){Some(level.frame)}else{None}})).collect();
+    let identity = json!({"document":s.object_document_id,"scene":s.scene,"scope":scope,"layer":layer.0,"id":el.id.0,"symbol":symbol.0,"label_layer":label_layer.id.0,"phase_frame":frame,"phase":phase.label});
+    let rows: Vec<Value> = phase.puppet_controls.iter().filter_map(|c| {
+        let (name, default) = puppet::source_value(&s.doc, sym, frame, *c)?;
+        let value = playback.puppet_values.iter().rev().find(|v| v.phase == phase.label && v.control == *c).map_or(default, |v| v.value);
+        Some(json!({"control":c,"name":name,"property":c.field.label(),"default":default,"value":value}))
+    }).collect();
+    Ok(json!({"identity":identity,"name":el.name,"host_frame":s.frame,"source":phase.python_source,"phase_description":phase.description,"symbol_description":sym.description,"child_target":s.puppet_child_target(),"controls":rows}))
+}
+
+#[pyfunction]
+fn _puppet_context() -> PyResult<String> {
+    with_app(|app| Ok(puppet_context(app)?.to_string()))
+}
+
+#[pyfunction]
+fn _puppet_set_values(identity: String, values: String) -> PyResult<String> {
+    if identity.len() > 65536 || values.len() > 8 * 1024 * 1024 { return Err(PyValueError::new_err("Puppet request too large")); }
+    let identity: Value = serde_json::from_str(&identity).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    let values: Value = serde_json::from_str(&values).map_err(|e| PyValueError::new_err(e.to_string()))?;
+    with_app(|app| {
+        if puppet_context(app)?["identity"] != identity { return Err(PyRuntimeError::new_err("Puppet handle is no longer the selected instance and phase")); }
+        let result = app.s.execute("element.set_puppet_values", &json!({"values":values})).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+        Ok(result.to_string())
     })
 }
 
@@ -306,45 +347,6 @@ fn _refresh_owned_tools() {
 #[pyfunction]
 fn _enable_pump() -> PyResult<()> {
     host(|h| { h.pump = true; Ok(()) })
-}
-
-// Files are searched in caller-specified order. Never interpret an icon name as a path:
-// this also prevents scripts from reading arbitrary files through the menu renderer.
-fn application_assets_home() -> Option<PathBuf> {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(root) = exe.ancestors().skip(1).take(7).find(|root| root.join("assets").is_dir()) {
-            return Some(root.join("assets"));
-        }
-    }
-    std::env::current_dir().ok().map(|cwd| cwd.join("assets"))
-}
-
-fn icon_asset_roots(home_assets: Option<PathBuf>, extras: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    if let Some(home) = home_assets { roots.push(home); }
-    if let Some(value) = extras {
-        roots.extend(value.to_string_lossy().split(';').map(str::trim).map(|s| s.trim_matches('"'))
-            .filter(|s| !s.is_empty()).map(PathBuf::from));
-    }
-    dedup_roots(roots)
-}
-
-fn find_icon(name: &str) -> Option<PathBuf> {
-    // Prefer application <home>/assets, then ANICRAFT_ASSETS in configured order.
-    // Entries may identify either a resource root or its icons directory.
-    if name.is_empty() || name.len() > 128 || name.contains('/') || name.contains('\\') || name.contains("..") || name.contains(':') { return None; }
-    let candidates: Vec<String> = if name.to_ascii_lowercase().ends_with(".png") || name.to_ascii_lowercase().ends_with(".svg") {
-        vec![name.to_owned()]
-    } else { vec![format!("{name}.png"), format!("{name}.svg")] };
-    let extra = std::env::var_os("ANICRAFT_ASSETS");
-    for root in icon_asset_roots(application_assets_home(), extra.as_deref()) {
-        let directory = if root.file_name().and_then(|s| s.to_str()).is_some_and(|s| s.eq_ignore_ascii_case("icons")) { root } else { root.join("icons") };
-        for filename in &candidates {
-            let candidate = directory.join(filename);
-            if candidate.is_file() { return Some(candidate); }
-        }
-    }
-    None
 }
 
 #[derive(Clone)]
@@ -901,17 +903,6 @@ fn with_session<T>(app: &mut App, f: impl FnOnce() -> T) -> T {
     GUI_APP.set(app, f)
 }
 
-fn path_identity(path: &Path) -> String {
-    let normalized = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let text = normalized.to_string_lossy().into_owned();
-    if cfg!(windows) { text.to_lowercase() } else { text }
-}
-
-fn dedup_roots(paths: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
-    let mut seen = std::collections::HashSet::new();
-    paths.into_iter().filter(|path| seen.insert(path_identity(path))).collect()
-}
-
 fn unique_setup_files(roots: &[PathBuf]) -> Vec<PathBuf> {
     let mut seen = std::collections::HashSet::new();
     roots.iter().map(|root| root.join("userSetup.py"))
@@ -1002,6 +993,8 @@ fn start(app: &mut App) {
                 let native = PyModule::new(py, "_anicraft")?;
                 native.add_function(wrap_pyfunction!(_execute, &native)?)?;
                 native.add_function(wrap_pyfunction!(_metadata, &native)?)?;
+                native.add_function(wrap_pyfunction!(_puppet_context, &native)?)?;
+                native.add_function(wrap_pyfunction!(_puppet_set_values, &native)?)?;
                 native.add_function(wrap_pyfunction!(_register_menu, &native)?)?;
                 native.add_function(wrap_pyfunction!(_menu_paths, &native)?)?;
                 native.add_function(wrap_pyfunction!(_menu_icon, &native)?)?;
@@ -1051,6 +1044,53 @@ fn start(app: &mut App) {
         });
     });
     trace("python.start.end");
+}
+
+/// Explicitly approved Puppet UI action, in the same interpreter and GUI session as the console.
+pub(crate) fn frame_python_job(source: &str, wrap: f32) -> egui::text::LayoutJob {
+    console_ui::python_job(source, wrap, crate::theme::T.dark)
+}
+
+pub(crate) fn run_puppet_action(app: &mut App, source: &str) {
+    start(app);
+    console_ui::run_source(app, source);
+}
+
+/// Run a named builtin or function from the current phase module, only after UI approval.
+pub(crate) fn call_puppet_action(app: &mut App, name: &str, source: &str) {
+    start(app);
+    let failure = with_session(app, || Python::attach(|py| {
+        let result = py.import("anicraft").and_then(|m| m.getattr("_call_puppet")?.call1((name, source)).map(|_| ()));
+        match result {
+            Ok(()) => None,
+            Err(err) => { let message = err.to_string(); python_error(err, py); Some(message) }
+        }
+    }));
+    if let Some(message) = failure { app.status_err(format!("Puppet Python: {message}")); }
+}
+
+/// Only a GUI edit reaches this dispatcher. Errors and non-boolean results fail closed.
+pub(crate) fn validate_puppet_change(app: &mut App, events: &Value, pending_controls: &Value) -> bool {
+    let mut expected = match puppet_context(app) {
+        Ok(context) => context,
+        Err(err) => { app.status_err(format!("Puppet Python: {err}")); return false; }
+    };
+    expected["pending_controls"] = pending_controls.clone();
+    let source = expected["source"].as_str().unwrap_or_default().to_owned();
+    start(app);
+    let result = with_session(app, || Python::attach(|py| {
+        let result = py.import("anicraft").and_then(|m| m.getattr("_validate_puppet_change")?
+            .call1((source.as_str(), expected.to_string(), events.to_string()))?.extract::<bool>());
+        match result {
+            Ok(allowed) => Ok(allowed),
+            Err(err) => { let message = err.to_string(); python_error(err, py); Err(message) }
+        }
+    }));
+    match result {
+        Ok(true) => true,
+        Ok(false) => { app.status_err("Puppet: value rejected by python:onChange"); false }
+        Err(message) => { app.status_err(format!("Puppet Python: {message}")); false }
+    }
 }
 
 pub(crate) fn tick(app: &mut App) -> bool {

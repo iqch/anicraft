@@ -132,7 +132,7 @@ fn tool_items(app: &mut App, ui: &mut egui::Ui, area: Rect, flow: ToolFlow) {
             crate::context_help::offer(app, ui.ctx(), crate::context_help::Subject::Tool(tool));
         }
         let resp = resp.on_hover_text(format!("{name}
-{}", crate::i18n::t(tool.hint())));
+{}", crate::i18n::t(tool.hint_for(app.prefs.bone_system))));
         if resp.clicked() {
             if app.tool == Tool::Bone && tool != Tool::Bone && app.bone_draft.is_some() && !crate::bone_tool::finish_draft(app) { return; }
             if app.tool == Tool::NativeNurbs && tool != Tool::NativeNurbs { crate::native_tool::finish_draft(app); }
@@ -584,7 +584,7 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
                 let msg = app.status.as_ref().filter(|s| s.error || now - s.at < 8.0 || s.at == 0.0);
                 let (line, colour) = match msg {
                     Some(s) => (s.text.as_str(), if s.error { T.error } else { T.ok }),
-                    None => (crate::i18n::t(app.tool.hint()), color(Type::Label)),
+                    None => (crate::i18n::t(app.tool.hint_for(app.prefs.bone_system)), color(Type::Label)),
                 };
                 let r = ui.add(egui::Label::new(text(Type::Label, line).color(colour)).truncate());
                 // Screen readers announce what an action did ("Deleted layer — Ctrl+Z to undo")
@@ -877,9 +877,132 @@ pub(crate) fn history(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
+/// Explicit focus ownership prevents document Copy/Paste from stealing a metadata edit.
+const DESCRIPTION_FOCUS: &str = "description_text_focus";
+pub(crate) fn description_has_keyboard(ctx: &egui::Context) -> bool {
+    let id = ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique(DESCRIPTION_FOCUS)));
+    id.is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
+}
+
+/// A focused TextEdit owns native and raw clipboard events, including on non-Python builds.
+fn description_editor(ui: &mut egui::Ui, value: &mut String, writable: bool) -> bool {
+    let editor_id = ui.make_persistent_id("description_editor");
+    if ui.memory(|m| m.has_focus(editor_id)) {
+        ui.input_mut(|i| crate::text_clipboard::normalize_edit_events(&mut i.events, !writable, crate::platform::clipboard_text));
+    }
+    let response = if writable {
+        ui.add(egui::TextEdit::multiline(value).id(editor_id).font(egui::TextStyle::Monospace)
+            .desired_width(f32::INFINITY).desired_rows(5))
+    } else {
+        let mut plain = value.as_str();
+        ui.add(egui::TextEdit::multiline(&mut plain).id(editor_id).font(egui::TextStyle::Monospace)
+            .desired_width(f32::INFINITY).desired_rows(5))
+    }.named(tr!("Description"));
+    if response.has_focus() {
+        ui.data_mut(|d| d.insert_temp(egui::Id::unique(DESCRIPTION_FOCUS), editor_id));
+    }
+    response.changed() && writable
+}
+
+/// Plain UTF-8 metadata; neither parsing nor execution is performed in the editor.
+fn description_props(app: &mut App, ui: &mut egui::Ui, address: Value, mut value: String, writable: bool) {
+    let id = ("description", address.to_string());
+    egui::CollapsingHeader::new(tr!("Description"))
+        .id_salt(id).default_open(false).show(ui, |ui| {
+            let changed = egui::ScrollArea::vertical().id_salt("description_text").max_height(170.0).show(ui, |ui| {
+                description_editor(ui, &mut value, writable)
+            }).inner;
+            if changed && writable {
+                let mut params = address;
+                params["text"] = json!(value);
+                live(app, tr_noop!("Edit Description"), "description.set", params);
+            }
+        });
+}
+
+/// Frame Python is edited separately from Actions and Description, and never runs here.
+fn frame_python_props(app: &mut App, ui: &mut egui::Ui, address: Value, source: &str, writable: bool) {
+    let id = egui::Id::unique(("frame_python", app.s.object_document_id, address.to_string()));
+    let mut draft = ui.data(|d| d.get_temp::<Option<String>>(id).flatten());
+    row_prose(ui, "Python", |ui| {
+        ui.label(if source.is_empty() { "None" } else { "Module" });
+        if ui.small_button(if writable { "Edit…" } else { "View…" }).clicked() { draft = Some(source.to_owned()); }
+    });
+    let mut close = false;
+    let mut save = false;
+    if let Some(code) = draft.as_mut() {
+        egui::Modal::new(id.with("dialog")).show(ui.ctx(), |ui| {
+            ui.set_width(680.0_f32.min(ui.ctx().content_rect().width() - 40.0).max(200.0));
+            ui.heading("Frame Python module");
+            ui.label("Defines functions for explicit Puppet calls. Editing does not execute the module.");
+            let editor_id = id.with("editor");
+            if ui.memory(|m| m.has_focus(editor_id)) {
+                ui.input_mut(|i| crate::text_clipboard::normalize_edit_events(&mut i.events, !writable, crate::platform::clipboard_text));
+            }
+            egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(420.0).show(ui, |ui| {
+                let mut text = egui::TextEdit::multiline(code).id(editor_id).code_editor().desired_rows(18).desired_width(f32::INFINITY).interactive(writable);
+                #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+                let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| ui.fonts_mut(|f| f.layout_job(crate::python::frame_python_job(buf.as_str(), wrap)));
+                #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+                { text = text.layouter(&mut layouter); }
+                let response = ui.add(text);
+                if response.has_focus() { ui.data_mut(|d| d.insert_temp(egui::Id::unique(DESCRIPTION_FOCUS), editor_id)); }
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() { close = true; }
+                if ui.add_enabled(writable, egui::Button::new("Save")).clicked() { save = true; }
+            });
+        });
+        if save && writable {
+            let mut params = address;
+            params["source"] = json!(code);
+            if app.run("frame.python.set", params).is_some() { close = true; }
+        }
+    }
+    if close { draft = None; }
+    ui.data_mut(|d| d.insert_temp(id, draft));
+}
+
+#[cfg(test)]
+mod description_clipboard_tests {
+    use super::*;
+    use egui::{Event, Key, Modifiers, RawInput};
+    #[test]
+    fn description_owns_focus_and_copies_and_pastes_text() {
+        let ctx = egui::Context::default();
+        let mut text = "original".to_owned();
+        let frame = |text: &mut String, events: Vec<Event>, focus: bool| {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 500.0))), events, ..Default::default() };
+            ctx.run_ui(input, |ui| {
+                if focus {
+                    let id = ui.make_persistent_id("description_editor");
+                    ui.memory_mut(|m| m.request_focus(id));
+                }
+                description_editor(ui, text, true);
+            })
+        };
+        let _ = frame(&mut text, vec![], true);
+        let _ = frame(&mut text, vec![], false);
+        assert!(description_has_keyboard(&ctx));
+        let _ = frame(&mut text, vec![Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }], false);
+        let copied = frame(&mut text, vec![Event::Copy], false);
+        assert!(copied.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(t) if t == "original")));
+        let _ = frame(&mut text, vec![Event::Paste("{\n\"controls\": []\n}".into())], false);
+        assert_eq!(text, "{\n\"controls\": []\n}");
+    }
+}
+
+fn symbol_description(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::SymbolId) {
+    if let Some(value) = app.s.doc.symbol(id).map(|s| s.description.clone()) {
+        let writable = app.s.doc.library.iter().any(|s| s.id == id);
+        description_props(app, ui, json!({"symbol": id.0}), value, writable);
+    }
+}
+
 pub(crate) fn properties(app: &mut App, ui: &mut egui::Ui) {
     // The selection on every layer (ADR 0044).
     app.text_props_rect = None;
+    if crate::puppet_ui::child_properties(app,ui){return;}
     let sel: Vec<_> = app.s.selected_elements().into_iter().map(|(_, e)| e).collect();
 
     // Angle springs are distinct editable rig objects, not bone settings.
@@ -969,9 +1092,20 @@ pub(crate) fn properties(app: &mut App, ui: &mut egui::Ui) {
         section(ui, "prop_selection", Section::Rule, &title, None, |ui| selection_props(app, ui, e, &sel));
     } else if let Some((id, name)) = app.s.editing_symbol().and_then(|id| app.s.doc.symbol(id).map(|x| (id, x.name.clone()))) {
         // Inside a symbol, nothing selected: the symbol's own settings (ADR 0055).
-        section(ui, "prop_symbol", Section::Rule, &tr!("Symbol: {name}", name = name), None, |ui| scale_grid_props(app, ui, id, "open"));
+        section(ui, "prop_symbol", Section::Rule, &tr!("Symbol: {name}", name = name), None, |ui| {
+            scale_grid_props(app, ui, id, "open");
+            symbol_description(app, ui, id);
+        });
     } else {
         section(ui, "prop_document", Section::Rule, tr!("Document"), None, |ui| document_props(app, ui));
+        if app.s.editing.is_empty() {
+            if let Some((name, value)) = app.s.doc.scenes.get(app.s.scene).map(|s| (s.name.clone(), s.description.clone())) {
+                let scene = app.s.scene;
+                section(ui, "prop_scene_description", Section::Rule, &tr!("Scene: {name}", name = name), None, |ui| {
+                    description_props(app, ui, json!({"scene": scene}), value, true);
+                });
+            }
+        }
     }
     // ---- frame ----
     let frame = app.s.frame;
@@ -1125,6 +1259,7 @@ impl EffectOf {
 /// change sets that value on every selected element (ADR 0053), or on the camera, as one undo
 /// step per drag.
 fn colour_effect_rows(app: &mut App, ui: &mut egui::Ui, fx: &ColorEffect, m: crate::mixed::ColorMixed, of: EffectOf) {
+    use anicraft_engine::doc::{Property as P, puppet::Field};
     let current = fx.style();
     let cmd = of.command();
     let camera = of == EffectOf::Camera;
@@ -1150,6 +1285,7 @@ fn colour_effect_rows(app: &mut App, ui: &mut egui::Ui, fx: &ColorEffect, m: cra
                 if a11y::slider(ui, &mut v, 0.0..=100.0, tr!("Alpha"), pct).changed() {
                     set(app, json!({"alpha": v}));
                 }
+                if !camera {crate::puppet_ui::motion(app,ui,P::Alpha);}
                 mixed(ui, m.alpha);
             });
         }
@@ -1159,6 +1295,7 @@ fn colour_effect_rows(app: &mut App, ui: &mut egui::Ui, fx: &ColorEffect, m: cra
                 if a11y::slider(ui, &mut v, -100.0..=100.0, tr!("Brightness"), pct).changed() {
                     set(app, json!({"brightness": v}));
                 }
+                if !camera {crate::puppet_ui::motion(app,ui,P::Brightness);}
                 mixed(ui, m.brightness);
             });
         }
@@ -1169,6 +1306,7 @@ fn colour_effect_rows(app: &mut App, ui: &mut egui::Ui, fx: &ColorEffect, m: cra
                     set(app, json!({"tint": hex(c)}));
                 }
                 ui.label(text(Type::Data, hex(c)));
+                if !camera {crate::puppet_ui::menu(app,ui,[P::TintRed,P::TintGreen,P::TintBlue].map(Field::Motion));}
                 mixed(ui, m.tint);
             });
             let mut v = amount * 100.0;
@@ -1176,6 +1314,7 @@ fn colour_effect_rows(app: &mut App, ui: &mut egui::Ui, fx: &ColorEffect, m: cra
                 if a11y::slider(ui, &mut v, 0.0..=100.0, tr!("Tint amount"), pct).changed() {
                     set(app, json!({"tint_amount": v}));
                 }
+                if !camera {crate::puppet_ui::motion(app,ui,P::Tint);}
                 mixed(ui, m.tint_amount);
             });
         }
@@ -1193,6 +1332,7 @@ fn colour_effect_rows(app: &mut App, ui: &mut egui::Ui, fx: &ColorEffect, m: cra
                     if ui.add(egui::DragValue::new(&mut ov).custom_formatter(|v, _| format!("{v:+.0}")).speed(1.0).range(-255.0..=255.0).max_decimals(0)).named(off_name).changed() {
                         set(app, json!({format!("{key}_offset"): ov}));
                     }
+                    if !camera {crate::puppet_ui::motion(app,ui,P::ADVANCED[i]);crate::puppet_ui::motion(app,ui,P::ADVANCED[i+4]);}
                     mixed(ui, m.advanced.get(i).copied().unwrap_or(false) || m.advanced.get(i + 4).copied().unwrap_or(false));
                 });
             }
@@ -1229,6 +1369,7 @@ fn movieclip_clock_rows(app: &mut App, ui: &mut egui::Ui, playback: &anicraft_en
 
 /// The selection's properties: `e` is the first selected element, `all` the whole selection.
 fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::Element, all: &[std::sync::Arc<anicraft_engine::doc::Element>]) {
+    use anicraft_engine::doc::{Property as PuppetProperty, puppet::Field as PuppetField};
     let many = all.len() > 1;
     // Which rows differ across the selection (ADR 0053): they say "mixed", and a change sets all.
     let m = crate::mixed::of(&app.s.doc, all);
@@ -1289,6 +1430,7 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                 if a.changed() || b.changed() {
                     live_move(app, tr_noop!("Move"), "element.set_transform", json!({"x": x, "y": y}));
                 }
+                crate::puppet_ui::menu(app,ui,[PuppetProperty::X,PuppetProperty::Y].map(PuppetField::Motion));
             });
         }
         // Size (#294): the selection's box in stage pixels, as Animate's W and H. A change
@@ -1336,6 +1478,7 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                 }
                 live_move(app, tr_noop!("Scale"), "element.set_transform", json!({"sx": sx / 100.0, "sy": sy / 100.0}));
             }
+            crate::puppet_ui::menu(app,ui,[PuppetProperty::ScaleX,PuppetProperty::ScaleY].map(PuppetField::Motion));
             // Two fields and the lock fill the row: "mixed" as one faint mark (its hover says it
             // in words), so the values stay beside their label instead of wrapping under it.
             if m.scale {
@@ -1348,6 +1491,7 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
             if ui.add(egui::DragValue::new(&mut rot).suffix("°").speed(0.5).range(-360.0..=360.0).max_decimals(1)).named(tr!("Rotation")).changed() {
                 live_move(app, tr_noop!("Rotate"), "element.set_transform", json!({"rotation": rot}));
             }
+            crate::puppet_ui::field(app, ui, e, PuppetField::Motion(PuppetProperty::Rotation));
             mixed(ui, m.rotation);
         });
         // The transformation point (ADR 0111): one symbol instance keeps its own, and the
@@ -1394,6 +1538,9 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
             use anicraft_engine::doc::LoopMode;
             let (kind, frames) = sym;
             let puppet = kind == SymbolKind::MovieClip && playback.puppet_phase.is_some();
+            let phases: Vec<(u32,String)> = app.s.doc.library.iter().find(|s|s.id==*symbol && anicraft_engine::doc::puppet::ready(s))
+                .and_then(|s|anicraft_engine::doc::puppet::label_layer(&s.timeline))
+                .map(|l|l.keyframes.iter().map(|k|(k.start,k.label.clone())).collect()).unwrap_or_default();
             ui.add_space(4.0);
             // Puppet is a per-instance MovieClip presentation mode, not a new symbol kind:
             // two instances of the same Library symbol may show independent authored phases.
@@ -1411,43 +1558,15 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                         }
                     }
                     ui.separator();
-                    if ui.selectable_label(puppet, tr!("Puppet")).on_hover_text(tr!("Freeze the MovieClip instance on an authored phase; animation playback is disabled for its artwork")).clicked() && !puppet {
-                        if kind != SymbolKind::MovieClip {
-                            app.run("symbol.set_kind", if many { json!({"kind": "movie_clip"}) } else { json!({"symbol": symbol.0, "kind": "movie_clip"}) });
-                        }
-                        app.run("element.set_movieclip_timing", json!({"puppet_phase": 0}));
+                    if ui.add_enabled_ui(!many && !phases.is_empty(),|ui|ui.selectable_label(puppet,tr!("Puppet"))).inner.on_hover_text("Requires a MovieClip with a designated layer and a unique label on every frame").clicked() && !puppet {
+                        if let Some((frame,_)) = phases.first() { app.run("element.set_movieclip_timing", json!({"puppet_phase": frame})); }
                     }
                 })
                 .response
                 .set_name(tr!("Symbol type"));
                 mixed(ui, m.kind);
             });
-            if puppet {
-                let mut phases = std::collections::BTreeMap::new();
-                phases.insert(0_u32, tr!("Start").to_string());
-                if let Some(definition) = app.s.doc.symbol(*symbol) {
-                    for layer in &definition.timeline.layers {
-                        for key in &layer.keyframes {
-                            if !key.label.trim().is_empty() { phases.insert(key.start, key.label.clone()); }
-                        }
-                    }
-                }
-                let phase = playback.puppet_phase.unwrap_or(0).min(frames.saturating_sub(1));
-                let phase_title = phases.get(&phase).cloned().unwrap_or_else(|| format!("{phase}"));
-                row_prose(ui, tr!("Phase"), |ui| {
-                    let mut chosen = phase;
-                    if ui.add(egui::DragValue::new(&mut chosen).range(0..=frames.saturating_sub(1)).speed(0.2)).named(tr!("Puppet frame (zero-based)")).changed() {
-                        app.run("element.set_movieclip_timing", json!({"puppet_phase":chosen}));
-                    }
-                    egui::ComboBox::from_id_salt("puppet_phases").selected_text(phase_title).show_ui(ui, |ui| {
-                        for (frame, name) in &phases {
-                            if ui.selectable_label(phase == *frame, format!("{frame} · {name}")).clicked() {
-                                app.run("element.set_movieclip_timing", json!({"puppet_phase":frame}));
-                            }
-                        }
-                    });
-                });
-            }
+            if !many {crate::puppet_ui::selectability(app,ui,e);}
             // Swap Symbol (ADR 0050): another symbol in this instance's place, keeping its
             // transform, colour effect, filters and name.
             let current = *symbol;
@@ -1649,6 +1768,7 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                 if let Some(what) = fill_kind_label(sh.fill.as_ref()) {
                     ui.label(text(Type::Caption, what));
                 }
+                if matches!(sh.fill, Some(Paint::Solid(_))) { crate::puppet_ui::menu(app,ui,(0..4).map(PuppetField::FillComponent)); }
                 mixed(ui, m.fill);
             });
             if let Some(Paint::Bitmap { bitmap, .. }) = &sh.fill {
@@ -1670,6 +1790,8 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                 if ui.add(egui::DragValue::new(&mut sw).suffix(" px").speed(0.1).range(STROKE_HAIRLINE..=200.0).clamp_existing_to_range(false).max_decimals(1)).named(tr!("Stroke width")).on_hover_text(tr!("Stroke width: drag all the way down for a hairline")).changed() {
                     live(app, tr_noop!("Stroke width"), "element.set_stroke", json!({"width": sw.max(STROKE_HAIRLINE)}));
                 }
+                crate::puppet_ui::field(app,ui,e,PuppetField::StrokeWidth);
+                if sh.stroke.is_some() { crate::puppet_ui::menu(app,ui,(0..4).map(PuppetField::StrokeComponent)); }
                 mixed(ui, m.stroke);
             });
             if let Some(st) = &sh.stroke {
@@ -1687,6 +1809,14 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                     }
                 }
             }
+        }
+        if !many && crate::puppet_ui::active(app,ui) {
+            ui.horizontal(|ui| {
+                ui.label("Other external properties");
+                let mut fields=vec![PuppetField::Motion(PuppetProperty::Alpha),PuppetField::Motion(PuppetProperty::Skew)];
+                fields.extend(anicraft_engine::doc::filter_properties(e).into_iter().filter(|p|!p.is_stepped()).map(PuppetField::Motion));
+                crate::puppet_ui::menu(app,ui,fields);
+            });
         }
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -3248,7 +3378,9 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
     }
     ui.horizontal_wrapped(|ui| {
         if skin.is_some() {
-            if ui.button(tr!("Bind Tool")).named(tr!("Bind tool")).on_hover_text(tr!("Choose which points of the shape follow this bone")).clicked() {
+            let legacy = !crate::bone_tool::modern_active(app);
+            let hint = if legacy { tr!("Choose which points of the shape follow this bone") } else { tr!("Choose Legacy armature in Preferences to use manual binding.") };
+            if ui.add_enabled(legacy, egui::Button::new(tr!("Bind Tool"))).named(tr!("Bind tool")).on_hover_text(hint).clicked() {
                 app.tool = crate::app::Tool::Bind;
             }
             if ui.button(tr!("Rebind All")).named(tr!("Rebind all points")).on_hover_text(tr!("Binds every point of the shape to its nearest bones again, dropping changes made with the Bind tool")).clicked() {
@@ -3387,6 +3519,16 @@ fn frame_props(app: &mut App, ui: &mut egui::Ui, layer: &anicraft_engine::doc::L
                         live(app, tr_noop!("Frame label"), "timeline.set_label", json!({"label": label}));
                     }
                 });
+                if let Some(symbol) = app.s.editing_symbol() {
+                    let writable = app.s.doc.library.iter().any(|s| s.id == symbol);
+                    description_props(app, ui, json!({"symbol": symbol.0, "layer": layer.id.0, "frame": k.start}), k.description.clone(), writable);
+                    frame_python_props(app, ui, json!({"symbol": symbol.0, "layer": layer.id.0, "frame": k.start}), &k.python_source, writable);
+                } else if app.s.editing.is_empty() {
+                    let scene = app.s.scene;
+                    let writable = app.s.doc.scenes.get(scene).and_then(|s| s.timeline.layer(layer.id)).is_some_and(|l| l.keyframe_starting_at(k.start).is_some());
+                    description_props(app, ui, json!({"scene": scene, "layer": layer.id.0, "frame": k.start}), k.description.clone(), writable);
+                    frame_python_props(app, ui, json!({"scene": scene, "layer": layer.id.0, "frame": k.start}), &k.python_source, writable);
+                }
                 sound_rows(app, ui, k.sound.clone());
                 if layer.has_sounds() {
                     volume_row(app, ui, layer);

@@ -36,7 +36,7 @@ pub fn with_native_display_scale<R>(scale: f32, call: impl FnOnce() -> R) -> R {
     call()
 }
 
-fn display_scale() -> f32 { DISPLAY_SCALE.with(Cell::get) }
+pub(crate) fn display_scale() -> f32 { DISPLAY_SCALE.with(Cell::get) }
 
 /// The native renderer caps each independent ROI at 512² including a two-pixel AA halo.
 const TILE: u32 = 512;
@@ -72,16 +72,18 @@ pub(crate) struct NativePreview {
 /// longer rerasterizes a multi-megapixel bitmap on every mouse event.
 struct NativeRenderKey {
     file: CurveFile,
+    debris_colors: BTreeMap<u64, [f32; 4]>,
     representation: NativeRepresentation,
     components: Vec<NativeComponent>,
+    region_style: Option<crate::native_nurbs::NativeRegionStyle>,
     sampling: NativeSampling,
     scale: u32,
     bitmaps: Vec<(u64, Arc<Pixels>)>,
 }
 impl PartialEq for NativeRenderKey {
     fn eq(&self, other: &Self) -> bool {
-        self.file == other.file && self.representation == other.representation && self.components == other.components
-            && self.sampling == other.sampling && self.scale == other.scale && self.bitmaps.len() == other.bitmaps.len()
+        self.file == other.file && self.debris_colors == other.debris_colors && self.representation == other.representation && self.components == other.components
+            && self.region_style == other.region_style && self.sampling == other.sampling && self.scale == other.scale && self.bitmaps.len() == other.bitmaps.len()
             && self.bitmaps.iter().zip(&other.bitmaps).all(|((id, image), (other_id, other_image))| id == other_id && Arc::ptr_eq(image, other_image))
     }
 }
@@ -109,7 +111,7 @@ fn remember_render(key: NativeRenderKey, previews: &[NativePreview]) {
 
 /// Resolve one authored source/debris record, with transient memoization for shared inputs.
 /// A dependency may refer to an earlier or later binding: serialization order is irrelevant.
-fn resolve_curve(id: NodeId, file: &CurveFile, cache: &mut BTreeMap<NodeId, Curve>, visiting: &mut BTreeSet<NodeId>) -> Result<Curve, String> {
+pub(crate) fn resolve_curve(id: NodeId, file: &CurveFile, cache: &mut BTreeMap<NodeId, Curve>, visiting: &mut BTreeSet<NodeId>) -> Result<Curve, String> {
     if let Some(curve) = cache.get(&id) { return Ok(curve.clone()); }
     if let Some(curve) = file.curve(id) { return Ok(curve.clone()); }
     if !visiting.insert(id) { return Err("cyclic native Debris dependency".into()); }
@@ -122,6 +124,21 @@ fn resolve_curve(id: NodeId, file: &CurveFile, cache: &mut BTreeMap<NodeId, Curv
     let result = result?;
     cache.insert(id, result.clone());
     Ok(result)
+}
+
+/// Evaluated independent contours for the Stage's lightweight outline preview.
+/// Use exactly the same binding/phase evaluator as the full raster renderer.
+pub fn native_debris_preview_curves(file: &CurveFile) -> impl Iterator<Item = Curve> + '_ {
+    native_debris_preview_records(file).map(|(_,curve)| curve)
+}
+
+/// As above, with the authored base ID for selection of generated geometry.
+pub fn native_debris_preview_records(file: &CurveFile) -> impl Iterator<Item = (NodeId,Curve)> + '_ {
+    let mut cache = BTreeMap::new();
+    let mut visiting = BTreeSet::new();
+    file.debris.iter().filter(|b| b.display != DebrisDisplay::Mute).filter_map(move |binding| {
+        resolve_curve(binding.id, file, &mut cache, &mut visiting).ok().map(|curve| (binding.base,curve))
+    })
 }
 
 /// Materialize a binding at its authored blend key. Interpolate *controls*, not their
@@ -141,6 +158,7 @@ fn materialize_binding(binding: &DebrisBinding, file: &CurveFile, cache: &mut BT
     let width = phases[right].key - phases[left].key;
     if width <= 0.0 { return Err("invalid native Debris phase interval".into()); }
     let t = ((binding.blend - phases[left].key) / width).clamp(0.0, 1.0);
+    if t >= 1.0 { return Ok(b); }
     if a.path.controls().len() != b.path.controls().len() || a.path.knots() != b.path.knots()
         || a.path.corners() != b.path.corners() || a.path.is_periodic() != b.path.is_periodic() {
         return Err("Debris phase interpolation requires matching native topology".into());
@@ -150,6 +168,9 @@ fn materialize_binding(binding: &DebrisBinding, file: &CurveFile, cache: &mut BT
     for (i, (ac, bc)) in initial_controls.iter().zip(b.path.controls()).enumerate() {
         let mut control = *ac;
         control.position = Point::new(ac.position.x + (bc.position.x - ac.position.x) * t, ac.position.y + (bc.position.y - ac.position.y) * t);
+        // Craft NURBS locks rational weights at explicit corners.
+        // Switch the locked weight at the next phase rather than rejecting the blend.
+        control.weight = if curve.path.is_corner(i) { ac.weight } else { ac.weight + (bc.weight - ac.weight) * t };
         control.color = std::array::from_fn(|k| ac.color[k] + (bc.color[k] - ac.color[k]) * t);
         let updated = curve.path.set_control(i, control).map_err(|error| error.to_string())?;
         curve.path = updated;
@@ -157,11 +178,8 @@ fn materialize_binding(binding: &DebrisBinding, file: &CurveFile, cache: &mut BT
     Ok(curve)
 }
 
-/// A phase's saved anchors are binding-time controls in the source's original topology.
-/// A host can save them empty for deferred binding; reconstruct those anchors transiently
-/// from the *saved reference path* and source controls, not the current base path.
-fn materialize_phase(binding: &DebrisBinding, phase: &DebrisPhase, base: &Curve, file: &CurveFile, cache: &mut BTreeMap<NodeId, Curve>, visiting: &mut BTreeSet<NodeId>) -> Result<Curve, String> {
-    let mut source = resolve_curve(phase.source, file, cache, visiting)?;
+/// Read or reconstruct anchors using exactly the renderer's binding-time frame.
+pub(crate) fn phase_anchors(phase: &DebrisPhase, base: &Curve, source: &Curve) -> Result<Vec<craft_nurbs::nurbs::debris::DebrisAnchor>, String> {
     let count = source.path.controls().len();
     let source_to_base = base.xf.inverse() * source.xf;
     if !source_to_base.as_coeffs().iter().all(|v| v.is_finite()) {
@@ -182,6 +200,15 @@ fn materialize_phase(binding: &DebrisBinding, phase: &DebrisPhase, base: &Curve,
     } else {
         return Err(format!("saved Debris anchors have {} entries, but source has {} controls; rebind explicitly", phase.anchors.len(), count));
     };
+    Ok(anchors)
+}
+
+/// A phase's saved anchors are binding-time controls in the source's original topology.
+/// A host can save them empty for deferred binding; reconstruct those anchors transiently
+/// from the *saved reference path* and source controls, not the current base path.
+fn materialize_phase(binding: &DebrisBinding, phase: &DebrisPhase, base: &Curve, file: &CurveFile, cache: &mut BTreeMap<NodeId, Curve>, visiting: &mut BTreeSet<NodeId>) -> Result<Curve, String> {
+    let mut source = resolve_curve(phase.source, file, cache, visiting)?;
+    let anchors = phase_anchors(phase, base, &source)?;
     let frames = DebrisFrames::new(&base.path).map_err(|error| error.to_string())?;
     for (i, anchor) in anchors.iter().enumerate() {
         let p = frames.materialize(*anchor, binding.map, binding.scale, binding.offset).map_err(|error| error.to_string())?;
@@ -232,14 +259,14 @@ enum NativePrepared {
     // A closed pasted path contributes an additional contour to the root's fill.
     // EvenOdd subtracts its enclosed region independently of contour winding.
     Curve(PreparedCurve, bool),
-    Region(PreparedRegion, Paint),
+    Region(PreparedRegion, Paint, Option<Arc<Pixels>>, f32),
     RasterOnPath(PreparedRaster),
 }
 impl NativePrepared {
     fn bounds(&self) -> Option<craft_nurbs::geom::Rect> {
         match self {
             Self::Curve(curve, _) => prepared_bounds(curve),
-            Self::Region(region, _) => Some(region.outline.bounding_box()),
+            Self::Region(region, _, _, _) => Some(region.outline.bounding_box()),
             Self::RasterOnPath(raster) => Some(raster.bounds),
         }
     }
@@ -247,7 +274,38 @@ impl NativePrepared {
         match self {
             Self::Curve(curve, false) => curve.rasterize(request),
             Self::Curve(curve, true) => rasterize_holes(curve, request),
-            Self::Region(region, paint) => region.rasterize(request, paint),
+            Self::Region(region, paint, None, opacity) => {
+                let mut raster=region.rasterize(request,paint)?;
+                if *opacity < 1.0 { for v in &mut raster.pixels { *v=(f32::from(*v)* *opacity).round() as u8; } }
+                Ok(raster)
+            },
+            Self::Region(region, _, Some(image), opacity) => {
+                // The distance field and AA coverage are evaluated at the output
+                // resolution. Only the authored image material is a finite raster.
+                let mut mask = region.rasterize(request, &Paint::solid(Color::WHITE))?;
+                let bounds = region.outline.bounding_box();
+                if bounds.width() <= 0.0 || bounds.height() <= 0.0 { return Ok(mask); }
+                for (index, pixel) in mask.pixels.chunks_exact_mut(4).enumerate() {
+                    let alpha = f32::from(pixel[3]) / 255.0 * *opacity;
+                    if alpha <= 0.0 { pixel.fill(0); continue; }
+                    let p = request.point((index % request.width as usize) as u32, (index / request.width as usize) as u32);
+                    let x = (p.x-bounds.x0)/bounds.width()*f64::from(image.width)-0.5;
+                    let y = (p.y-bounds.y0)/bounds.height()*f64::from(image.height)-0.5;
+                    let x0 = x.floor() as i64; let y0 = y.floor() as i64;
+                    let tx = (x-x.floor()) as f32; let ty = (y-y.floor()) as f32;
+                    // Interpolate premultiplied texels to avoid RGB bleeding at alpha zero.
+                    let mut rgba = [0.0f32; 4];
+                    for (dx, wx) in [(0, 1.0-tx), (1, tx)] {
+                        for (dy, wy) in [(0, 1.0-ty), (1, ty)] {
+                            let c = image.at(x0+dx, y0+dy); let w = wx*wy;
+                            for i in 0..3 { rgba[i] += c[i]*c[3]*w; }
+                            rgba[3] += c[3]*w;
+                        }
+                    }
+                    for i in 0..4 { pixel[i] = (rgba[i]*alpha*255.0).clamp(0.0,255.0).round() as u8; }
+                }
+                Ok(mask)
+            },
             Self::RasterOnPath(raster) => raster.rasterize(request),
         }
     }
@@ -521,16 +579,42 @@ pub(crate) fn report_native_issue(object: &NativeNurbsObject, context: &str, det
         object.id, object.name(), object.curve_file.get("root").and_then(serde_json::Value::as_u64).unwrap_or(0), locked_nurbs_sha());
 }
 
+/// Resolve one visible Debris with the same sampled material as the renderer.
+/// The returned curve uses the base curve's local coordinates and retains its CV topology.
+pub fn native_debris_snapshot(object: &NativeNurbsObject, file: &CurveFile, id: NodeId) -> Result<Curve, String> {
+    let binding = file.debris.iter().find(|b| b.id == id && b.display != DebrisDisplay::Mute).ok_or("missing active Debris")?;
+    let source = resolve_curve(id, file, &mut BTreeMap::new(), &mut BTreeSet::new())?;
+    debris_appearance(object, binding, source)
+}
+
+fn debris_appearance(object: &NativeNurbsObject, binding: &DebrisBinding, mut source: Curve) -> Result<Curve, String> {
+    if binding.display == DebrisDisplay::Normal {
+        if let Some(&rgba) = object.sampled_debris_colors.get(&binding.id.0) {
+            let paint = Paint::solid(Color::rgb(rgba[0], rgba[1], rgba[2]));
+            if !source.appearance.fill.is_none() { source.appearance.fill = paint.clone(); }
+            if !source.appearance.stroke.paint.is_none() { source.appearance.stroke.paint = paint; }
+            if source.colored.is_some() {
+                for i in 0..source.path.controls().len() {
+                    let mut cv = source.path.controls()[i];
+                    for c in 0..3 { cv.color[c] = f64::from(rgba[c]); }
+                    source.path = source.path.set_control(i, cv).map_err(|e| e.to_string())?;
+                }
+            }
+            source.opacity *= rgba[3];
+        }
+    }
+    Ok(source)
+}
+
 fn prepare_file(file: &CurveFile, representation: &NativeRepresentation, bitmap: Option<Arc<Pixels>>, sampling: NativeSampling, object: &NativeNurbsObject) -> Result<Vec<NativePrepared>, String> {
     match *representation {
         NativeRepresentation::Region { outer, inner } => {
-            let spec = Region::new(NodeId(outer), NodeId(inner));
-            let prepared = PreparedRegion::new(&spec, &RegionSources(file), 0.25)?;
-            let root = file.curve(file.root).ok_or("missing native root curve")?;
-            let paint = if !root.appearance.fill.is_none() { root.appearance.fill.clone() }
-                else if !root.appearance.stroke.paint.is_none() { root.appearance.stroke.paint.clone() }
-                else { Paint::solid(Color::WHITE) };
-            Ok(vec![NativePrepared::Region(prepared, paint)])
+            let mut spec = Region::new(NodeId(outer), NodeId(inner));
+            let style = object.effective_region_style(file);
+            spec.profile = style.profile;
+            let prepared = PreparedRegion::new(&spec, &RegionSources(file), sampling.max_deviation_px.min(0.25))?;
+            if style.bitmap.is_some() && bitmap.is_none() { return Err("Region bitmap resource is not available".into()); }
+            Ok(vec![NativePrepared::Region(prepared, style.paint, bitmap, style.opacity)])
         }
         NativeRepresentation::RasterOnPath { curve, width, .. } => {
             let image = bitmap.ok_or("RasterOnPath bitmap resource is not available")?;
@@ -549,6 +633,7 @@ fn prepare_file(file: &CurveFile, representation: &NativeRepresentation, bitmap:
                 if binding.display == DebrisDisplay::Mute { continue; }
                 let derived = resolve_curve(binding.id, file, &mut cache, &mut visiting)
                     .and_then(|source| {
+                        let source = debris_appearance(object, binding, source)?;
                         let even_odd = source.path.has_closed_pastes();
                         PreparedCurve::new_with_sampling(&source, NATIVE_BEZIER_TOLERANCE, NativeAffine::IDENTITY, sampling.options())
                             .map(|curve| (curve, even_odd)).map_err(|error| error.to_string())
@@ -588,9 +673,10 @@ fn blend_native(destination: &mut [u8], source: &[u8], mode: NativeBlend) -> Res
     Ok(())
 }
 
-fn lookup_bitmap(representation: &NativeRepresentation, lookup: &mut impl FnMut(u64) -> Option<Arc<Pixels>>) -> Option<Arc<Pixels>> {
+fn lookup_bitmap(representation: &NativeRepresentation, region_bitmap: Option<u64>, lookup: &mut impl FnMut(u64) -> Option<Arc<Pixels>>) -> Option<Arc<Pixels>> {
     match *representation {
         NativeRepresentation::RasterOnPath { bitmap, .. } => lookup(bitmap),
+        NativeRepresentation::Region { .. } => region_bitmap.and_then(lookup),
         _ => None,
     }
 }
@@ -684,7 +770,13 @@ pub(crate) fn render_previews(object: &NativeNurbsObject, file: &CurveFile, mut 
     let representations: Vec<NativeRepresentation> = if object.components.is_empty() {
         vec![object.representation]
     } else { object.components.iter().map(|part| part.representation).collect() };
+    let region_style = representations.iter().any(|r| matches!(r, NativeRepresentation::Region { .. })).then(|| object.effective_region_style(file));
+    let region_bitmap = region_style.as_ref().and_then(|style| style.bitmap);
     let mut images: Vec<(u64, Arc<Pixels>)> = Vec::new();
+    if let Some(bitmap) = region_bitmap {
+        let image = bitmap_lookup(bitmap).ok_or("Region bitmap resource is not available")?;
+        images.push((bitmap, image));
+    }
     for representation in &representations {
         if let NativeRepresentation::RasterOnPath { bitmap, .. } = *representation {
             if !images.iter().any(|(id, _)| *id == bitmap) {
@@ -693,9 +785,14 @@ pub(crate) fn render_previews(object: &NativeNurbsObject, file: &CurveFile, mut 
             }
         }
     }
-    let requested_scale = display_scale();
-    let cache_key = Some(NativeRenderKey { file: file.clone(), representation: object.representation,
-        components: object.components.clone(), sampling: object.sampling, scale: requested_scale.to_bits(), bitmaps: images.clone() });
+    // The same display-scale path as ordinary native NURBS, additionally
+    // accounting for the Region's own object enlargement (not its translation).
+    let requested_scale = if region_style.is_some() {
+        let m = object.transform.m;
+        (display_scale() * m[0].hypot(m[1]).max(m[2].hypot(m[3])).max(1.0)).clamp(1.0, 8.0)
+    } else { display_scale() };
+    let cache_key = Some(NativeRenderKey { file: file.clone(), debris_colors: object.sampled_debris_colors.clone(), representation: object.representation,
+        components: object.components.clone(), region_style, sampling: object.sampling, scale: requested_scale.to_bits(), bitmaps: images.clone() });
     if let Some(previews) = cache_key.as_ref().and_then(cached_render) { return Ok(previews); }
     let mut prepared = Vec::new();
     let mut component_failures = 0usize;
@@ -707,11 +804,11 @@ pub(crate) fn render_previews(object: &NativeNurbsObject, file: &CurveFile, mut 
     };
     if object.components.is_empty() {
         let mut source = |id: u64| images.iter().find(|(bitmap, _)| *bitmap == id).map(|(_, image)| Arc::clone(image));
-        for item in prepare_file(file, &object.representation, lookup_bitmap(&object.representation, &mut source), sampling, object)? { prepared.push((item, 1.0f32, NativeBlend::Normal)); }
+        for item in prepare_file(file, &object.representation, lookup_bitmap(&object.representation, region_bitmap, &mut source), sampling, object)? { prepared.push((item, 1.0f32, NativeBlend::Normal)); }
     } else {
         for component in &object.components {
             let mut source = |id: u64| images.iter().find(|(bitmap, _)| *bitmap == id).map(|(_, image)| Arc::clone(image));
-            match prepare_file(file, &component.representation, lookup_bitmap(&component.representation, &mut source), sampling, object) {
+            match prepare_file(file, &component.representation, lookup_bitmap(&component.representation, region_bitmap, &mut source), sampling, object) {
                 Ok(items) => { for item in items { prepared.push((item, component.opacity, component.blend)); } },
                 Err(error) => {
                     component_failures += 1;
@@ -789,7 +886,7 @@ mod tests {
     fn fixture() -> NativeNurbsObject {
         let curve = make_curve(&[(6.0, 12.0), (24.0, 4.0), (36.0, 20.0)]);
         NativeNurbsObject { id: 7, owner: NativeOwner::Layer(LayerId(4)), keyed: false, visible: true, transform: Affine::IDENTITY,
-            opacity: 1.0, sampling: NativeSampling::default(), placement: NativePlacement::AboveTimeline, stack_position: None, curve_file: serde_json::to_value(CurveFile::new(curve)).expect("fixture JSON"), frame_curve_files: BTreeMap::new(), tracks: Vec::new(), instance_overrides: BTreeMap::new(), anchors: Vec::new(), representation: NativeRepresentation::ColoredNurbs, components: Vec::new(), inactive_colored: BTreeMap::new() }
+            opacity: 1.0, sampling: NativeSampling::default(), placement: NativePlacement::AboveTimeline, stack_position: None, curve_file: serde_json::to_value(CurveFile::new(curve)).expect("fixture JSON"), frame_curve_files: BTreeMap::new(), tracks: Vec::new(), instance_overrides: BTreeMap::new(), anchors: Vec::new(), representation: NativeRepresentation::ColoredNurbs, components: Vec::new(), inactive_colored: BTreeMap::new(), sampled_debris_colors: BTreeMap::new(), region_styles: BTreeMap::new(), sampled_region_style: None }
     }
 
     #[test]
@@ -943,6 +1040,18 @@ mod tests {
     }
 
     #[test]
+    fn independent_debris_color_invalidates_preview_cache_without_recoloring_source() {
+        let (file, mut object) = hidden_source_fixture(DebrisDisplay::Normal, false);
+        object.sampled_debris_colors.insert(3,[1.0,0.0,0.0,1.0]);
+        let red = render_previews(&object,&file,|_|None).expect("red Debris");
+        object.sampled_debris_colors.insert(3,[0.0,1.0,0.0,1.0]);
+        let green = render_previews(&object,&file,|_|None).expect("green Debris");
+        assert!(red.iter().any(|t|t.pixels.rgba.chunks_exact(4).any(|p|p[3]>32 && p[0]>p[1])));
+        assert!(green.iter().any(|t|t.pixels.rgba.chunks_exact(4).any(|p|p[3]>32 && p[1]>p[0])));
+        assert_eq!(object.typed_curve_file().expect("unchanged authored file"),file);
+    }
+
+    #[test]
     fn outline_of_hidden_fill_only_source_is_visible_and_mute_is_not() {
         let (outline, object) = hidden_source_fixture(DebrisDisplay::Outline, true);
         let out = render_previews(&object, &outline, |_| None).expect("outline");
@@ -1006,7 +1115,7 @@ mod tests {
     fn symbol_definition_has_native_pixels_without_extra_layer() {
         let mut document = crate::Document::default();
         let symbol = crate::SymbolId(document.alloc_id());
-        document.library.push(Arc::new(crate::Symbol { usd: None,  id: symbol, name: "Root".into(), kind: Default::default(), linkage: None,
+        document.library.push(Arc::new(crate::Symbol { description: String::new(), usd: None,  id: symbol, name: "Root".into(), kind: Default::default(), linkage: None,
             scale_grid: None, scale_grid_kept: None, timeline: Default::default() }));
         let obj = fixture();
         let id = document.add_native_curve_file(NativeOwner::Symbol(symbol), "root".into(), obj.curve_file).expect("import");
@@ -1040,8 +1149,8 @@ mod view_tests {
     fn object(file: CurveFile, representation: NativeRepresentation) -> NativeNurbsObject {
         NativeNurbsObject { id: 5, owner: NativeOwner::Layer(LayerId(3)), keyed: false, visible: true,
             transform: Affine::IDENTITY, opacity: 1.0, sampling: NativeSampling::default(), placement: NativePlacement::AboveTimeline, stack_position: None,
-            curve_file: serde_json::to_value(file).expect("serialize"), frame_curve_files: BTreeMap::new(), tracks: Vec::new(), anchors: Vec::new(),
-            instance_overrides: BTreeMap::new(), anchors: Vec::new(), representation, components: Vec::new(), inactive_colored: BTreeMap::new() }
+            curve_file: serde_json::to_value(file).expect("serialize"), frame_curve_files: BTreeMap::new(), tracks: Vec::new(),
+            instance_overrides: BTreeMap::new(), anchors: Vec::new(), representation, components: Vec::new(), inactive_colored: BTreeMap::new(), sampled_debris_colors: BTreeMap::new(), region_styles: BTreeMap::new(), sampled_region_style: None }
     }
     fn alpha_at(tiles: &[NativePreview], x: i32, y: i32) -> u8 {
         for tile in tiles {
@@ -1140,6 +1249,20 @@ mod view_tests {
         let tiles = render_previews(&obj, &file, |_| None).expect("region tiles");
         assert!(tiles.iter().any(|p| p.pixels.rgba.chunks_exact(4).any(|px| px[3] > 0)));
         assert_eq!(obj.curve_file, original);
+    }
+    #[test]
+    fn region_bitmap_fill_preserves_alpha_and_tracks_resolution() {
+        let mut file=CurveFile::new(closed_curve(70.0,70.0,50.0));
+        file.curves.push(CurveRecord {id:NodeId(2),name:"inner".into(),curve:closed_curve(70.0,70.0,15.0)});
+        let mut o=object(file.clone(),NativeRepresentation::Region {outer:1,inner:2});
+        let mut style=crate::native_nurbs::NativeRegionStyle::new(Paint::solid(Color::WHITE));
+        style.bitmap=Some(8); o.region_styles.insert(1,style);
+        let image=Arc::new(Pixels {width:1,height:1,rgba:vec![255,0,0,128]});
+        let tiles=render_previews(&o,&file,|id| (id==8).then(||image.clone())).unwrap();
+        let center=raster_rgba(&tiles,70,70);
+        assert!(center[0]>240 && center[1]<5 && (126..=129).contains(&center[3]));
+        let zoom=with_native_display_scale(2.0,||render_previews(&o,&file,|_|Some(image.clone()))).unwrap();
+        assert!(zoom.iter().map(|t|u64::from(t.pixels.width)*u64::from(t.pixels.height)).sum::<u64>()>tiles.iter().map(|t|u64::from(t.pixels.width)*u64::from(t.pixels.height)).sum::<u64>());
     }
     #[test]
     fn separate_bitmap_resources_are_looked_up_per_component() {

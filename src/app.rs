@@ -135,6 +135,16 @@ impl Tool {
             Tool::Zoom => Some("Z"),
         }
     }
+    /// The two shared toolbar buttons keep their shortcuts; only their workflow changes.
+    pub fn hint_for(self, system: prefs::BoneSystem) -> &'static str {
+        match (self, system) {
+            (Tool::Bone, prefs::BoneSystem::Legacy) => tr_noop!("Drag from a shape, symbol instance or Native NURBS to draw a legacy bone; drag from a bone tip to continue. Use Selection to pose."),
+            (Tool::Bind, prefs::BoneSystem::Legacy) => tr_noop!("Pick a legacy shape bone, then click or box its points to bind them, or paint weights in Properties."),
+            (Tool::Bind, prefs::BoneSystem::LayerRig) => tr_noop!("Pick a LayerRig bone or joint to inspect its automatically calculated influences on the artwork layer."),
+            _ => self.hint(),
+        }
+    }
+
     /// English (a key): translate where it is drawn with `crate::i18n::t`.
     pub fn hint(self) -> &'static str {
         match self {
@@ -274,6 +284,7 @@ pub enum Drag {
     Shape { start: egui::Pos2, cur: egui::Pos2 },
     /// A Craft NURBS CV whose local position is being edited with the native tool.
     NativeControl { native: u64, curve: u64, index: usize },
+    NativeAttachment { native: u64, target: anicraft_engine::doc::NativeTarget, kind: u32 },
     /// Ctrl+horizontal drag edits the rational weight, leaving the CV position unchanged.
     NativeWeight { native: u64, curve: u64, index: usize, last: egui::Pos2 },
     /// Selection tool drags the authored native object without editing any CV.
@@ -511,6 +522,9 @@ pub struct App {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) remote: Option<crate::remote::Remote>,
     pub s: Session,
+    /// Explicit approval of interactive Python validators, scoped to the document session
+    /// and exact layout/module source. Never serialized with the document.
+    pub(crate) puppet_validation_trust: std::collections::HashSet<(u64, String, String, String)>,
     pub tool: Tool,
     pub view: StageView,
     pub home_fit: Option<HomeFit>,
@@ -527,6 +541,7 @@ pub struct App {
     pub native_color_popup: Option<(u64, u64, usize, egui::Pos2)>,
     /// Appearance inherited by the next curve authored in this session.
     pub native_last_style: Option<craft_nurbs::model::Appearance>,
+    pub native_last_opacity: f32,
     /// The shape hint a right-click landed on (its menu is showing).
     pub hint_menu: Option<usize>,
     pub playing: bool,
@@ -1005,6 +1020,7 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             remote: None,
             s: session,
+            puppet_validation_trust: Default::default(),
             tool: Tool::Select,
             view: StageView { zoom: 1.0, pixels_per_point: None, pan: egui::Vec2::ZERO, fit: true, fitted: None, clip_to_stage: false },
             home_fit: None,
@@ -1016,6 +1032,7 @@ impl App {
             native_edit_set: Vec::new(),
             native_color_popup: None,
             native_last_style: None,
+            native_last_opacity: 1.0,
             hint_menu: None,
             playing: false,
             looping: true,
@@ -1580,6 +1597,19 @@ impl App {
         let p = p.sanitized();
         if p == self.prefs {
             return;
+        }
+        if p.bone_system != self.prefs.bone_system {
+            if self.bone_draft.is_some() || self.drag != Drag::None {
+                self.status_err(tr!("Finish the active Stage gesture or bone draft before changing the bone system."));
+                return;
+            }
+            // UI selection is not document data. Never convert existing armatures.
+            self.bone_sel = None;
+            self.bone_multi.clear();
+            self.joint_sel = None;
+            self.angle_link_sel = None;
+            self.bind.point = None;
+            crate::bone_tool::invalidate_binding_preview();
         }
         self.prefs = p;
         self.apply_prefs(ctx);
@@ -3304,6 +3334,7 @@ impl App {
                 crate::bone_tool::select(self, self.s.layer, Some(anicraft_engine::doc::BoneId(b3)));
             }
             Some("shapebones") => {
+                self.prefs.bone_system = prefs::BoneSystem::Legacy;
                 // A tail with bones inside it (ADR 0071): four bones, curled at frame 1 and the
                 // other way at frame 24, the second bone picked with the Bind tool in hand.
                 self.run("layer.new", json!({"name": "Tail"}));
@@ -3383,6 +3414,7 @@ impl App {
                 crate::bone_tool::select(self, self.s.layer, Some(anicraft_engine::doc::BoneId(neck)));
             }
             Some("shapeweights") => {
+                self.prefs.bone_system = prefs::BoneSystem::Legacy;
                 // Painted weights (ADR 0090): the tail of `shapebones` at rest, a point added to
                 // its outline with Subselection, and the second bone's weights mid-stroke with
                 // the Bind tool's brush, shown as a heat map.
@@ -4698,6 +4730,8 @@ impl App {
         if self.modal_open() || self.key_capture.is_some() {
             return;
         }
+        // Authored metadata has its own stable TextEdit focus, including clipboard keys.
+        if crate::panels::description_has_keyboard(ctx) { return; }
         // The script editor and the read-only transcript own their text shortcuts.
         // In particular, don't turn clipboard events into document commands.
         #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
@@ -4925,7 +4959,7 @@ impl App {
             if own {
                 self.s.begin_gesture(tr_noop!("Move")); // i18n-exempt: an undo label (the engine's English, translated where shown)
             }
-            self.run("element.translate", json!({"dx": nudge.x, "dy": nudge.y}));
+            crate::puppet_ui::interactive_transform(self, "element.translate", json!({"dx": nudge.x, "dy": nudge.y}));
             self.drop_raw();
             if own {
                 self.s.end_gesture();

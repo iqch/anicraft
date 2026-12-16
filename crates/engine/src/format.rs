@@ -10,7 +10,12 @@ use std::sync::Arc;
 
 /// The newest envelope version this build reads (v1 inline paths; v2 shared path table; v3
 /// named scene timelines; v4 mixed armatures, ADR 0098; v5 authored native NURBS; v6 animated native bindings).
-pub const FORMAT_VERSION: u32 = 10;
+pub const FORMAT_VERSION: u32 = 15;
+pub const NATIVE_REGION_STYLE_VERSION: u32 = 15;
+pub const FRAME_PYTHON_VERSION: u32 = 14;
+pub const FRAME_SYMBOL_DESCRIPTION_VERSION: u32 = 13;
+pub const PUPPET_ANIMATION_VERSION: u32 = 12;
+pub const PUPPET_CONTROLS_VERSION: u32 = 11;
 /// Scene Extension metadata must not be silently discarded by older builds.
 pub const SCENE_EXTENSION_VERSION: u32 = 10;
 /// Instance-specific Puppet phases must not be silently discarded by an older build.
@@ -32,6 +37,11 @@ pub const MIXED_ARMATURES_VERSION: u32 = 4;
 /// that uses nothing new still opens in earlier builds, and one that does is refused by them
 /// with a message naming the version instead of opening with parts missing.
 pub fn version_for(doc: &Document) -> u32 {
+    if doc.native_objects.iter().any(|o| !o.region_styles.is_empty()) { return NATIVE_REGION_STYLE_VERSION; }
+    if has_frame_python(doc) { return FRAME_PYTHON_VERSION; }
+    if has_frame_symbol_descriptions(doc) { return FRAME_SYMBOL_DESCRIPTION_VERSION; }
+    if has_puppet_animation(doc) { return PUPPET_ANIMATION_VERSION; }
+    if has_puppet_controls(doc) { return PUPPET_CONTROLS_VERSION; }
     if doc.scenes.iter().any(|scene|scene.extension.is_some()) { return SCENE_EXTENSION_VERSION; }
     if has_puppet_phases(doc) { return PUPPET_PHASE_VERSION; }
     if doc.native_objects.iter().any(|o| o.keyed) || doc.timelines().any(|tl| tl.layers.iter().any(|layer| layer.keyframes.iter().any(|key| !key.native_ids.is_empty()))) { return NATIVE_KEYFRAME_VERSION; }
@@ -39,6 +49,33 @@ pub fn version_for(doc: &Document) -> u32 {
     if doc.native_objects.iter().any(|o| !o.tracks.is_empty() || !o.anchors.is_empty() || !o.instance_overrides.is_empty() || o.representation != anicraft_doc::NativeRepresentation::ColoredNurbs || !o.components.is_empty() || !o.inactive_colored.is_empty()) { NATIVE_DYNAMIC_VERSION }
     else if !doc.native_objects.is_empty() { NATIVE_NURBS_VERSION }
     else if doc.has_mixed_armatures() { MIXED_ARMATURES_VERSION } else { BASE_VERSION }
+}
+
+fn has_frame_python(doc: &Document) -> bool {
+    doc.timelines().any(|tl| tl.layers.iter().any(|l| l.keyframes.iter().any(|k| !k.python_source.is_empty())))
+}
+
+fn has_frame_symbol_descriptions(doc: &Document) -> bool {
+    doc.library.iter().any(|s| !s.description.is_empty())
+        || doc.timelines().any(|tl| tl.layers.iter().any(|l| l.keyframes.iter().any(|k| !k.description.is_empty())))
+}
+
+fn has_puppet_animation(doc:&Document)->bool{
+    fn scan(tl:&anicraft_doc::Timeline)->bool{
+        tl.layers.iter().any(|l|l.keyframes.iter().any(|k|!k.puppet_selectable.is_empty()||k.motion.as_ref().is_some_and(|m|!m.puppet_tracks.is_empty())||k.elements.iter().any(|e|match &e.kind{anicraft_doc::ElementKind::Group{members}=>scan(members),_=>false})))
+    }
+    doc.timelines().any(scan)
+}
+
+fn has_puppet_controls(doc: &Document) -> bool {
+    fn in_timeline(tl: &anicraft_doc::Timeline) -> bool {
+        tl.layers.iter().any(|l| l.puppet_labels || l.keyframes.iter().any(|k| !k.puppet_controls.is_empty() || k.elements.iter().any(|e| match &e.kind {
+            anicraft_doc::ElementKind::Symbol { playback, .. } => !playback.puppet_values.is_empty(),
+            anicraft_doc::ElementKind::Group { members } => in_timeline(members),
+            _ => false,
+        })))
+    }
+    doc.timelines().any(in_timeline)
 }
 
 fn has_puppet_phases(doc: &Document) -> bool {
@@ -326,6 +363,19 @@ pub fn from_json(text: &str) -> Result<Document, EngineError> {
         return Err(EngineError::Format(format!("file version {} is newer than this AniCraft (supports {FORMAT_VERSION}): open it with the AniCraft that saved it, or a newer one", env.version)));
     }
     let mut doc = env.document.ok_or_else(|| EngineError::Format("the file has no document".into()))?;
+    if env.version < NATIVE_REGION_STYLE_VERSION && doc.native_objects.iter().any(|o| !o.region_styles.is_empty()) {
+        return Err(EngineError::Format("native Region material keys require .anicraft format version 15".into()));
+    }
+    if env.version < FRAME_PYTHON_VERSION && has_frame_python(&doc) {
+        return Err(EngineError::Format("frame Python modules require .anicraft format version 14".into()));
+    }
+    if env.version < FRAME_SYMBOL_DESCRIPTION_VERSION && has_frame_symbol_descriptions(&doc) {
+        return Err(EngineError::Format("frame and symbol descriptions require .anicraft format version 13".into()));
+    }
+    if env.version < PUPPET_ANIMATION_VERSION && has_puppet_animation(&doc) {return Err(EngineError::Format("Puppet animation and selectable children require .anicraft format version 12".into()));}
+    if env.version < PUPPET_CONTROLS_VERSION && has_puppet_controls(&doc) {
+        return Err(EngineError::Format("Puppet controls require .anicraft format version 11".into()));
+    }
     if env.version < SCENE_EXTENSION_VERSION && doc.scenes.iter().any(|scene|scene.extension.is_some()) {
         return Err(EngineError::Format("linked Scene Extensions require .anicraft format version 10".into()));
     }

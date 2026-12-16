@@ -46,7 +46,7 @@ pub fn shown(app: &App) -> Vec<Shown> {
         .iter()
         .enumerate()
         .rev()
-        .filter(|(i, l)| l.kind == LayerKind::Armature && l.visible && !tl.hidden_by_folder(*i))
+        .filter(|(i, l)| l.kind == LayerKind::Armature && l.visible && !tl.hidden_by_folder(*i) && tool_accepts_layer(app, l))
         .filter_map(|(_, l)| {
             let arm = l.bone_data()?;
             // Exactly the same final pose as the host artwork: bone keys,
@@ -64,8 +64,19 @@ pub fn shown(app: &App) -> Vec<Shown> {
 /// independently stored LayerRig; historical hand-binding is not invoked on
 /// the modern layer-wide rig.
 pub fn modern_active(app: &App) -> bool {
-    let tl = app.s.timeline();
-    tl.layer(app.s.layer).is_some_and(|layer| layer.is_layer_rig() || tl.bone_sublayer(layer.id).is_some())
+    app.prefs.bone_system == crate::prefs::BoneSystem::LayerRig
+}
+
+/// Bone/Bind target only the selected authoring system. Ordinary Selection
+/// continues to pose existing rigs according to their actual stored kind.
+fn tool_accepts_layer(app: &App, layer: &Layer) -> bool {
+    !matches!(app.tool, Tool::Bone | Tool::Bind) || app.prefs.bone_system.accepts(layer.is_layer_rig())
+}
+
+/// The legacy engine moves authored shapes/instances into a legacy armature.
+/// Do not steal artwork already owned by a modern rig (even in its rest pose).
+fn legacy_artwork(app: &App, layer: &Layer) -> bool {
+    !layer.is_layer_rig() && app.s.timeline().bone_sublayer(layer.id).is_none()
 }
 
 /// What part of a bone a point is on.
@@ -88,7 +99,7 @@ pub enum RigPick {
 /// bone child). Look at all visible endpoints rather than only bone tails.
 pub fn hit_joint(app: &App, xf: Xf, p: Pos2) -> Option<(LayerId, ElementId)> {
     for s in shown(app).iter().rev().filter(|s| !s.locked && s.opacity > 0.001) {
-        let Some(arm) = app.s.timeline().layer(s.layer).and_then(|l| l.bone_data()) else { continue };
+        let Some(arm) = app.s.timeline().layer(s.layer).filter(|l| l.is_layer_rig()).and_then(|l| l.bone_data()) else { continue };
         let mut nearest: Option<(ElementId, f32)> = None;
         for at in &s.bones {
             let Some(bone) = arm.bone(at.id) else { continue };
@@ -220,6 +231,7 @@ fn item_at(app: &App, sp: Vec2, slop: f32, skip: Option<ElementId>, want: impl F
             continue;
         }
         let Some(layer) = tl.layer(item.layer).filter(|l| !l.locked && !tl.locked_by_folder(l.id)) else { continue };
+        if app.tool == Tool::Bone && !modern_active(app) && !legacy_artwork(app, layer) { continue; }
         if item.clip.is_some_and(|c| !dl.clip_contains(c, sp)) {
             continue;
         }
@@ -258,7 +270,7 @@ pub fn select(app: &mut App, layer: LayerId, bone: Option<BoneId>) {
 /// at a layer rig's root where no incoming bone exists.
 pub fn select_joint(app: &mut App, layer: LayerId, joint: ElementId) {
     let exists = app.s.timeline().layer(layer).and_then(|l| l.bone_data()).is_some_and(|arm| arm.contains(joint));
-    if !exists { return; }
+    if !exists || !app.s.timeline().layer(layer).is_some_and(Layer::is_layer_rig) { return; }
     app.bone_sel = None;
     app.bone_multi.clear();
     app.angle_link_sel = None;
@@ -468,7 +480,42 @@ fn tpose_joint_drag(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
     Some(Drag::BoneRestJoint { bone, end })
 }
 
+fn legacy_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Drag {
+    if let Some(d) = falloff_drag_start(app, xf, press) { return d; }
+    if let Some((layer, parent, Part::End)) = hit(app, xf, press) {
+        let Some(bone) = app.s.timeline().layer(layer).and_then(|l| l.bone_data()).and_then(|arm| arm.bone(parent)) else { return Drag::None; };
+        let Some(at) = shown(app).into_iter().find(|s| s.layer == layer).and_then(|s| s.bones.into_iter().find(|b| b.id == parent)) else { return Drag::None; };
+        let head = pos2(at.tail.x, at.tail.y);
+        if let Some(native) = bone.native {
+            let Some(curve) = app.s.doc.native_object(native).and_then(|o| o.anchors.iter().find(|a| a.bone == parent)).map(|a| a.curve) else { return Drag::None; };
+            return Drag::NativeBone { native, curve, parent: Some(parent), head, cur: head };
+        }
+        return Drag::Bone { from: bone.child, parent: Some(parent), head, cur: head };
+    }
+    let point = xf.to_stage(press);
+    let head = pos2(point.x, point.y);
+    let native_hit = crate::native_tool::hit_curve(app, press, |p| xf.to_screen(p)).map(|(n,c,_)| (n,c))
+        .or_else(|| crate::native_tool::hit_fill(app, press, |p| xf.to_screen(p)));
+    if let Some((native, curve)) = native_hit {
+        let owner = app.s.doc.native_object(native).map(|o| o.owner);
+        let layer = match owner {
+            Some(anicraft_engine::doc::NativeOwner::Layer(layer)) => Some(layer),
+            Some(anicraft_engine::doc::NativeOwner::Symbol(_)) => Some(app.s.layer),
+            None => None,
+        };
+        if layer.and_then(|id| app.s.timeline().layer(id)).is_some_and(|l| legacy_artwork(app, l) && !l.locked && !app.s.timeline().locked_by_folder(l.id)) {
+            return Drag::NativeBone { native, curve, parent: None, head, cur: head };
+        }
+        return Drag::None;
+    }
+    if let Some((_, from)) = item_at(app, point, 3.0 / xf.zoom.max(1e-3), None, rig_target) {
+        return Drag::Bone { from, parent: None, head, cur: head };
+    }
+    Drag::None
+}
+
 pub fn drag_start(app: &mut App, xf: Xf, press: Pos2) -> Drag {
+    if !modern_active(app) { return legacy_drag_start(app, xf, press); }
     // Draft handles take priority over the underlying completed rig. Moving a
     // draft joint must never rewrite the rest bind of an existing joint.
     if let Some(draft) = &app.bone_draft {
@@ -489,6 +536,7 @@ pub fn drag_start(app: &mut App, xf: Xf, press: Pos2) -> Drag {
 /// Place the next joint with a click. A bone tip can be selected first, then
 /// construction continues from its saved rest joint on the next click.
 pub fn draft_click(app: &mut App, xf: Xf, screen: Pos2) {
+    if !modern_active(app) { click(app, xf, screen, false); return; }
     if falloff_hit(app, xf, screen).is_some() || attraction_hit(app, xf, screen).is_some() || pushup_radius_hit(app, xf, screen).is_some() { return; }
     let point = xf.to_stage(screen);
     if !point.x.is_finite() || !point.y.is_finite() { return; }
@@ -602,6 +650,7 @@ fn added(app: &mut App, v: &serde_json::Value, hint: String) {
 ///   it continues inside the shape.
 pub fn drag_end(app: &mut App, xf: Xf, from: ElementId, parent: Option<BoneId>, head: Pos2, cur: Pos2) {
     let tail = Vec2::new(cur.x, cur.y);
+    if modern_active(app) || tail.distance(Vec2::new(head.x, head.y)) < 1.0 { return; }
     let slop = 3.0 / xf.zoom.max(1e-3);
     let undo = app.undo_key();
     // Whether the bone can go on inside a shape: it began in one, or on the end of a bone that
@@ -650,6 +699,7 @@ pub fn drag_end(app: &mut App, xf: Xf, from: ElementId, parent: Option<BoneId>, 
 /// Draw a real bone with a virtual joint chain on the NURBS owner. The engine validates
 /// the curve and binds the nearest authored main anchor; no Shape is inserted.
 pub fn native_drag_end(app: &mut App, native: u64, curve: u64, parent: Option<BoneId>, head: Pos2, cur: Pos2) {
+    if modern_active(app) || head.distance(cur) < 1.0 { return; }
     let undo = app.undo_key();
     if let Some(result) = app.run("bone.add_native", json!({"native": native, "curve": curve, "parent": parent.map(|id| id.0), "head": [head.x, head.y], "tail": [cur.x, cur.y]})) {
         added(app, &result, tr!("Added a native NURBS bone and bound its main control anchor. Drag its end to continue the chain; use Selection to pose it on the Timeline. {undo} to undo.", undo = undo));
@@ -874,6 +924,14 @@ fn sibling_bone(arm: &Armature, bone: BoneId, direction: Key) -> Option<BoneId> 
 /// different bones. Horizontal arrows stay on bone siblings.
 fn bone_navigation(arm: &Armature, bone: BoneId, direction: Key) -> Option<RigNode> {
     let b = arm.bone(bone)?;
+    if !arm.is_layer_rig() {
+        return match direction {
+            Key::ArrowUp => arm.bone_into(b.parent).map(|p| RigNode::Bone(p.id)),
+            Key::ArrowDown => arm.bones.iter().find(|child| child.parent == b.child).map(|child| RigNode::Bone(child.id)),
+            Key::ArrowLeft | Key::ArrowRight => sibling_bone(arm, bone, direction).map(RigNode::Bone),
+            _ => None,
+        };
+    }
     match direction {
         Key::ArrowUp => Some(RigNode::Joint(b.child)),
         Key::ArrowDown => Some(RigNode::Joint(b.parent)),
@@ -969,8 +1027,10 @@ pub fn upkeep(app: &mut App) {
     let tl = app.s.timeline();
     // A locked armature must lose its selection immediately. Its guides may
     // remain visible, but must never keep a stale selected joint/bone.
+    let system = app.prefs.bone_system;
+    let filter_system = matches!(app.tool, Tool::Bone | Tool::Bind);
     let visible = |id: LayerId| tl.layers.iter().position(|layer| layer.id == id).is_some_and(|i| {
-        tl.layers[i].visible && !tl.layers[i].locked && !tl.hidden_by_folder(i) && !tl.locked_by_folder(id)
+        (!filter_system || system.accepts(tl.layers[i].is_layer_rig())) && tl.layers[i].visible && !tl.layers[i].locked && !tl.hidden_by_folder(i) && !tl.locked_by_folder(id)
             && !tl.layers[i].parent.and_then(|parent| tl.layer(parent)).is_some_and(|parent| parent.locked)
     });
     if let Some(id) = app.bone_sel {
@@ -1201,8 +1261,8 @@ fn calculate_preview(task: PreviewTask) -> PreviewResult {
 
 fn current_preview(app: &App, painter: &egui::Painter) -> Option<std::sync::Arc<PreviewResult>> {
     let timeline = app.s.timeline();
-    let layer = timeline.layers.iter().find(|layer| layer.is_layer_rig() && layer.parent == Some(app.s.layer) && layer.bone_data().is_some_and(|arm| arm.t_pose))
-        .or_else(|| timeline.layers.iter().find(|layer| layer.is_layer_rig() && layer.bone_data().is_some_and(|arm| arm.t_pose)))?;
+    let layer = timeline.layers.iter().find(|layer| layer.is_layer_rig() && tool_accepts_layer(app, layer) && layer.parent == Some(app.s.layer) && layer.bone_data().is_some_and(|arm| arm.t_pose))
+        .or_else(|| timeline.layers.iter().find(|layer| layer.is_layer_rig() && tool_accepts_layer(app, layer) && layer.bone_data().is_some_and(|arm| arm.t_pose)))?;
     PREVIEW.with(|cell| {
         let mut state = cell.borrow_mut();
         let arm = layer.bone_data()?;
@@ -1422,6 +1482,7 @@ fn draw_tpose_onion(app: &App, painter: &egui::Painter, xf: Xf) {
     let mut timeline = app.s.timeline().clone();
     let mut hosts = Vec::new();
     for child in &mut timeline.layers {
+        if !tool_accepts_layer(app, child) { continue; }
         if let Some(arm) = child.bone_data().filter(|a| a.t_pose && child.is_layer_rig()) {
             if let Some(host) = child.parent {
                 hosts.push(host);
@@ -1552,6 +1613,45 @@ mod tests {
         app.run("draw.path", json!({"d":"M40 40 L80 40 L80 90 Z", "fill":"#335577", "object":true})).expect("shape");
         app.tool = Tool::Bone;
         app
+    }
+
+    #[test]
+    fn shared_bone_tool_switches_authoring_without_converting_existing_rigs() {
+        use crate::prefs::BoneSystem;
+        let mut app = app();
+        let ctx = egui::Context::default();
+        let mut prefs = app.prefs.clone();
+        prefs.bone_system = BoneSystem::Legacy;
+        app.set_prefs(&ctx, prefs);
+        // The same Stage entry points now start and commit a legacy shape bone.
+        let mut drag = drag_start(&mut app, XF, pos2(70.0, 45.0));
+        drag_to(&mut app, &mut drag, pos2(76.0, 68.0));
+        let Drag::Bone { from, parent, head, cur } = drag else { panic!("legacy shape drag"); };
+        drag_end(&mut app, XF, from, parent, head, cur);
+        let legacy = app.s.layer;
+        assert!(app.s.timeline().layer(legacy).is_some_and(|l| l.armature.is_some() && !l.is_layer_rig()));
+        assert!(app.bone_draft.is_none());
+        app.tool = Tool::Bind;
+        assert!(!modern_active(&app));
+        assert!(shown(&app).iter().any(|s| s.layer == legacy));
+        let before = app.s.doc.clone();
+        let mut prefs = app.prefs.clone();
+        prefs.bone_system = BoneSystem::LayerRig;
+        app.set_prefs(&ctx, prefs);
+        assert_eq!(app.s.doc, before, "switching is not a document edit");
+        assert!(modern_active(&app));
+        assert!(!shown(&app).iter().any(|s| s.layer == legacy));
+        app.run("layer.new", json!({"name":"Modern artwork"})).expect("new host");
+        let host = app.s.layer;
+        app.tool = Tool::Bone;
+        draft_click(&mut app, XF, pos2(200.0, 200.0));
+        draft_click(&mut app, XF, pos2(260.0, 200.0));
+        assert!(finish_draft(&mut app));
+        let modern = app.s.timeline().bone_sublayer(host).expect("modern child").id;
+        assert!(shown(&app).iter().any(|s| s.layer == modern));
+        app.tool = Tool::Select;
+        assert!(shown(&app).iter().any(|s| s.layer == legacy));
+        assert!(shown(&app).iter().any(|s| s.layer == modern));
     }
 
     #[test]

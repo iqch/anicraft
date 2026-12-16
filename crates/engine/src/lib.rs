@@ -464,6 +464,7 @@ pub struct Session {
     pub layer_sel: Vec<LayerId>,
     /// Selected elements at the playhead, each with its layer (ADR 0044).
     pub selection: Selection,
+    pub(crate) puppet_child: Option<cmds_puppet::ChildSelection>,
     /// Bumped on every document change, undo and redo (UI invalidation).
     pub revision: u64,
     /// Stable for this Session document; replaced by New/Open, never serialized.
@@ -644,6 +645,7 @@ impl Session {
             frame: 0,
             layer,
             selection: Selection::default(),
+            puppet_child:None,
             revision: 1,
             object_document_id: state,
             state,
@@ -899,6 +901,13 @@ impl Session {
             return Err(EngineError::NeedsConfirmation(format!("{} {} (pass \"confirm\": true to proceed)", c.title, c.message)));
         }
         self.group_allows(&spec)?;
+        if self.puppet_child_target().is_none(){self.puppet_child=None;}
+        if self.puppet_child.is_some(){
+            if matches!(id,"element.select"|"element.select_all"|"edit.select_all"|"edit.deselect"|"symbol.exit"|"timeline.select"|"layer.select") || id.starts_with("scene.") || id.starts_with("file.") {self.puppet_child=None;}
+            else if spec.mutates && !matches!(id,"element.translate"|"modify.transform"|"element.set_puppet_value"|"element.set_puppet_values"|"element.remove_puppet_key"|"element.set_puppet_ease") && !id.starts_with("timeline."){
+                return Err(EngineError::State("Puppet child: only exposed properties are editable. Select the outer instance for other edits.".into()));
+            }
+        }
         // Inherited source layers are browsable but never editable through
         // generic layer, timeline or artwork commands. Only local overlays
         // may be changed; the override API is the explicit exception.
@@ -1526,6 +1535,7 @@ impl Session {
                 return Err(EngineError::State(format!("layer '{}' is in a locked folder", l.name)));
             }
         }
+        let sampled = tl.layer(self.layer).filter(|l|l.keyframe_at(frame).is_some_and(|k|k.tween.is_some()&&k.start!=frame)).and_then(|l|anicraft_doc::evaluate_layer_elements_in(&self.doc,l,frame)).map(|(_,e)|e.into_owned());
         // Through the fields, not `layer_mut`, so `motion_edit` can be set below.
         let (scene, active) = (self.scene, self.layer);
         let layer = crate::editing::edited_mut(&mut self.doc, scene, &self.editing)?.layer_mut(active).ok_or_else(|| EngineError::State(format!("no layer with id {}", active.0)))?;
@@ -1540,7 +1550,7 @@ impl Session {
         if needs_key {
             // Inside a tween: capture the tweened state. On an empty frame: start blank.
             let copy = layer.keyframe_at(frame).is_some();
-            cmds_timeline::insert_keyframe_at(layer, frame, copy)?;
+            cmds_timeline::insert_keyframe_with_sample(layer, frame, copy, sampled)?;
         }
         let idx = layer.keyframe_index_at(frame).ok_or_else(|| EngineError::State("no keyframe at the playhead".into()))?;
         let lid = layer.id;

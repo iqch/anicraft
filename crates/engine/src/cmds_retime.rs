@@ -166,6 +166,12 @@ fn join_pair(a: &Keyframe, b: &Keyframe) -> Result<Keyframe> {
     let (Some(ma), Some(mb)) = (&a.motion, &b.motion) else {
         return Err(EngineError::State(format!("the span at frame {shown} has no motion tween: Join Motion joins motion tweens")));
     };
+    if !b.python_source.is_empty() {
+        return Err(EngineError::State(format!("the keyframe at frame {shown} has Python source, which joining would drop: move it first")));
+    }
+    if !b.description.is_empty() {
+        return Err(EngineError::State(format!("the keyframe at frame {shown} has a description, which joining would drop: move it first")));
+    }
     if b.sound.is_some() || b.script.is_some() {
         return Err(EngineError::State(format!("the keyframe at frame {shown} has a sound or actions, which joining would drop: move them first")));
     }

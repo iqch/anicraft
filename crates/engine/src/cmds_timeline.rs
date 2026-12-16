@@ -2,7 +2,7 @@
 
 use crate::params::*;
 use crate::{CommandSpec, EngineError, MAX_FRAME, Result, Session};
-use anicraft_doc::{ElementId, ElementKind, Keyframe, Layer, LayerId, LayerKind, SymbolId, Tween, TweenKind, evaluate_layer_elements};
+use anicraft_doc::{Element, ElementId, ElementKind, Keyframe, Layer, LayerId, LayerKind, SymbolId, Tween, TweenKind, evaluate_layer_elements};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -437,6 +437,10 @@ fn remove_frame_at(layer: &mut Layer, frame: u32) -> Result<()> {
 /// Inserts a keyframe at `frame` (F6 when `copy`, F7 otherwise). Inside a tween the new key
 /// captures the tweened state, so the motion is unchanged.
 pub(crate) fn insert_keyframe_at(layer: &mut Layer, frame: u32, copy: bool) -> Result<()> {
+    insert_keyframe_with_sample(layer, frame, copy, None)
+}
+/// The session can supply a document-aware tween sample before borrowing its layer mutably.
+pub(crate) fn insert_keyframe_with_sample(layer: &mut Layer, frame: u32, copy: bool, sampled: Option<Vec<Arc<Element>>>) -> Result<()> {
     if frame > MAX_FRAME {
         return Err(EngineError::Param(format!("frame must be at most {MAX_FRAME}")));
     }
@@ -453,7 +457,7 @@ pub(crate) fn insert_keyframe_at(layer: &mut Layer, frame: u32, copy: bool) -> R
         }
         return Ok(());
     }
-    let elements = if copy { evaluate_layer_elements(layer, frame).map(|(_, e)| e.into_owned()) } else { None };
+    let elements = if copy { sampled.or_else(||evaluate_layer_elements(layer, frame).map(|(_, e)| e.into_owned())) } else { None };
     let native_ids = if copy { layer.keyframe_at(frame).or_else(|| layer.keyframes.iter().rev().find(|k| k.start < frame).map(|k| k.as_ref())).map(|k| k.native_ids.clone()).unwrap_or_default() } else { Vec::new() };
     // On an armature layer a copy keeps the pose the frame shows (tweened between keys).
     let pose = if copy { anicraft_doc::armature::pose_at(layer, frame) } else { None };
@@ -554,16 +558,21 @@ fn insert_keyframe(s: &mut Session, p: &Value) -> Result<Value> {
     for id in target_layers(s, p)? {
         crate::cmds_native_nurbs_ext::adopt_legacy_on_layer(s, id)?;
         for f in frame..=last {
+            let sampled = s.timeline().layer(id).filter(|l|l.keyframe_at(f).is_some_and(|k|k.tween.is_some()&&k.start!=f)).and_then(|l|anicraft_doc::evaluate_layer_elements_in(&s.doc,l,f)).map(|(_,e)|e.into_owned());
+            let puppet_keys = s.timeline().layer(id).map(|l|crate::cmds_puppet::motion_keys_at(&s.doc,l,f)).unwrap_or_default();
             {
                 let layer = s.layer_mut(Some(id))?;
                 // Inside a motion tween F6 keys every property there; the span stays whole.
-                if !crate::cmds_motion::key_all_at(layer, f) {
-                    insert_keyframe_at(layer, f, true)?;
+                if crate::cmds_motion::key_all_at(layer, f) {
+                    crate::cmds_puppet::apply_motion_keys(layer,f,puppet_keys)?;
+                } else {
+                    insert_keyframe_with_sample(layer, f, true, sampled)?;
                 }
             }
             // A USD symbol on this layer receives a view key on exactly the same
             // frame when the standard F6 command inserts its artwork key.
             key_usd_views(s,id,f);
+            crate::cmds_native_nurbs_ext::key_attachments_at(s,id,f)?;
         }
     }
     advanced(s, p, frame)

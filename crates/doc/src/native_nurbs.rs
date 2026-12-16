@@ -100,6 +100,34 @@ impl NativeSampling {
 fn is_default_sampling(value: &NativeSampling) -> bool { *value == NativeSampling::default() }
 
 
+/// Independent Region material. Its source contours keep their original appearance.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeRegionStyle {
+    pub paint: craft_nurbs::color::Paint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitmap: Option<u64>,
+    pub profile: craft_nurbs::colored::Profile,
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub opacity: f32,
+}
+impl NativeRegionStyle {
+    pub fn new(paint: craft_nurbs::color::Paint) -> Self {
+        Self { paint, bitmap: None, opacity: 1.0, profile: craft_nurbs::colored::Profile { points: vec![[0.0, 1.0], [1.0, 0.0]] } }
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.profile.valid(0.0, 1.0) || self.profile.points.first() != Some(&[0.0, 1.0]) || self.profile.points.last() != Some(&[1.0, 0.0]) {
+            return Err("Region blend profile must have endpoints (0,1) and (1,0) and ordered finite controls in [0,1]".into());
+        }
+        if !self.opacity.is_finite() || !(0.0..=1.0).contains(&self.opacity) { return Err("Region fill opacity must be 0..=1".into()); }
+        if self.bitmap == Some(0) || matches!(self.paint, craft_nurbs::color::Paint::Pattern { .. }) {
+            return Err("Region needs a solid/gradient paint or a document bitmap".into());
+        }
+        // Use the native paint sampler's existing material contract.
+        let _ = craft_nurbs::raster::paint_sampler(&self.paint, craft_nurbs::geom::Rect::new(0.0, 0.0, 1.0, 1.0))?;
+        Ok(())
+    }
+}
+
 /// An imported native geometry object. `curve_file` holds the *full* original CN.007 data
 /// tree including its authored curves, pasted subtrees, source curves, and debris bindings.
 /// No derived (frame-evaluated) geometry or pixel cache is stored here.
@@ -150,6 +178,14 @@ pub struct NativeNurbsObject {
     /// The active CurveFile contains only enabled strokes; re-enabling restores this data.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub inactive_colored: BTreeMap<u64, craft_nurbs::colored::ColorStroke>,
+    /// Evaluation-only color overrides; authored values are stored in NativeTrack.
+    #[serde(skip)]
+    pub sampled_debris_colors: BTreeMap<u64, [f32; 4]>,
+    /// Independent material snapshots keyed in the existing Timeline (one-based).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub region_styles: BTreeMap<u32, NativeRegionStyle>,
+    #[serde(skip)]
+    pub sampled_region_style: Option<NativeRegionStyle>,
 }
 
 fn visible() -> bool { true }
@@ -172,6 +208,23 @@ impl NativeNurbsObject {
         let root = source.get("root").and_then(Value::as_u64);
         source.get("curves").and_then(Value::as_array).and_then(|curves| curves.iter().find(|curve| curve.get("id").and_then(Value::as_u64) == root))
             .and_then(|curve| curve.get("name").and_then(Value::as_str)).filter(|name| !name.trim().is_empty()).unwrap_or_else(|| self.name())
+    }
+
+    /// Old Region bundles had no independent material; preserve their authored appearance.
+    pub fn legacy_region_style(file: &craft_nurbs::CurveFile) -> NativeRegionStyle {
+        use craft_nurbs::color::{Color, Paint};
+        let paint = file.curve(file.root).map(|root| {
+            if !root.appearance.fill.is_none() { root.appearance.fill.clone() }
+            else if !root.appearance.stroke.paint.is_none() { root.appearance.stroke.paint.clone() }
+            else { Paint::solid(Color::WHITE) }
+        }).unwrap_or_else(|| Paint::solid(Color::WHITE));
+        NativeRegionStyle::new(paint)
+    }
+    pub fn region_bitmap_ids(&self) -> impl Iterator<Item = u64> + '_ {
+        self.region_styles.values().filter_map(|style| style.bitmap)
+    }
+    pub fn effective_region_style(&self, file: &craft_nurbs::CurveFile) -> NativeRegionStyle {
+        self.sampled_region_style.clone().or_else(|| self.region_styles.get(&1).cloned()).unwrap_or_else(|| Self::legacy_region_style(file))
     }
 
     pub fn root_id(&self) -> Option<u64> { self.curve_file.get("root").and_then(Value::as_u64) }
@@ -202,7 +255,7 @@ impl NativeNurbsObject {
     }
 
     /// Hold the most recent frame-scoped authored state, falling back to the base
-    /// CurveFile. Animated numeric channels are applied *after* this lookup.
+    /// CurveFile. Appearance interpolation and animated numeric channels are applied *after* this lookup.
     pub fn typed_curve_file_at(&self, frame: u32) -> Result<craft_nurbs::CurveFile, String> {
         if frame == 0 { return Err("native frames are 1-based".into()); }
         let source = self.frame_curve_files.range(..=frame).next_back().map(|(_, value)| value).unwrap_or(&self.curve_file);
@@ -224,6 +277,14 @@ impl NativeNurbsObject {
             return Err("native transform and opacity must be finite (opacity in 0..=1)".into());
         }
         self.sampling.validate()?;
+        if self.region_styles.len() > 10_000 { return Err("too many Region material keys".into()); }
+        if !self.region_styles.is_empty() && (!matches!(self.representation, NativeRepresentation::Region { .. }) || !self.components.is_empty() || !self.region_styles.contains_key(&1)) {
+            return Err("Region material keys require a single Region and a frame-1 value".into());
+        }
+        for (&frame, style) in &self.region_styles {
+            if frame == 0 || frame > 1_000_000 { return Err("invalid Region material key frame".into()); }
+            style.validate()?;
+        }
         validate_curve_file(&self.curve_file)?;
         if self.frame_curve_files.len() > 10_000 { return Err("too many native frame states".into()); }
         for (&frame, source) in &self.frame_curve_files {
@@ -232,6 +293,11 @@ impl NativeNurbsObject {
             let text = serde_json::to_string(source).map_err(|error| error.to_string())?;
             let file = craft_nurbs::CurveFile::from_json(&text).map_err(|error| error.to_string())?;
             file.validate().map_err(|error| error.to_string())?;
+            if let NativeRepresentation::Region { outer, inner } = self.representation {
+                if outer == inner || ![outer, inner].iter().all(|id| file.curve(craft_nurbs::NodeId(*id)).is_some_and(|c| c.path.is_periodic())) {
+                    return Err("every Region frame requires both closed contours".into());
+                }
+            }
             // Animated CV bindings must keep their stable ids and indices on all frames.
             if !self.tracks.is_empty() || !self.anchors.is_empty() { self.validate_dynamic(&file)?; }
         }
@@ -373,7 +439,7 @@ impl Document {
                 record["name"] = Value::String(name);
             }
         }
-        let candidate = NativeNurbsObject { id: self.next_id.max(1), owner, keyed: false, visible: true, transform: Affine::IDENTITY, opacity: 1.0, sampling: NativeSampling::default(), placement: NativePlacement::AboveTimeline, stack_position: None, curve_file, frame_curve_files: BTreeMap::new(), tracks: Vec::new(), instance_overrides: BTreeMap::new(), anchors: Vec::new(), representation: NativeRepresentation::ColoredNurbs, components: Vec::new(), inactive_colored: BTreeMap::new() };
+        let candidate = NativeNurbsObject { id: self.next_id.max(1), owner, keyed: false, visible: true, transform: Affine::IDENTITY, opacity: 1.0, sampling: NativeSampling::default(), placement: NativePlacement::AboveTimeline, stack_position: None, curve_file, frame_curve_files: BTreeMap::new(), tracks: Vec::new(), instance_overrides: BTreeMap::new(), anchors: Vec::new(), representation: NativeRepresentation::ColoredNurbs, components: Vec::new(), inactive_colored: BTreeMap::new(), sampled_debris_colors: BTreeMap::new(), region_styles: BTreeMap::new(), sampled_region_style: None };
         candidate.validate()?;
         let id = self.alloc_id();
         Arc::make_mut(&mut self.native_objects).push(NativeNurbsObject { id, ..candidate });
@@ -406,6 +472,9 @@ impl Document {
         for o in self.native_objects.iter() {
             if !seen.insert(o.id) { return Err("duplicate native object id".into()); }
             o.validate()?;
+            for bitmap in o.region_bitmap_ids() {
+                if self.bitmap(crate::BitmapId(bitmap)).is_none() { return Err(format!("native Region {} refers to missing bitmap {bitmap}", o.id)); }
+            }
             for representation in std::iter::once(&o.representation).chain(o.components.iter().map(|c| &c.representation)) {
                 if let NativeRepresentation::RasterOnPath { bitmap, .. } = *representation {
                     if !self.bitmaps.iter().any(|b| b.id.0 == bitmap) { return Err(format!("native raster object {} refers to missing bitmap {}", o.id, bitmap)); }
@@ -451,7 +520,7 @@ mod tests {
     fn embedded_native_bundle_survives_document_roundtrip_without_losing_transparent_rgb() {
         let mut doc = Document::default();
         let symbol = crate::SymbolId(doc.alloc_id());
-        doc.library.push(Arc::new(crate::Symbol { usd: None,  id: symbol, name: "Test".into(), kind: Default::default(), linkage: None, scale_grid: None, scale_grid_kept: None, timeline: Default::default() }));
+        doc.library.push(Arc::new(crate::Symbol { description: String::new(), usd: None,  id: symbol, name: "Test".into(), kind: Default::default(), linkage: None, scale_grid: None, scale_grid_kept: None, timeline: Default::default() }));
         let id = doc.add_native_curve_file(NativeOwner::Symbol(symbol), "colored".into(), bundle()).unwrap();
         assert!(doc.native_object(id).is_some());
         let encoded = serde_json::to_string(&doc).unwrap();
@@ -466,7 +535,7 @@ mod tests {
     fn native_root_uses_only_the_authored_curve_name_even_in_legacy_documents() {
         let mut document = Document::default();
         let symbol = crate::SymbolId(document.alloc_id());
-        document.library.push(Arc::new(crate::Symbol { usd: None,  id: symbol, name: "Test".into(), kind: Default::default(), linkage: None, scale_grid: None, scale_grid_kept: None, timeline: Default::default() }));
+        document.library.push(Arc::new(crate::Symbol { description: String::new(), usd: None,  id: symbol, name: "Test".into(), kind: Default::default(), linkage: None, scale_grid: None, scale_grid_kept: None, timeline: Default::default() }));
         let id = document.add_native_curve_file(NativeOwner::Symbol(symbol), "Red legacy instance".into(), bundle()).unwrap();
         let mut object = document.native_object(id).unwrap().clone();
         assert_eq!(object.name(), "Base");

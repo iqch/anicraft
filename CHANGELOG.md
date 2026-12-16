@@ -1,3 +1,46 @@
+# AC-R243 — 2026-12-16 — compiler warning cleanup
+
+- Use egui 0.37 global IDs instead of deprecated `Id::new`; retain stable ID inputs. Move test-only imports into tests, remove an unnecessary mutable binding and route render context tests through the production function.
+- The optional external Craft font input remains a build-environment requirement; missing fonts are still reported rather than hidden. Windows rebuild pending.
+
+# AC-R242 — 2026-12-16 — egui 0.37 Properties build fix
+
+- Require `Debug` as well as `Hash` for the ID salts passed through `compact_row`, `paint_toggle` and `stroke_end_controls`, matching egui 0.37 `AsIdSalt`. No runtime behavior or dependency changes. Windows rebuild pending.
+
+# AC-R241 — 2026-12-16 — Native NURBS appearance and compact Properties
+
+- Separate active Build drafts from selected committed curves; update preview material/opacity immediately and retain them at commit. Enable nonzero stroke width when restoring a previously zero-width disabled stroke.
+- Show non-interactive Selection frames around main contours, excluding Pasted and Debris; retain composed bounds for picking and Free Transform.
+- Compact related CV, attachment, keying, appearance and stroke-end controls into horizontal rows; scroll when the dock is narrow.
+- Add regression scenarios for material reaching rendered pixels after Build and base-only selection bounds. No dependency change; compile and GUI acceptance pending.
+
+# AC-R240 — 2026-12-16 — documentation synchronization (runtime R239)
+
+- Update README, upstream proposal/issue, engineering index, attachment workflow and acceptance handoff to cover R235–R239. No runtime or dependency changes.
+- Distinguish shared CN.011 Corner correction from the supplied host lockfile and unconfirmed integration.
+
+## AC-R239 — Debris extraction, explicit phase values and Build/Edit gestures
+
+- Side-by-side selectors, hidden phase source filtering, current-frame `native.extract_debris`, target selection and unique numeric phase coordinates, corrected Build/Edit mouse routing.
+
+## AC-R238 — endpoint guides, signed scale, CV style, key isolation and selection
+
+- Orange open-paste endpoints in Edit, Position preserving domain width across periodic seams, signed Scale, keyed Weight and stepped Corner, preservation of existing keys, composed contour picking and Shift selection.
+
+## AC-R237 — attachment CV animation
+
+- Binding-space U/Length, Tangent and Normal corrections, per-CV Stage and Properties editing, Key CV/Reset CV and F6 support; shared corrections across compatible Debris phases.
+
+## AC-R236 — Debris and attachment lifecycle/animation
+
+- Add Debris and phases; globally remove attachments and their tracks; key attachment state, evaluate domains together and include attachments in fast contour preview.
+
+## AC-R235 — create pasted curves
+
+- Select base and source; bind open replacement or closed attached contour using native geometry; current-key source consumption and Undo.
+
+See [attachment contract](docs/iqch/native-nurbs-attachments.md). These entries are source history, not build or release acceptance.
+
 # AC-R218 — 2026-12-10 — MovieClip instance playback speed in Properties
 
 - Fix `element.set_movieclip_timing`: the command now accepts instances of linked scene MovieClips and linked Library MovieClips, whose definitions live in `resolved_symbols`, just like the renderer and Properties panel. Source/reference files are never rewritten: only the host instance's `MovieClipTiming` changes.

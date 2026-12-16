@@ -120,6 +120,8 @@ fn patch_key(l: &mut Layer, start: u32, changes: &serde_json::Map<String, Value>
     for (key,v) in changes {
         match key.as_str() {
             "label" => k.label = string(v,key,256)?,
+            "description" => k.description = string(v,key,65536)?,
+            "python_source" => { let text = string(v,key,4*1024*1024)?; if text.len()>4*1024*1024 || text.contains('\0') { return Err(param("Invalid frame Python source")); } k.python_source=text; },
             "tween_orient" => k.tween.as_mut().ok_or_else(||state("Keyframe has no classic/shape tween"))?.orient=typed(v,key)?,
             "tween_keep_area" => k.tween.as_mut().ok_or_else(||state("Keyframe has no classic/shape tween"))?.keep_area=typed(v,key)?,
             "tween_easing" => {

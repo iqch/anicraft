@@ -18,7 +18,7 @@ use crate::actions::as3::ir::{Base, Function, ListenEvent, Place, Prop, Value};
 use crate::actions::as3::run::{self, Stop, World};
 use crate::actions::as3::{Compiled, Decls, Problem};
 use crate::actions::{Action, ButtonEvent, EventHandler, FrameRef, FrameScript, PluginScript, Property, Seg, Target};
-use crate::eval::{Play, Work, evaluate_shown, evaluate_symbol, guide_walk};
+use crate::eval::{Play, Work, evaluate_shown_in, evaluate_symbol, guide_walk};
 use crate::field::{Changed, Edit, Editor, FieldLook, FieldState, chars, fit, scroll_to_caret};
 use crate::html_text::{self, RichStyles};
 use crate::sound::Started;
@@ -606,7 +606,7 @@ fn walk(doc: &Document, st: &PlayerState, tl: &Timeline, frame: u32, parent: usi
         let hit = hittable && layer.kind != LayerKind::Mask;
         let path_walk = layer.parent.and_then(|p| tl.layer(p)).filter(|g| g.kind == LayerKind::Guide).and_then(|g| guide_walk(g, frame));
         let Some(drawn_frame) = layer.displayed_frame(frame) else { continue };
-        let Some((kf_start, els)) = evaluate_shown(layer, drawn_frame, path_walk.as_ref(), doc.stage.fps) else { continue };
+        let Some((kf_start, els)) = evaluate_shown_in(doc, layer, drawn_frame, path_walk.as_ref(), doc.stage.fps) else { continue };
         let clock = layer.display_clock(frame).unwrap_or(frame);
         let layer_xf = match camera {
             Some(c) => match c.layer_view(&doc.stage, layer, frame) {

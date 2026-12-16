@@ -148,7 +148,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         };
         let key = layer.keyframe_mut(0).ok_or_else(|| invalid("new USD Library symbol has no keyframe"))?;
         key.elements.push(Arc::new(rectangle));
-        s.doc.library.push(Arc::new(Symbol {
+        s.doc.library.push(Arc::new(Symbol { description: String::new(),
             id, name: name.clone(), kind: SymbolKind::Graphic, linkage: None,
             scale_grid: None, scale_grid_kept: None,
             timeline: Timeline { layers: vec![Arc::new(layer)] },

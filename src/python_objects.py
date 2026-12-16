@@ -327,6 +327,7 @@ class Keyframe(_Properties):
 		out = {k:v for k,v in data.items() if k != 'elements'}
 		for name in ('motion','sound','script'):
 			out.setdefault(name, None)
+		out.setdefault('python_source', '')
 		out.setdefault('hints', [])
 		return _copy.deepcopy(out)
 
@@ -796,3 +797,200 @@ m.lower_api_version = '1.0'
 
 m.fx_catalog = fx_catalog
 m.effects_api_version = "1.0"
+
+
+# Frame modules are lazy: only explicitly approved interactive callbacks load them.
+from _anicraft import _puppet_context, _puppet_set_values
+import builtins as _puppet_builtins
+from collections import OrderedDict as _PuppetCache
+
+_puppet_modules = _PuppetCache()
+_puppet_module_serial = 0
+
+
+class Puppet:
+	"""A live handle to the selected instance and its current phase, not the Library definition."""
+	def __init__(self, context):
+		self._identity = _copy.deepcopy(context['identity'])
+		self.module = None
+		return
+
+	def _current(self):
+		context = _json.loads(_puppet_context())
+		if context['identity'] != self._identity:
+			raise ReferenceError('Puppet is no longer the selected instance and phase')
+		return context
+
+	@property
+	def id(self):
+		return self._identity['id']
+
+	@property
+	def symbol_id(self):
+		return self._identity['symbol']
+
+	@property
+	def document(self):
+		return Document(self._identity['document'])
+
+	@property
+	def name(self):
+		return self._current()['name']
+
+	@property
+	def phase(self):
+		return self._identity['phase']
+
+	@property
+	def phase_frame(self):
+		return self._identity['phase_frame']
+
+	@property
+	def frame(self):
+		return self._current()['host_frame']
+
+	@property
+	def controls(self):
+		return self._current()['controls']
+
+	def get_value(self, control):
+		for row in self.controls:
+			if row['control'] == control:
+				return row['value']
+		raise KeyError(control)
+
+	def set_values(self, values):
+		_puppet_set_values(_json.dumps(self._identity), _json.dumps(list(values), allow_nan=False))
+		return
+
+	def set_value(self, control, value):
+		self.set_values([{'control':control, 'value':value}])
+		return
+
+
+def _discard_puppet_module(module):
+	if _sys.modules.get(module.__name__) is module:
+		_sys.modules.pop(module.__name__, None)
+	return
+
+
+def _puppet_callback(name, approved_source):
+	global _puppet_module_serial
+	if not isinstance(name, str) or not name.isidentifier():
+		raise ValueError('Puppet callback requires a function name')
+	context = _json.loads(_puppet_context())
+	source = context['source']
+	if source != approved_source:
+		raise RuntimeError('Frame module source changed; approve the new code first')
+	key = _json.dumps(context['identity'], sort_keys=True)
+	cached = _puppet_modules.get(key)
+	if cached is not None and cached[0] != source:
+		_discard_puppet_module(cached[2])
+		del _puppet_modules[key]
+		cached = None
+	if cached is None:
+		_puppet_module_serial += 1
+		module_name = f'_anicraft_puppet_frame_{_puppet_module_serial}'
+		module = _types.ModuleType(module_name)
+		module.__file__ = f'<Puppet {context["identity"]["symbol"]} phase {context["identity"]["phase"]}>'
+		puppet = Puppet(context)
+		puppet.module = module
+		module.puppet = puppet
+		module.anicraft = m
+		_sys.modules[module_name] = module
+		try:
+			exec(compile(source, module.__file__, 'exec'), module.__dict__)
+		except BaseException:
+			_discard_puppet_module(module)
+			raise
+		_puppet_modules[key] = (source, puppet, module)
+		while len(_puppet_modules) > 64:
+			_, (_, _, expired) = _puppet_modules.popitem(last=False)
+			_discard_puppet_module(expired)
+	else:
+		_, puppet, module = cached
+		_puppet_modules.move_to_end(key)
+	# A module initializer may have changed the active document/selection/phase.
+	if puppet._current()['source'] != approved_source:
+		raise RuntimeError('Puppet phase module changed during initialization')
+	missing = object()
+	callback = getattr(_puppet_builtins, name, missing)
+	if callback is missing:
+		callback = getattr(module, name, missing)
+	if callback is missing:
+		raise AttributeError(f'Puppet function {name!r} was not found in builtins or frame module')
+	if not callable(callback):
+		raise TypeError(f'Puppet function {name!r} is not callable')
+	return puppet, callback
+
+
+def _call_puppet(name, approved_source):
+	puppet, callback = _puppet_callback(name, approved_source)
+	callback(puppet)
+	return
+
+
+class PuppetParameter:
+	"""A live property descriptor. Components use the native Puppet control units."""
+	def __init__(self, puppet, descriptor):
+		self._puppet = puppet
+		self._descriptor = _copy.deepcopy(descriptor)
+		return
+
+	@property
+	def name(self):
+		return self._descriptor['name']
+
+	@property
+	def address(self):
+		return self._descriptor['address']
+
+	@property
+	def type(self):
+		return self._descriptor['type']
+
+	@property
+	def controls(self):
+		return _copy.deepcopy(self._descriptor['controls'])
+
+	@property
+	def value(self):
+		values = [self._puppet.get_value(control) for control in self.controls]
+		return values[0] if len(values) == 1 else values
+
+
+def _validate_puppet_change(source, expected_json, events_json):
+	"""Validate a proposed GUI edit before the engine writes it; not called by set_values."""
+	expected = _json.loads(expected_json)
+	events = _json.loads(events_json)
+	def ensure_current():
+		current = _json.loads(_puppet_context())
+		if any(current[k] != expected[k] for k in ('identity', 'host_frame', 'source', 'phase_description', 'symbol_description', 'child_target')):
+			raise RuntimeError('Puppet context changed during validation')
+		# A callback may edit other properties deliberately, but must not replace a pending input.
+		for control in expected['pending_controls']:
+			before = next((row for row in expected['controls'] if row['control'] == control), None)
+			after = next((row for row in current['controls'] if row['control'] == control), None)
+			if before != after:
+				raise RuntimeError('Pending Puppet property changed during validation')
+		return
+	for event in events:
+		ensure_current()
+		puppet, callback = _puppet_callback(event['callback'], source)
+		ensure_current()
+		parameter = PuppetParameter(puppet, event['parameter'])
+		result = callback(puppet, parameter, [event['old'], event['new']])
+		if result is False:
+			return False
+		if result is not None and result is not True:
+			raise TypeError('python:onChange must return False, True or None')
+		ensure_current()
+	return True
+
+
+PuppetParameter.__module__ = 'anicraft'
+m.PuppetParameter = PuppetParameter
+m._validate_puppet_change = _validate_puppet_change
+Puppet.__module__ = 'anicraft'
+m.Puppet = Puppet
+m._call_puppet = _call_puppet

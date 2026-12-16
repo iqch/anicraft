@@ -23,7 +23,11 @@ impl Document {
             NativeOwner::Layer(id) => self.timelines().find(|timeline| timeline.layer(id).is_some()),
         }.ok_or("native owner timeline not found")?;
         crate::native_motion::apply_bone_anchors(&mut file, source, self, timeline, (frame.floor() as u32).saturating_sub(1))?;
-        let tiles = crate::native_render::render_previews(&sampled, &file, |bitmap| self.bitmap(crate::BitmapId(bitmap)).and_then(|b| b.pixels()))?;
+        // Bake native-local pixels, not the current zoom-dependent Stage texture.
+        // The caller keeps the sampled object transform on the bitmap element.
+        let mut bake_object = sampled.clone();
+        bake_object.transform = anicraft_geom::Affine::IDENTITY;
+        let tiles = crate::native_render::with_native_display_scale(1.0, || crate::native_render::render_previews(&bake_object, &file, |bitmap| self.bitmap(crate::BitmapId(bitmap)).and_then(|b| b.pixels())))?;
         let x0 = tiles.iter().map(|t| t.x as i32).min().ok_or("native geometry rendered no visible pixels")?;
         let y0 = tiles.iter().map(|t| t.y as i32).min().ok_or("native geometry rendered no visible pixels")?;
         let x1 = tiles.iter().map(|t| t.x as i64 + i64::from(t.pixels.width)).max().ok_or("native bounds missing")?;

@@ -562,6 +562,7 @@ pub struct MotionTween {
     pub target: ElementId,
     /// At most one per property, in [`Property::ALL`] order, then the filters' numbers by slot.
     pub tracks: Vec<Track>,
+    pub puppet_tracks: Vec<crate::puppet::PuppetTrack>,
     /// The motion path (ADR 0030), in the layer's space: a move and cubics (see
     /// [`motion_path`]). Its ends are the start and end positions; the X/Y curves give the
     /// timing along it.
@@ -586,6 +587,8 @@ struct TweenFile {
     /// The filters' tracks (ADR 0092).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     filter_tracks: Vec<Track>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    puppet_tracks: Vec<crate::puppet::PuppetTrack>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     path: Option<Path>,
     #[serde(default, skip_serializing_if = "is_false")]
@@ -600,14 +603,14 @@ impl From<TweenFile> for MotionTween {
     fn from(f: TweenFile) -> MotionTween {
         let mut tracks = f.tracks;
         tracks.extend(f.filter_tracks);
-        MotionTween { target: f.target, tracks, path: f.path, orient: f.orient, pins: f.pins, keep_area: f.keep_area }
+        MotionTween { target: f.target, tracks, puppet_tracks:f.puppet_tracks, path: f.path, orient: f.orient, pins: f.pins, keep_area: f.keep_area }
     }
 }
 
 impl From<MotionTween> for TweenFile {
     fn from(m: MotionTween) -> TweenFile {
         let (filter_tracks, tracks) = m.tracks.into_iter().partition(|t| t.property.is_filter());
-        TweenFile { target: m.target, tracks, filter_tracks, path: m.path, orient: m.orient, pins: m.pins, keep_area: m.keep_area }
+        TweenFile { target: m.target, tracks, filter_tracks, puppet_tracks:m.puppet_tracks, path: m.path, orient: m.orient, pins: m.pins, keep_area: m.keep_area }
     }
 }
 
@@ -763,7 +766,7 @@ impl OnPath<'_> {
 
 impl MotionTween {
     pub fn new(target: ElementId) -> MotionTween {
-        MotionTween { target, tracks: Vec::new(), path: None, orient: false, pins: Vec::new(), keep_area: false }
+        MotionTween { target, tracks: Vec::new(), puppet_tracks:Vec::new(), path: None, orient: false, pins: Vec::new(), keep_area: false }
     }
 
     /// The first and last frames holding an X or Y key.
@@ -1273,6 +1276,7 @@ impl MotionTween {
     /// base's exact transform and colour effect.
     pub fn apply(&self, base: &Element, frame: f32) -> Element {
         let mut el = base.clone();
+        crate::puppet::sample_tracks(&mut el,&self.puppet_tracks,frame);
         if self.tracks.is_empty() && self.path.is_none() {
             return el;
         }
@@ -1375,7 +1379,7 @@ impl MotionTween {
 
     /// Frames (from the span's start) that hold a key of any property, sorted.
     pub fn key_frames(&self) -> Vec<u32> {
-        let mut v: Vec<u32> = self.tracks.iter().flat_map(|t| t.keys.iter().map(|k| k.frame)).collect();
+        let mut v: Vec<u32> = self.tracks.iter().flat_map(|t| t.keys.iter().map(|k| k.frame)).chain(self.puppet_tracks.iter().flat_map(|t|t.keys.iter().map(|k|k.frame))).collect();
         v.sort_unstable();
         v.dedup();
         v
@@ -1398,7 +1402,7 @@ impl MotionTween {
                 Some(Track { property: t.property, keys })
             })
             .collect();
-        let mut tail = MotionTween { target: self.target, tracks, path: None, orient: self.orient, pins: Vec::new(), keep_area: self.keep_area };
+        let mut tail = MotionTween { target: self.target, tracks, puppet_tracks:self.puppet_tracks.iter().filter_map(|t|t.split_at(frame)).collect(), path: None, orient: self.orient, pins: Vec::new(), keep_area: self.keep_area };
         let Some(op) = self.on_path(base) else { return tail };
         let f = frame as f32;
         match op.walk().tail(op.distance(f)) {
@@ -1451,6 +1455,7 @@ impl MotionTween {
     /// duplicate or empty tracks).
     pub fn is_sane(&self) -> bool {
         self.path.as_ref().is_none_or(|p| motion_path(p).as_ref() == Some(p))
+            && self.puppet_tracks.len()<=crate::puppet::MAX_VALUES && self.puppet_tracks.iter().all(|t|t.sane())
             && self.pins == self.live_pins()
             && self.tracks.iter().all(|t| !t.keys.is_empty() && t.is_sane()) && self.tracks.windows(2).all(|w| matches!(w, [a, b] if a.property.index() < b.property.index()))
     }
@@ -1458,6 +1463,8 @@ impl MotionTween {
     /// Repairs a loaded tween.
     pub fn sanitize(&mut self) {
         self.path = self.path.as_ref().and_then(motion_path);
+        self.puppet_tracks.retain(|t|t.sane());
+        self.puppet_tracks.truncate(crate::puppet::MAX_VALUES);
         for t in &mut self.tracks {
             t.sanitize();
         }

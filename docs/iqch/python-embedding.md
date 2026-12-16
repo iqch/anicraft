@@ -116,7 +116,7 @@ For a long-lived window retain a Python reference, and give empty layout-only wi
 
 ## Icons and environment
 
-The application's `<home>/assets` directory is the **primary resource root** (`home` is found from the executable's nearest ancestor containing `assets`, with working-directory fallback). `ANICRAFT_ASSETS` adds an ordered semicolon-separated list of other resource roots **after** it. Each root may be an `icons` folder or contain an `icons/` child. `icon='vision'` checks for `vision.png` then `vision.svg`; names must not be arbitrary filesystem paths. The host also checks its standard local `assets` locations.
+The application's `<home>/assets` directory is the **primary resource root** (`home` is found from the executable's nearest ancestor containing `assets`, with working-directory fallback). `ANICRAFT_ASSETS` adds an ordered semicolon-separated list of other resource roots **after** it. Each root may be an `icons` folder or contain an `icons/` child. `icon='vision'` checks for `vision.png` then `vision.svg`; names must not be arbitrary filesystem paths. The host also checks its standard local `assets` locations. Puppet controls share this root resolver from AC-R232, but default to PNG only for extensionless names (explicit SVG remains supported). See [Puppet icon resources](puppet-json-layout.md#r232--shared-icon-resources).
 
 Menu entries may be styled using `icon`, `bold`, `italic`, `color`, `enabled`, `monochrome`, and `icon_color`. Named PNG/SVG icons, and short emoji/glyph labels, are supported where appropriate.
 
@@ -175,3 +175,7 @@ loading a single external script is limited to 4 MiB.
 `python_console_workspace.py` under `scripts/tests` checks pre-execution
 persistence from inside the running application and prints a manual checklist.
 The Rust workspace tests use temporary directories, not real profile data.
+
+### Puppet property validators (R233)
+
+The same phase module is reused for `python:call` and `python:onChange`. The latter receives the live `Puppet`, an `anicraft.PuppetParameter` and one `[old, new]` list, before the user edit is written. False rejects; True/None accepts. Python/API writes do not trigger these UI validators. See [protocol, approval and limits](puppet-json-layout.md#r233--interactive-python-validation).

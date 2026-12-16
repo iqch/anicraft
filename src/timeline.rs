@@ -2286,6 +2286,7 @@ fn parse_fps(s: &str) -> Option<f64> {
 
 fn header(app: &mut App, ui: &mut egui::Ui) {
     transport(app, ui);
+    crate::puppet_ui::toolbar(app, ui);
     ui.add_space(4.0);
     let fps = app.s.doc.stage.fps;
     let f = app.s.frame;

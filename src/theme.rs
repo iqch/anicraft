@@ -1011,6 +1011,36 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: Option<&UserFont>, data_font:
         }
         defs.families.insert(FontFamily::Name("python-console-mono".into()), keys);
     }
+    // A dedicated font family for authored HTML labels; never replace the ordinary UI faces.
+    // Reuse one system-font lookup for the lifetime of the application, even after theme changes.
+    #[cfg(not(target_arch = "wasm32"))]
+    let bold = {
+        static BOLD: std::sync::OnceLock<Option<(Vec<u8>, u32)>> = std::sync::OnceLock::new();
+        BOLD.get_or_init(|| {
+            let mut db = fontdb::Database::new();
+            if let Some(dir) = std::env::var_os("CRAFT_FONTS_DIR") { db.load_fonts_dir(dir); }
+            db.load_system_fonts();
+            for family in ["Inter", "Segoe UI", "Arial", "Helvetica Neue", "DejaVu Sans", "Noto Sans", "Liberation Sans"] {
+                let query = fontdb::Query { families: &[fontdb::Family::Name(family)], weight: fontdb::Weight::BOLD, stretch: fontdb::Stretch::Normal, style: fontdb::Style::Normal };
+                let Some(id) = db.query(&query) else { continue; };
+                if !db.face(id).is_some_and(|face| face.weight.0 >= 600) { continue; }
+                if let Some(Some(face)) = db.with_face_data(id, |bytes, index| (bytes.len() <= 16 * 1024 * 1024).then(|| (bytes.to_vec(), index))) { return Some(face); }
+            }
+            None
+        }).as_ref()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let bold: Option<&(Vec<u8>, u32)> = None;
+    if let Some((bytes, index)) = bold {
+        let key = "puppet-html-bold".to_owned();
+        let mut data = FontData::from_owned(bytes.clone());
+        data.index = *index;
+        defs.font_data.insert(key.clone(), Arc::new(data));
+        let mut keys = defs.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+        keys.insert(0, key);
+        defs.families.insert(FontFamily::Name("puppet-label-bold".into()), keys);
+    }
+    ctx.data_mut(|d| d.insert_temp(egui::Id::unique("puppet_bold_font"), bold.is_some()));
     ctx.set_fonts(defs);
 }
 

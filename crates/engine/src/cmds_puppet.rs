@@ -1,17 +1,325 @@
-//! Puppet phase discovery. Stable IDs remain the binding addresses; labels are aliases.
-//! This is a read-only foundation for future exposed parameters, not an expression engine.
+//! Puppet authoring and per-instance overrides, through normal undoable commands.
 use crate::{CommandSpec, EngineError, Result, Session};
-use crate::params::{opt_u32, opt_u64};
-use anicraft_doc::{ElementKind, NativeOwner, SymbolId, SymbolKind};
-use serde_json::{Value, json};
+use crate::params::{opt_u32,opt_u64};
 use std::collections::BTreeMap;
+use anicraft_doc::{ElementKind, LayerId, NativeOwner, SymbolId, SymbolKind, puppet::{self, Control, Target, Field, PuppetTrack}};
+use serde_json::{Value, json};
+use std::sync::Arc;
 
 pub fn specs() -> Vec<CommandSpec> {
-    let c = |id, label, params, run| CommandSpec { id, label, menu: "", shortcut: None, params, mutates: false, run };
     vec![
-        c("puppet.phases", "Puppet Phases", "{symbol:id} → {phases:[{frame,name}]} including Start at frame 0 and named authored keyframes", phases),
-        c("puppet.inspect", "Puppet Phase Objects", "{symbol:id,phase?:u32} → {phase,targets:[{id,name,kind,properties,...}]}; direct named and unnamed children visible in one phase; read-only discovery, not live bindings", inspect),
+        CommandSpec {id:"puppet.phases",label:"Puppet Phases",menu:"",shortcut:None,params:"{symbol:id} returns readiness and named phases",mutates:false,run:phases},
+        CommandSpec {id:"puppet.inspect",label:"Puppet Phase Objects",menu:"",shortcut:None,params:"{symbol:id,phase?:u32} returns targets, exposed controls and raw symbol/phase descriptions",mutates:false,run:inspect},
+        CommandSpec { id:"puppet.set_label_layer", label:"Puppet Label Layer", menu:"", shortcut:None, params:"{layer:u64} designate a complete named-frame layer of the open MovieClip", mutates:true, run:set_label_layer },
+        CommandSpec { id:"puppet.expose", label:"Expose Puppet Property", menu:"", shortcut:None, params:"{control:Control, enabled:bool} on the current named phase", mutates:true, run:expose },
+        CommandSpec { id:"puppet.set_selectable", label:"Puppet Child Selectability", menu:"", shortcut:None, params:"{target:Target,enabled:bool} on current named phase", mutates:true, run:set_selectable },
+        CommandSpec { id:"puppet.expose_many", label:"Expose Puppet Properties", menu:"", shortcut:None, params:"{controls:[Control],enabled:bool}", mutates:true, run:expose_many },
+        CommandSpec { id:"element.set_puppet_values", label:"Set Puppet Values", menu:"", shortcut:None, params:"{values:[{control,value:number|null}]}", mutates:true, run:set_values },
+        CommandSpec { id:"element.remove_puppet_key", label:"Remove Puppet Property Key", menu:"", shortcut:None, params:"{controls:[Control]} at current motion key", mutates:true, run:remove_keys },
+        CommandSpec { id:"element.set_puppet_ease", label:"Puppet Property Ease", menu:"", shortcut:None, params:"{controls:[Control],easing}", mutates:true, run:set_ease },
+        CommandSpec { id:"element.set_puppet_value", label:"Set Puppet Value", menu:"", shortcut:None, params:"{control:Control, value:number|null} on selected Puppet instance; null resets to source", mutates:true, run:set_value },
     ]
+}
+fn state(msg: &str) -> EngineError { EngineError::State(msg.into()) }
+fn param(msg: &str) -> EngineError { EngineError::Param(msg.into()) }
+fn open_clip(s:&Session)->Result<SymbolId> {
+    let id=s.editing_symbol().ok_or_else(||state("Open a MovieClip for editing"))?;
+    if !s.doc.library.iter().any(|sym|sym.id==id && sym.kind==SymbolKind::MovieClip && sym.usd.is_none()) { return Err(state("Puppet authoring requires a local MovieClip")); }
+    Ok(id)
+}
+fn set_label_layer(s:&mut Session,p:&Value)->Result<Value> {
+    open_clip(s)?;
+    let id=LayerId(p["layer"].as_u64().ok_or_else(||param("Expected label layer ID"))?);
+    let tl=s.timeline();
+    let layer=tl.layer(id).ok_or_else(||state("Label layer is missing"))?;
+    if !puppet::valid_label_layer(layer,tl.frame_count()) { return Err(state("Puppet requires an empty layer with a unique named key on every frame")); }
+    let tl=crate::editing::edited_mut(&mut s.doc,s.scene,&s.editing)?;
+    // Keep declarations on the old layer (not active) if the user chooses another one.
+    for layer in &mut tl.layers {
+        let on=layer.id==id;
+        if layer.puppet_labels!=on { Arc::make_mut(layer).puppet_labels=on; }
+    }
+    Ok(json!({"layer":id.0}))
+}
+fn control(p:&Value)->Result<Control> { serde_json::from_value(p["control"].clone()).map_err(|_|param("Invalid Puppet control address")) }
+fn expose(s:&mut Session,p:&Value)->Result<Value> {
+    let symbol=open_clip(s)?;
+    let c=control(p)?;
+    let enabled=p["enabled"].as_bool().ok_or_else(||param("Expected enabled boolean"))?;
+    let sym=s.doc.symbol(symbol).ok_or_else(||state("MovieClip is missing"))?;
+    let layer=puppet::label_layer(&sym.timeline).ok_or_else(||state("MovieClip has no complete Puppet label layer"))?.id;
+    let phase=puppet::phase(&sym.timeline,s.frame).ok_or_else(||state("Current frame has no Puppet phase"))?;
+    if enabled && puppet::source_value(&s.doc,sym,s.frame,c).is_none() { return Err(state("This property is not available in the current phase")); }
+    if enabled && !phase.puppet_controls.contains(&c) && phase.puppet_controls.len()>=puppet::MAX_CONTROLS { return Err(state("Too many Puppet controls on one phase")); }
+    let frame=s.frame;
+    let tl=crate::editing::edited_mut(&mut s.doc,s.scene,&s.editing)?;
+    let layer=tl.layer_mut(layer).ok_or_else(||state("Puppet label layer is missing"))?;
+    let i=layer.keyframe_starting_at(frame).ok_or_else(||state("Puppet phase is missing"))?;
+    let key=layer.keyframe_mut(i).ok_or_else(||state("Puppet phase is missing"))?;
+    key.puppet_controls.retain(|x|*x!=c);
+    if enabled { key.puppet_controls.push(c); }
+    Ok(json!({"enabled":enabled}))
+}
+fn expose_many(s:&mut Session,p:&Value)->Result<Value>{
+    let controls:Vec<Control>=serde_json::from_value(p["controls"].clone()).map_err(|_|param("Invalid Puppet controls"))?;
+    if controls.is_empty()||controls.len()>puppet::MAX_CONTROLS{return Err(param("Invalid control count"));}
+    for c in &controls{expose(s,&json!({"control":c,"enabled":p["enabled"]}))?;}
+    Ok(json!({"updated":controls.len()}))
+}
+fn set_selectable(s:&mut Session,p:&Value)->Result<Value>{
+    let symbol=open_clip(s)?;
+    let target:Target=serde_json::from_value(p["target"].clone()).map_err(|_|param("Invalid Puppet target"))?;
+    let enabled=p["enabled"].as_bool().ok_or_else(||param("Expected enabled boolean"))?;
+    let sym=s.doc.symbol(symbol).ok_or_else(||state("MovieClip missing"))?;
+    let layer=puppet::label_layer(&sym.timeline).ok_or_else(||state("Puppet label layer missing"))?.id;
+    if enabled && puppet::child_movieclip(&s.doc,sym,s.frame,target).is_none(){return Err(state("Select a visible child MovieClip"));}
+    let frame=s.frame;
+    let tl=crate::editing::edited_mut(&mut s.doc,s.scene,&s.editing)?;
+    let layer=tl.layer_mut(layer).ok_or_else(||state("Puppet label layer missing"))?;
+    let i=layer.keyframe_starting_at(frame).ok_or_else(||state("Puppet phase missing"))?;
+    let key=layer.keyframe_mut(i).ok_or_else(||state("Puppet phase missing"))?;
+    key.puppet_selectable.retain(|t|*t!=target);
+    if enabled{if key.puppet_selectable.len()>=puppet::MAX_CONTROLS{return Err(state("Too many selectable children"));}key.puppet_selectable.push(target);}
+    Ok(json!({"enabled":enabled}))
+}
+fn set_value(s:&mut Session,p:&Value)->Result<Value>{set_values(s,&json!({"values":[p]}))}
+fn set_values(s:&mut Session,p:&Value)->Result<Value>{
+    let rows=p["values"].as_array().filter(|r|!r.is_empty()&&r.len()<=puppet::MAX_CONTROLS).ok_or_else(||param("Expected Puppet values"))?;
+    let mut edits=Vec::new();
+    for row in rows{
+        let c=control(row)?;
+        let value=match row.get("value"){
+            Some(Value::Null)=>None,
+            Some(v)=>{let n=v.as_f64().ok_or_else(||param("Puppet value must be numeric"))? as f32;if !c.field.accepts(n){return Err(param("Puppet value is outside its range"));}Some(n)},
+            None=>return Err(param("Expected value or null")),
+        };
+        if edits.iter().any(|(old,_)|*old==c){return Err(param("Duplicate Puppet control"));}
+        edits.push((c,value));
+    }
+    write_values(s,&edits)
+}
+pub(crate) fn write_values(s:&mut Session,edits:&[(Control,Option<f32>)])->Result<Value>{
+    if edits.is_empty(){return Ok(json!({"updated":0}));}
+    let selected=s.selected_elements();
+    let [(layer,el)]=selected.as_slice() else{return Err(state("Select one Puppet instance"));};
+    if *layer!=s.layer||!s.selectable(*layer){return Err(state("Select an editable Puppet instance"));}
+    let ElementKind::Symbol{symbol,playback,..}=&el.kind else{return Err(state("Select a Puppet MovieClip"));};
+    let symbol=*symbol;let id=el.id;
+    let sym=s.doc.library.iter().find(|sym|sym.id==symbol&&puppet::ready(sym)).ok_or_else(||state("Puppet definition is not ready"))?;
+    let phase=playback.puppet_phase.ok_or_else(||state("Select a Puppet phase"))?;
+    let key=puppet::phase(&sym.timeline,phase).ok_or_else(||state("Puppet phase missing"))?;
+    let name=key.label.clone();let mut validated=Vec::new();
+    if let Some(child)=s.puppet_child_target(){if edits.iter().any(|(c,_)|c.target!=child){return Err(state("Only the selected Puppet child is editable"));}}
+    for (c,value) in edits{
+        if !key.puppet_controls.contains(c)||value.is_some_and(|v|!c.field.accepts(v)){return Err(state("Property is not exposed or value is invalid"));}
+        let (_,default)=puppet::source_value(&s.doc,sym,phase,*c).ok_or_else(||state("Property unavailable"))?;
+        validated.push((*c,*value,default));
+    }
+    // Motion tween keys live in its ordinary span, not on the source clip or on an isolated
+    // instance time axis. Use the original base to seed a first key, not the sampled override.
+    let frame=s.frame;let lid=*layer;
+    let motion_base=s.timeline().layer(lid).and_then(|l|l.keyframe_at(frame)).and_then(|k|{
+        let m=k.motion.as_ref()?;let base=k.elements.get(m.target_index(&k.elements)?)?;
+        if base.id!=id{return None;}let ElementKind::Symbol{symbol:base_symbol,playback,..}=&base.kind else{return None};
+        (*base_symbol==symbol).then(||(k.start,playback.puppet_values.clone()))
+    });
+    if let Some((start,base))=motion_base{
+        let offset=frame-start;
+        let tl=crate::editing::edited_mut(&mut s.doc,s.scene,&s.editing)?;
+        let l=tl.layer_mut(lid).ok_or_else(||state("Layer missing"))?;
+        let k=l.keyframe_starting_at(start).and_then(|i|l.keyframe_mut(i)).ok_or_else(||state("Motion span missing"))?;
+        let m=k.motion.as_mut().ok_or_else(||state("Motion span missing"))?;
+        let mut addresses:std::collections::HashSet<_>=base.iter().map(|v|(v.phase.clone(),v.control)).collect();
+        addresses.extend(m.puppet_tracks.iter().filter(|t|t.symbol==symbol).map(|t|(t.phase.clone(),t.control)));
+        addresses.extend(validated.iter().map(|(c,_,_)|(name.clone(),*c)));
+        if addresses.len()>puppet::MAX_VALUES{return Err(state("Too many Puppet values and tracks"));}
+        for (c,value,default) in &validated{
+            let own=base.iter().rev().find(|v|v.phase==name&&v.control==*c).map_or(*default,|v|v.value);
+            let i=if let Some(i)=m.puppet_tracks.iter().position(|t|t.symbol==symbol&&t.phase==name&&t.control==*c){i}else{
+                if m.puppet_tracks.len()>=puppet::MAX_VALUES{return Err(state("Too many Puppet tracks"));}
+                let mut track=PuppetTrack{symbol,phase:name.clone(),control:*c,keys:Vec::new()};
+                if offset>0{track.set(0,own);}m.puppet_tracks.push(track);m.puppet_tracks.len()-1
+            };
+            let t=&mut m.puppet_tracks[i];
+            if t.keys.len()>=puppet::MAX_VALUES&&!t.keys.iter().any(|k|k.frame==offset){return Err(state("Too many Puppet keys"));}
+            // Reset in a tween is a key with the source value, not deletion of the track.
+            t.set(offset,value.unwrap_or(*default));
+        }
+        return Ok(json!({"updated":validated.len(),"keyed":true}));
+    }
+    let mut count=0;
+    for el in s.selected_props_mut()?{
+        if el.id!=id{continue;}
+        if let ElementKind::Symbol{playback,..}=&mut el.kind{
+            for (c,value,_) in &validated{puppet::set_override(playback,&name,*c,*value);}
+            if playback.puppet_values.len()>puppet::MAX_VALUES{return Err(state("Too many Puppet override values"));}
+            count+=1;
+        }
+    }
+    if count==0{return Err(state("Puppet instance is not editable"));}
+    Ok(json!({"updated":count}))
+}
+/// Capture all exposed parameters for F6, including those without an existing track.
+/// The source definition is read before obtaining a mutable host layer.
+pub(crate) fn motion_keys_at(doc:&anicraft_doc::Document,layer:&anicraft_doc::Layer,frame:u32)->Vec<(SymbolId,String,Control,f32,f32)>{
+    let Some(k)=layer.keyframe_at(frame)else{return Vec::new()};
+    let Some(m)=&k.motion else{return Vec::new()};
+    let Some(base)=m.target_index(&k.elements).and_then(|i|k.elements.get(i))else{return Vec::new()};
+    let ElementKind::Symbol{symbol,playback,..}=&base.kind else{return Vec::new()};
+    let Some(sym)=doc.symbol(*symbol).filter(|s|puppet::ready(s))else{return Vec::new()};
+    let Some(phase_frame)=playback.puppet_phase else{return Vec::new()};
+    let Some(phase)=puppet::phase(&sym.timeline,phase_frame)else{return Vec::new()};
+    let offset=frame.saturating_sub(k.start);
+    phase.puppet_controls.iter().filter_map(|c|{
+        let (_,default)=puppet::source_value(doc,sym,phase_frame,*c)?;
+        let own=playback.puppet_values.iter().rev().find(|v|v.phase==phase.label&&v.control==*c).map_or(default,|v|v.value);
+        let value=m.puppet_tracks.iter().find(|t|t.symbol==*symbol&&t.phase==phase.label&&t.control==*c).and_then(|t|t.value_at(offset as f32)).unwrap_or(own);
+        (c.field.accepts(own)&&c.field.accepts(value)).then_some((*symbol,phase.label.clone(),*c,own,value))
+    }).collect()
+}
+pub(crate) fn apply_motion_keys(layer:&mut anicraft_doc::Layer,frame:u32,keys:Vec<(SymbolId,String,Control,f32,f32)>)->Result<()> {
+    if keys.is_empty(){return Ok(());}
+    let k=layer.keyframe_index_at(frame).and_then(|i|layer.keyframe_mut(i)).ok_or_else(||state("Motion span missing"))?;
+    let offset=frame-k.start;
+    let m=k.motion.as_mut().ok_or_else(||state("Motion span missing"))?;
+    for (symbol,phase,control,own,value) in keys{
+        let i=if let Some(i)=m.puppet_tracks.iter().position(|t|t.symbol==symbol&&t.phase==phase&&t.control==control){i}else{
+            if m.puppet_tracks.len()>=puppet::MAX_VALUES{return Err(state("Too many Puppet tracks"));}
+            let mut t=PuppetTrack{symbol,phase,control,keys:Vec::new()};
+            if offset>0{t.set(0,own);}m.puppet_tracks.push(t);m.puppet_tracks.len()-1
+        };
+        let t=&mut m.puppet_tracks[i];
+        if t.keys.len()>=puppet::MAX_VALUES&&!t.keys.iter().any(|k|k.frame==offset){return Err(state("Too many Puppet keys"));}
+        t.set(offset,value);
+    }
+    Ok(())
+}
+fn edit_tracks(s:&mut Session,p:&Value,remove:bool)->Result<Value>{
+    let controls:Vec<Control>=serde_json::from_value(p["controls"].clone()).map_err(|_|param("Invalid controls"))?;
+    if let Some(child)=s.puppet_child_target(){if controls.iter().any(|c|c.target!=child){return Err(state("Only the selected Puppet child is editable"));}}
+    let ease=if remove{None}else{Some(crate::params::opt_easing_in(s,p,"easing")?.ok_or_else(||param("Expected easing"))?)};
+    let selected=s.selected_elements();let [(lid,el)]=selected.as_slice() else{return Err(state("Select one Puppet instance"));};
+    if *lid!=s.layer||!s.selectable(*lid){return Err(state("Layer is not editable"));}
+    let ElementKind::Symbol{symbol,playback,..}=&el.kind else{return Err(state("Select a Puppet instance"));};
+    let sym=s.doc.symbol(*symbol).ok_or_else(||state("Symbol missing"))?;
+    let phase=playback.puppet_phase.and_then(|f|puppet::phase(&sym.timeline,f)).ok_or_else(||state("Puppet phase missing"))?.label.clone();
+    let symbol=*symbol;let id=el.id;let frame=s.frame;let lid=*lid;
+    let tl=crate::editing::edited_mut(&mut s.doc,s.scene,&s.editing)?;
+    let layer=tl.layer_mut(lid).ok_or_else(||state("Layer missing"))?;
+    let k=layer.keyframe_index_at(frame).and_then(|i|layer.keyframe_mut(i)).ok_or_else(||state("Motion span missing"))?;
+    let offset=frame-k.start;let m=k.motion.as_mut().ok_or_else(||state("No motion tween"))?;
+    if m.target_index(&k.elements).and_then(|i|k.elements.get(i)).is_none_or(|e|e.id!=id){return Err(state("Wrong motion target"));}
+    let mut changed=0;
+    for t in m.puppet_tracks.iter_mut().filter(|t|t.symbol==symbol&&t.phase==phase&&controls.contains(&t.control)){
+        if remove{let n=t.keys.len();t.keys.retain(|k|k.frame!=offset);changed+=n-t.keys.len();}
+        else if !matches!(t.control.field,Field::Motion(p) if p.is_stepped()){
+            let i=t.keys.partition_point(|k|k.frame<=offset);if i>0&&i<t.keys.len(){t.keys[i-1].ease=ease.clone().unwrap();changed+=1;}
+        }
+    }
+    m.puppet_tracks.retain(|t|!t.keys.is_empty());
+    Ok(json!({"updated":changed}))
+}
+fn remove_keys(s:&mut Session,p:&Value)->Result<Value>{edit_tracks(s,p,true)}
+fn set_ease(s:&mut Session,p:&Value)->Result<Value>{edit_tracks(s,p,false)}
+
+/// A transient selection of a direct child of one placed Puppet. The ordinary selection
+/// remains the parent so all changes are recorded against its host timeline and undo stack.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct ChildSelection {pub parent_layer:LayerId,pub parent:anicraft_doc::ElementId,pub symbol:SymbolId,pub phase:u32,pub target:Target}
+impl Session {
+    fn child_context(&self,sel:ChildSelection)->Option<(Arc<anicraft_doc::Element>,Arc<anicraft_doc::Element>)>{
+        let selected=self.selected_elements();let [(lid,parent)]=selected.as_slice() else{return None};
+        if *lid!=sel.parent_layer||parent.id!=sel.parent||!self.selectable(*lid){return None;}
+        let ElementKind::Symbol{symbol,playback,..}=&parent.kind else{return None};
+        if *symbol!=sel.symbol||playback.puppet_phase!=Some(sel.phase){return None;}
+        let sym=self.doc.library.iter().find(|s|s.id==*symbol&&puppet::ready(s))?;
+        let key=puppet::phase(&sym.timeline,sel.phase)?;
+        let Target::Element{layer,..}=sel.target else{return None};
+        if sym.timeline.layer(layer)?.kind==anicraft_doc::LayerKind::Armature||sym.timeline.bone_sublayer(layer).is_some()||sym.scale_grid.is_some(){return None;}
+        if !key.puppet_selectable.contains(&sel.target)||!key.puppet_controls.iter().any(|c|c.target==sel.target&&puppet::source_value(&self.doc,sym,sel.phase,*c).is_some()){return None;}
+        let child=puppet::evaluated_child(&self.doc,sym,playback,sel.phase,sel.target)?;
+        Some((parent.clone(),child))
+    }
+    pub fn puppet_child_target(&self)->Option<Target>{let sel=self.puppet_child?;self.child_context(sel)?;Some(sel.target)}
+    pub fn clear_puppet_child(&mut self){self.puppet_child=None;}
+    pub fn pick_puppet_child(&mut self,layer:LayerId,id:anicraft_doc::ElementId,point:anicraft_geom::Vec2,slop:f32)->bool{
+        self.puppet_child=None;
+        if !self.selectable(layer){return false;}
+        let Some(parent)=self.elements_on(layer).into_iter().find(|e|e.id==id)else{return false};
+        let ElementKind::Symbol{symbol,playback,..}=&parent.kind else{return false};
+        let Some(frame)=playback.puppet_phase else{return false};
+        let Some(sym)=self.doc.library.iter().find(|s|s.id==*symbol&&puppet::ready(s))else{return false};
+        let Some(key)=puppet::phase(&sym.timeline,frame)else{return false};
+        if key.puppet_selectable.is_empty(){return false;}
+        let dl=anicraft_doc::evaluate_puppet_children(&self.doc,sym,playback,parent.transform);
+        let Some(i)=crate::pick_index(&dl,point,slop,|_,it|!it.guide&&it.masks.is_none())else{return false};
+        let it=&dl.items[i];let target=Target::Element{layer:it.layer,id:it.element};
+        if sym.timeline.layer(it.layer).is_none_or(|l|l.kind==anicraft_doc::LayerKind::Armature)||sym.timeline.bone_sublayer(it.layer).is_some()||sym.scale_grid.is_some(){return false;}
+        if !key.puppet_selectable.contains(&target)||!key.puppet_controls.iter().any(|c|c.target==target&&puppet::source_value(&self.doc,sym,frame,*c).is_some())||puppet::child_movieclip(&self.doc,sym,frame,target).is_none(){return false;}
+        let sel=ChildSelection{parent_layer:layer,parent:id,symbol:*symbol,phase:frame,target};
+        self.selection=crate::Selection::only(layer,[id]);self.layer=layer;self.puppet_child=Some(sel);true
+    }
+    pub fn puppet_child_frame(&self)->Option<(anicraft_geom::Affine,anicraft_geom::Rect)>{
+        let sel=self.puppet_child?;let (parent,child)=self.child_context(sel)?;
+        let ElementKind::Symbol{symbol,playback,..}=&parent.kind else{return None};let sym=self.doc.symbol(*symbol)?;
+        let Target::Element{layer,id}=sel.target else{return None};
+        let xf=parent.transform.mul(&sym.timeline.rig_space(layer,sel.phase,self.doc.stage.fps)).mul(&child.transform);let inv=xf.inverse()?;
+        let dl=anicraft_doc::evaluate_puppet_children(&self.doc,sym,playback,parent.transform);
+        let mut bounds=anicraft_geom::Rect::EMPTY;
+        for it in dl.items.iter().filter(|it|it.layer==layer&&it.element==id&&!it.guide&&it.masks.is_none()){
+            let pad=it.stroke.as_ref().map_or(0.0,anicraft_doc::Stroke::reach);
+            bounds=bounds.union(&it.path.bounds().inflate(pad).transformed(&inv.mul(&it.transform)));
+        }
+        (!bounds.is_empty()).then_some((xf,bounds))
+    }
+    /// Propose the exact exposed values for an interactive move/transform without mutating
+    /// the document or creating keys. The desktop UI can validate before committing.
+    pub fn puppet_child_edit_values(&self, command: &str, params: &Value) -> Result<Vec<(Control, Option<f32>)>> {
+        use crate::params::f32_req;
+        let (delta, origin) = match command {
+            "element.translate" => (anicraft_geom::Affine::translate(f32_req(params,"dx")?, f32_req(params,"dy")?), crate::TransformOrigin::Selection),
+            "modify.transform" => {
+                let matrix = anicraft_geom::Affine { m: [f32_req(params,"a")?, f32_req(params,"b")?, f32_req(params,"c")?, f32_req(params,"d")?, f32_req(params,"e")?, f32_req(params,"f")?] };
+                let origin = match params.get("origin").filter(|v| !v.is_null()) {
+                    Some(v) => v.as_str().and_then(crate::TransformOrigin::from_key).ok_or_else(|| param("Invalid transform origin"))?,
+                    None => crate::TransformOrigin::Selection,
+                };
+                (matrix, origin)
+            }
+            _ => return Err(param("Not a Puppet child transform command")),
+        };
+        self.puppet_child_transform_values(delta,origin)
+    }
+    pub(crate) fn transform_puppet_child(&mut self,delta:anicraft_geom::Affine,origin:crate::TransformOrigin)->Result<Value>{
+        let edits = self.puppet_child_transform_values(delta, origin)?;
+        write_values(self, &edits)
+    }
+    fn puppet_child_transform_values(&self,delta:anicraft_geom::Affine,origin:crate::TransformOrigin)->Result<Vec<(Control,Option<f32>)>>{
+        let sel=self.puppet_child.ok_or_else(||state("No Puppet child selected"))?;
+        let (parent,child)=self.child_context(sel).ok_or_else(||state("Puppet child is no longer selectable"))?;
+        let sym=self.doc.symbol(sel.symbol).ok_or_else(||state("Puppet definition missing"))?;
+        let key=puppet::phase(&sym.timeline,sel.phase).ok_or_else(||state("Puppet phase missing"))?;
+        let Target::Element{layer,..}=sel.target else{return Err(state("Not a MovieClip child"));};
+        let space=parent.transform.mul(&sym.timeline.rig_space(layer,sel.phase,self.doc.stage.fps));
+        let inv=space.inverse().ok_or_else(||state("Puppet instance transform is singular"))?;
+        let mut delta=delta;
+        if origin!=crate::TransformOrigin::Selection {
+            let at=if origin==crate::TransformOrigin::Registration{space.apply(child.transform.translation())}else{self.puppet_child_frame().map(|(m,b)|m.apply(b.center())).ok_or_else(||state("Child has no bounds"))?};
+            delta.m[4]=0.0;delta.m[5]=0.0;
+            delta=anicraft_geom::Affine::translate(at.x,at.y).mul(&delta).mul(&anicraft_geom::Affine::translate(-at.x,-at.y));
+        }
+        let target_xf=inv.mul(&delta).mul(&space).mul(&child.transform);
+        if !target_xf.is_finite(){return Err(state("Invalid Puppet transformation"));}
+        let edited=anicraft_doc::Element{transform:target_xf,..(*child).clone()};
+        let mut edits=Vec::new();
+        for c in key.puppet_controls.iter().filter(|c|c.target==sel.target){
+            if !matches!(c.field,Field::Motion(p) if p.is_transform()){continue;}
+            if let (Some(a),Some(b))=(puppet::element_value(&child,c.field),puppet::element_value(&edited,c.field)){
+                if (a-b).abs()>1e-4&&c.field.accepts(b){edits.push((*c,Some(b)));}
+            }
+        }
+        Ok(edits)
+    }
 }
 
 fn definition<'a>(s: &'a Session, p: &Value) -> Result<&'a anicraft_doc::Symbol> {
@@ -22,6 +330,10 @@ fn definition<'a>(s: &'a Session, p: &Value) -> Result<&'a anicraft_doc::Symbol>
 }
 
 fn named_phases(symbol: &anicraft_doc::Symbol) -> BTreeMap<u32, String> {
+    if let Some(layer) = puppet::label_layer(&symbol.timeline) {
+        return layer.keyframes.iter().map(|key|(key.start,key.label.clone())).collect();
+    }
+    // Retain old discovery for unprepared symbols, but flag that they are not ready.
     let mut result = BTreeMap::from([(0, String::from("Start"))]);
     for layer in &symbol.timeline.layers {
         for key in &layer.keyframes {
@@ -37,7 +349,7 @@ fn named_phases(symbol: &anicraft_doc::Symbol) -> BTreeMap<u32, String> {
 fn phases(s: &mut Session, p: &Value) -> Result<Value> {
     let symbol = definition(s, p)?;
     let list: Vec<_> = named_phases(symbol).into_iter().map(|(frame,name)| json!({"frame":frame,"name":name})).collect();
-    Ok(json!({"symbol":symbol.id.0,"phases":list}))
+    Ok(json!({"symbol":symbol.id.0,"ready":puppet::ready(symbol) && s.doc.library.iter().any(|s|s.id==symbol.id),"phases":list}))
 }
 
 fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
@@ -68,7 +380,12 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     for object in s.doc.native_objects.iter().filter(|obj| obj.owner == NativeOwner::Symbol(symbol.id)) {
         native_targets(&mut targets, object);
     }
-    Ok(json!({"symbol":symbol.id.0,"phase":frame,"name":label.unwrap_or_else(|| format!("{frame}")),"targets":targets}))
+    let selectable=puppet::phase(&symbol.timeline,frame).map(|k|k.puppet_selectable.clone()).unwrap_or_default();
+    let controls:Vec<_>=puppet::phase(&symbol.timeline,frame).into_iter().flat_map(|key|&key.puppet_controls).filter_map(|c| {
+        let (name,value)=puppet::source_value(&s.doc,symbol,frame,*c)?;
+        Some(json!({"control":c,"name":name,"property":c.field.label(),"value":value,"unit":c.field.unit()}))
+    }).collect();
+    Ok(json!({"symbol":symbol.id.0,"phase":frame,"name":label.unwrap_or_else(|| format!("{frame}")),"targets":targets,"controls":controls,"selectable":selectable,"symbol_description":symbol.description,"phase_description":puppet::phase(&symbol.timeline,frame).map(|k|k.description.as_str()).unwrap_or(""),"phase_python":puppet::phase(&symbol.timeline,frame).map(|k|k.python_source.as_str()).unwrap_or(""),"ready":puppet::ready(symbol) && s.doc.library.iter().any(|s|s.id==symbol.id)}))
 }
 
 fn native_targets(targets: &mut Vec<Value>, object: &anicraft_doc::NativeNurbsObject) {
@@ -85,10 +402,68 @@ fn native_targets(targets: &mut Vec<Value>, object: &anicraft_doc::NativeNurbsOb
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anicraft_doc::{ColorEffect, Document, Element, ElementId, Keyframe, Layer, LayerId, Symbol, SymbolId, Timeline};
+    use anicraft_doc::{ColorEffect, Document, Element, ElementId, Keyframe, Layer, LayerId, Property, Symbol, SymbolId, Timeline};
     use anicraft_geom::Affine;
     use std::sync::Arc;
 
+    #[test]
+    fn puppet_child_motion_values_are_keyed_on_host_and_do_not_edit_library(){
+        let mut doc=Document::default();
+        let child_sym=SymbolId(doc.alloc_id());let outer=SymbolId(doc.alloc_id());
+        let child_lid=LayerId(doc.alloc_id());let art_lid=LayerId(doc.alloc_id());let label_lid=LayerId(doc.alloc_id());
+        let shape_id=ElementId(doc.alloc_id());let child_id=ElementId(doc.alloc_id());let parent_id=ElementId(doc.alloc_id());
+        let instance=|id,symbol,playback|Arc::new(Element{id,name:"instance".into(),transform:Affine::IDENTITY,color:ColorEffect::default(),kind:ElementKind::Symbol{symbol,loop_mode:Default::default(),first_frame:0,playback,blend:Default::default(),filters:Vec::new(),events:Vec::new(),pivot:None}});
+        let symbol=|id,name:&str,layers|Arc::new(Symbol{ description: String::new(),id,name:name.into(),kind:SymbolKind::MovieClip,linkage:None,scale_grid:None,scale_grid_kept:None,timeline:Timeline{layers},usd:None});
+        let mut child_layer=Layer::new(child_lid,"Paint");let mut ck=Keyframe::new(0,1);
+        ck.elements.push(Arc::new(Element{id:shape_id,name:"square".into(),transform:Affine::IDENTITY,color:ColorEffect::default(),kind:ElementKind::Shape(anicraft_doc::Shape::filled(anicraft_geom::Path::rect(0.0,0.0,10.0,10.0),anicraft_doc::Paint::Solid(anicraft_doc::Rgba::BLACK)))}));
+        child_layer.keyframes=vec![Arc::new(ck)];doc.library.push(symbol(child_sym,"Child",vec![Arc::new(child_layer)]));
+        let target=Target::Element{layer:art_lid,id:child_id};let control=Control{target,field:Field::Motion(Property::X)};
+        let mut labels=Layer::new(label_lid,"Phases");labels.puppet_labels=true;let mut lk=Keyframe::new(0,1);lk.label="Rest".into();lk.puppet_controls.push(control);lk.puppet_selectable.push(target);labels.keyframes=vec![Arc::new(lk)];
+        let mut art=Layer::new(art_lid,"Art");let mut ak=Keyframe::new(0,1);ak.elements.push(instance(child_id,child_sym,Default::default()));art.keyframes=vec![Arc::new(ak)];
+        doc.library.push(symbol(outer,"Outer",vec![Arc::new(labels),Arc::new(art)]));
+        let mut host=Keyframe::new(0,12);host.elements.push(instance(parent_id,outer,anicraft_doc::MovieClipTiming{puppet_phase:Some(0),..Default::default()}));host.motion=Some(anicraft_doc::MotionTween::new(parent_id));
+        Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframes=vec![Arc::new(host)];
+        let mut s=Session::new(doc);let layer=s.layer;s.selection=crate::Selection::only(layer,[parent_id]);
+        s.set_frame(10);s.execute("element.set_puppet_value",&json!({"control":control,"value":100.0})).unwrap();
+        s.set_frame(5);let selected=s.selected_elements();let ElementKind::Symbol{playback,..}=&selected[0].1.kind else{panic!("not Puppet")};
+        assert_eq!(playback.puppet_values[0].value,50.0);
+        assert_eq!(puppet::source_value(&s.doc,s.doc.symbol(outer).unwrap(),0,control).unwrap().1,0.0);
+        assert!(s.pick_puppet_child(layer,parent_id,anicraft_geom::Vec2::new(55.0,5.0),0.1));
+        let before = s.doc.clone();
+        let proposal = s.puppet_child_edit_values("element.translate", &json!({"dx":10.0,"dy":20.0})).unwrap();
+        assert_eq!(proposal, vec![(control,Some(60.0))]);
+        assert!(s.doc == before);
+        s.execute("element.translate",&json!({"dx":10.0,"dy":20.0})).unwrap();
+        let selected=s.selected_elements();let ElementKind::Symbol{playback,..}=&selected[0].1.kind else{panic!("not Puppet")};
+        assert_eq!(playback.puppet_values[0].value,60.0);assert_eq!(playback.puppet_values.len(),1);
+        assert_eq!(selected[0].1.transform,Affine::IDENTITY);
+        assert_eq!(crate::format::version_for(&s.doc),12);
+        // F6 keys Puppet along with the normal properties. A later edit must not
+        // change the newly keyed intermediate value, even after reopening.
+        s.clear_puppet_child();s.set_frame(3);
+        s.execute("timeline.insert_keyframe",&json!({"frame":3})).unwrap();
+        let read=|s:&Session|{
+            let selected=s.selected_elements();let ElementKind::Symbol{playback,..}=&selected[0].1.kind else{panic!("not Puppet")};
+            playback.puppet_values.iter().find(|v|v.control==control).unwrap().value
+        };
+        let at3=read(&s);assert!((at3-36.0).abs()<0.001);
+        s.set_frame(5);s.execute("element.set_puppet_value",&json!({"control":control,"value":80.0})).unwrap();
+        s.set_frame(3);assert_eq!(read(&s),at3);
+        // A Classic Tween made from previously edited ordinary keys must not
+        // require the source/default value to be manually entered at both ends.
+        let mut doc=s.doc.clone();let mut start=Keyframe::new(0,10);let mut end=Keyframe::new(10,1);
+        start.elements.push(instance(parent_id,outer,anicraft_doc::MovieClipTiming{puppet_phase:Some(0),..Default::default()}));
+        let mut timing=anicraft_doc::MovieClipTiming{puppet_phase:Some(0),..Default::default()};
+        puppet::set_override(&mut timing,"Rest",control,Some(100.0));
+        end.elements.push(instance(parent_id,outer,timing));start.tween=Some(anicraft_doc::Tween::default());
+        Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframes=vec![Arc::new(start),Arc::new(end)];
+        let mut classic=Session::new(doc);classic.selection=crate::Selection::only(classic.layer,[parent_id]);
+        classic.set_frame(5);assert!((read(&classic)-50.0).abs()<0.001);
+        let display=anicraft_doc::evaluate_scene(&classic.doc,0,5);assert!(display.items.iter().any(|item|(item.transform.translation().x-50.0).abs()<0.001));
+        classic.execute("timeline.insert_keyframe",&json!({"frame":5})).unwrap();
+        assert!((read(&classic)-50.0).abs()<0.001);
+
+    }
     #[test]
     fn phase_inspection_allows_different_named_children() {
         let mut doc = Document::default();
@@ -102,7 +477,7 @@ mod tests {
         smile.label = "Smile".to_string();
         smile.elements.push(named(doc.alloc_id(), "eye"));
         layer.keyframes = vec![Arc::new(rest), Arc::new(smile)];
-        doc.library.push(Arc::new(Symbol { usd: None,  id: symbol_id, name: "Face".into(), kind: SymbolKind::MovieClip,
+        doc.library.push(Arc::new(Symbol { description: String::new(), usd: None,  id: symbol_id, name: "Face".into(), kind: SymbolKind::MovieClip,
             linkage: None, scale_grid: None, scale_grid_kept: None, timeline: Timeline { layers: vec![Arc::new(layer)] } }));
         let mut session = Session::new(doc);
         let first = session.execute("puppet.inspect", &json!({"symbol":symbol_id.0,"phase":0})).expect("rest phase");

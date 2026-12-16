@@ -67,6 +67,8 @@ mod fx_spline;
 mod gpu_watch;
 mod gradient_tool;
 mod icons;
+#[cfg(not(target_arch = "wasm32"))]
+mod asset_icons;
 mod keymap;
 #[cfg(not(target_arch = "wasm32"))]
 mod launch_profile;
@@ -89,6 +91,8 @@ mod reference_scene_view;
 #[cfg(not(target_arch = "wasm32"))]
 mod nightly_session;
 mod panels;
+mod puppet_ui;
+mod text_clipboard;
 mod parenting;
 mod motion_path;
 mod onion;

@@ -82,3 +82,7 @@ rest angles, simulations and authored keys are unchanged.
 **Verification status:** source-level candidate; Windows Rust compilation,
 Stage appearance, mouse hit testing and saved-file round trips require local
 verification before a developer handoff.
+
+## AC-R220: choosing the authoring system
+
+Preferences → Rigging → Bone system selects Legacy armature or LayerRig (new). The shared Bone and Bind tools switch behavior immediately; existing document rigs retain their representation and Selection can pose either. See [the preference contract](bone-system-preference.md) for the legacy controls, no-conversion policy and acceptance checklist.

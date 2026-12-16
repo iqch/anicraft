@@ -556,6 +556,18 @@ fn preferences(app: &mut App, ctx: &egui::Context) {
                     });
                 });
 
+                section(ui, "prefs_rigging", Section::Rule, tr!("Rigging"), None, |ui| {
+                    form_row(ui, LW, tr!("Bone system"), |ui| {
+                        egui::ComboBox::from_id_salt("pref_bone_system").width(260.0)
+                            .selected_text(crate::i18n::t(p.bone_system.label())).show_ui(ui, |ui| {
+                                for system in [crate::prefs::BoneSystem::Legacy, crate::prefs::BoneSystem::LayerRig] {
+                                    ui.selectable_value(&mut p.bone_system, system, crate::i18n::t(system.label()));
+                                }
+                            }).response.set_name(tr!("Bone system"));
+                    });
+                    form_note(ui, LW, text(Type::Caption, tr!("Changes the Bone and Bind tools immediately. Existing rigs keep their own system. Finish any active bone draft before switching.")));
+                });
+
                 section(ui, "prefs_stage", Section::Rule, tr!("Stage"), None, |ui| {
                     form_row(ui, LW, tr!("Rendering"), |ui| {
                         ui.vertical(|ui| {

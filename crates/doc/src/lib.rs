@@ -12,13 +12,16 @@ pub mod references;
 pub mod native_nurbs;
 pub mod usd_hydra;
 pub mod native_motion;
+pub mod native_attachment_controls;
+pub mod native_attachments;
+pub mod puppet;
 pub mod native_routing;
 pub mod geometry_context;
 mod native_render;
 mod native_bake;
 pub use native_bake::NativeBake;
 pub use usd_hydra::{UsdHydra, UsdHydraSpec};
-pub use native_render::with_native_display_scale;
+pub use native_render::{with_native_display_scale, native_debris_preview_curves, native_debris_preview_records, native_debris_snapshot};
 pub mod parenting;
 pub mod armature;
 pub mod layer_rig;
@@ -80,7 +83,7 @@ pub use nine_slice::symbol_box;
 pub use rich_text::{BaselineShift, CharStyle, MAX_TEXT_RUNS, MAX_URL, ParagraphStyle, StyleSummary, TextFill, TextRun, safe_url};
 pub use armature::{Armature, Bone, BoneId, JointAngle, Limits, Pose};
 pub use layer_rig::LayerRig;
-pub use eval::{DisplayItem, DisplayList, Group, MAX_EVAL_ELEMENTS, MAX_SYMBOL_DEPTH, evaluate, evaluate_guided, evaluate_layer_elements, evaluate_shown, evaluate_player, evaluate_scene, evaluate_scene_camera, evaluate_scene_fractional, evaluate_scene_camera_fractional, evaluate_timeline, evaluate_timeline_at, guide_walk, instance_start, layer_rig_pose};
+pub use eval::{DisplayItem, DisplayList, Group, MAX_EVAL_ELEMENTS, MAX_SYMBOL_DEPTH, evaluate, evaluate_guided, evaluate_layer_elements, evaluate_layer_elements_in, evaluate_shown, evaluate_player, evaluate_scene, evaluate_scene_camera, evaluate_scene_fractional, evaluate_scene_camera_fractional, evaluate_timeline, evaluate_timeline_at, evaluate_puppet_children, guide_walk, instance_start, layer_rig_pose};
 pub use actions::{Action, ButtonEvent, EventHandler, FrameScript, Language, PluginScript, SourceScript};
 
 use anicraft_geom::{Affine, FillRule, Path, Rect, Vec2};
@@ -652,11 +655,13 @@ pub struct MovieClipTiming {
     /// (0-based), independently of other instances of the same MovieClip.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub puppet_phase: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub puppet_values: Vec<puppet::Override>,
 }
 
 impl Default for MovieClipTiming {
     fn default() -> Self {
-        Self { in_time: 0.0, out_time: None, playing_speed: 1.0, before_first: None, after_last: None, puppet_phase: None }
+        Self { in_time: 0.0, out_time: None, playing_speed: 1.0, before_first: None, after_last: None, puppet_phase: None, puppet_values: Vec::new() }
     }
 }
 
@@ -670,6 +675,8 @@ impl MovieClipTiming {
             && self.before_first.as_ref().is_none_or(ClipTimeRange::valid)
             && self.after_last.as_ref().is_none_or(ClipTimeRange::valid)
             && self.puppet_phase.is_none_or(|phase| phase <= 1_000_000)
+            && self.puppet_values.len() <= puppet::MAX_VALUES
+            && self.puppet_values.iter().all(|v| !v.phase.trim().is_empty() && v.control.field.accepts(v.value))
     }
 
     /// `elapsed` is the host timeline's time relative to the instance's first frame.
@@ -1482,6 +1489,18 @@ pub struct Keyframe {
     pub hints: Vec<ShapeHint>,
     #[serde(default)]
     pub label: String,
+    /// Authored metadata for this keyframe, independent of its label and actions.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    /// Python module source for explicit Puppet actions, not a playback action.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub python_source: String,
+    /// Externally exposed properties on this named Puppet phase.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub puppet_controls: Vec<puppet::Control>,
+    /// Direct child MovieClips selectable from this named Puppet phase only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub puppet_selectable: Vec<puppet::Target>,
     /// The sound that starts (or, for Stop, ends) on this keyframe (ADR 0020).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sound: Option<FrameSound>,
@@ -1497,14 +1516,14 @@ pub struct Keyframe {
 impl PartialEq for Keyframe {
     fn eq(&self, o: &Keyframe) -> bool {
         // Every field is named, so a new one cannot be left out (as in `Shape::eq`).
-        let Keyframe { start, duration, elements, native_ids, tween, motion, hints, label, sound, script, pose } = self;
-        *start == o.start && *duration == o.duration && native_ids == &o.native_ids && *tween == o.tween && *motion == o.motion && *hints == o.hints && *label == o.label && *sound == o.sound && *script == o.script && *pose == o.pose && arcs_eq(elements, &o.elements)
+        let Keyframe { start, duration, elements, native_ids, tween, motion, hints, label, description, python_source, puppet_controls, puppet_selectable, sound, script, pose } = self;
+        *start == o.start && *duration == o.duration && native_ids == &o.native_ids && *tween == o.tween && *motion == o.motion && *hints == o.hints && *label == o.label && *description == o.description && *python_source == o.python_source && *puppet_controls == o.puppet_controls && *puppet_selectable == o.puppet_selectable && *sound == o.sound && *script == o.script && *pose == o.pose && arcs_eq(elements, &o.elements)
     }
 }
 
 impl Keyframe {
     pub fn new(start: u32, duration: u32) -> Self {
-        Keyframe { start, duration: duration.max(1), elements: Vec::new(), native_ids: Vec::new(), tween: None, motion: None, hints: Vec::new(), label: String::new(), sound: None, script: None, pose: Pose::default() }
+        Keyframe { start, duration: duration.max(1), elements: Vec::new(), native_ids: Vec::new(), tween: None, motion: None, hints: Vec::new(), label: String::new(), description: String::new(), python_source: String::new(), puppet_controls: Vec::new(), puppet_selectable: Vec::new(), sound: None, script: None, pose: Pose::default() }
     }
     /// Mutable access to the elements whose ids satisfy `pick`, cloning only those.
     pub fn elements_mut_where(&mut self, mut pick: impl FnMut(ElementId) -> bool) -> Vec<&mut Element> {
@@ -1570,6 +1589,9 @@ pub struct Layer {
     /// Per-layer notes, saved with the movie.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+    /// Dedicated named-frame control layer of a Puppet-ready MovieClip.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub puppet_labels: bool,
     #[serde(default)]
     pub kind: LayerKind,
     /// The folder this layer is in, or the mask layer it is masked by. A layer sits below its
@@ -1737,10 +1759,11 @@ pub const MAX_LAYER_HEIGHT: u8 = 3;
 impl PartialEq for Layer {
     fn eq(&self, o: &Layer) -> bool {
         // Every field is named, so a new one cannot be left out (as in `Shape::eq`).
-        let Layer { id, name, description, pre_visibility, post_visibility, motion_blur, fx_stack, kind, parent, visible, editor_only, locked, outline, color, onion, height_rows, keyframes, depth, depth_keys, attached, volume, muted, armature, layer_rig, mask_mode, opacity, rig_parent, video } = self;
+        let Layer { id, name, description, puppet_labels, pre_visibility, post_visibility, motion_blur, fx_stack, kind, parent, visible, editor_only, locked, outline, color, onion, height_rows, keyframes, depth, depth_keys, attached, volume, muted, armature, layer_rig, mask_mode, opacity, rig_parent, video } = self;
         *id == o.id
             && *name == o.name
             && *description == o.description
+            && *puppet_labels == o.puppet_labels
             && *pre_visibility == o.pre_visibility
             && *post_visibility == o.post_visibility
             && *motion_blur == o.motion_blur
@@ -1802,6 +1825,7 @@ impl Layer {
             id,
             name: name.into(),
             description: String::new(),
+            puppet_labels: false,
             kind: LayerKind::Normal,
             parent: None,
             visible: true,
@@ -2147,6 +2171,9 @@ pub enum SymbolKind {
 /// A reusable symbol in the library.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Symbol {
+    /// Authored metadata shared by all instances of the symbol.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
     // (PartialEq is fast: `Timeline` compares its layers by pointer first.)
     pub id: SymbolId,
     pub name: String,
@@ -2869,6 +2896,9 @@ impl Document {
         for sym in self.library.iter().filter(|sym|sym.usd.is_none()) {
             crate::library::visit_refs(&sym.timeline,|item|if let crate::library::LibraryItem::Bitmap(id)=item {normal_bitmap_uses.insert(id);});
         }
+        for object in self.native_objects.iter() {
+            normal_bitmap_uses.extend(object.region_bitmap_ids().map(BitmapId));
+        }
         self.bitmaps.retain(|b| b.name!="USD render" || normal_bitmap_uses.contains(&b.id));
         for sym in &mut self.library {
             max_id = max_id.max(sym.id.0);
@@ -3327,7 +3357,7 @@ mod tests {
             let mut d = Document::default();
             Arc::make_mut(&mut d.timeline_mut(0).layers[0]).keyframes = keys.into_iter().map(Arc::new).collect();
             let timeline = d.timeline(0).clone();
-            d.library.push(Arc::new(Symbol { usd: None, id: SymbolId(100), name: "boundary".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline }));
+            d.library.push(Arc::new(Symbol { description: String::new(), usd: None, id: SymbolId(100), name: "boundary".into(), kind: SymbolKind::Graphic, linkage: None, scale_grid_kept: None, scale_grid: None, timeline }));
             d.sanitize();
             for timeline in [d.timeline(0), &d.library[0].timeline] {
                 let actual: Vec<_> = timeline.layers[0].keyframes.iter().map(|k| (k.start, k.duration)).collect();

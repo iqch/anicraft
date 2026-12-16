@@ -1,0 +1,29 @@
+# Developer handoff — AC-R225
+
+**Date:** 2026-12-15. **Status:** consolidated documentation and source candidate, not a verified release.
+
+Reconstruct the review source from the supplied `anicraft.R218.zip` and apply the issued AC-R219 through AC-R225 deltas in order. R225 is documentation-only; R224 contains the Puppet implementation. Craft NURBS R10 and the companion compositor are unchanged by R225. No live GitHub comparison or publication was performed.
+
+Start with [UPSTREAM_PROPOSAL.md](../../UPSTREAM_PROPOSAL.md), [issue](upstream-issue.md) and [engineering index](README.md). Historical details and evidence are retained in [R211 handoff](developer-handoff-r211.md) and [verification](verification.md). The R211 evidence applies only to the cited earlier revisions.
+
+## Current source inventory and acceptance matrix
+
+| Area | Source/contract | Acceptance required |
+|---|---|---|
+| References / scenes | [References](references-editor.md), [Extended Scenes](scene-extension.md), [R218 speed](../progress/2026-12-10-ac-r218-movieclip-playing-speed.md) | Reload/unload, nested instances, base/derived overlays, local overrides, time/selection and source immutability. |
+| Native NURBS | [Native geometry](native-nurbs-keyframes-and-bones.md), [R219 attachments](native-nurbs-attachments.md) | Curve import/edit/export, local/stage transforms, domain conflicts, phase/color, keyframes and deforming overlay parity. |
+| Bones | [LayerRig](layer-rig-joint-effectors.md), [R220 switch](bone-system-preference.md) | Legacy shape/symbol/native authoring, manual Bind, modern chain creation, joint/pivot/IK, T-pose, constraints, effectors, skinning, coexistence, save/reopen and Undo/Redo. |
+| Puppet MovieClip | [Puppet controls](puppet-controls.md), [development checkpoint](checkpoint-puppet-20261215_0512.md) | Named-frame readiness, phase-local declarations, independent instances, visibility, reset, undo, v11 serialization, Stage/export parity, rigged and referenced cases; full recursive/property coverage pending. |
+| Hydra | [USD/Hydra](../usd-hydra-object.md), [R215](../progress/2026-12-10-ac-r215-hydra-clipboard-xpu.md) | Source replacement, camera, frame update, dragging/FX, delegates and platform helper availability. |
+| Render/cache/FX | [Context](composecraft-context.md), [R217](../progress/2026-12-10-ac-r217-stage-cache-tint-point.md) | Motion blur, FX, native geometry/point Tint, empty layers, cache invalidation/memory/static holds, preview/export parity and profiling. |
+| Pipeline | [Python](python-object-api.md), [MCP](agent-object-api.md), [exchange](vectorcraft-exchange.md) | Native/Python command parity, live and headless lifecycle/security, exchange and startup scripts; Windows and non-Windows supported builds. |
+| Sequence and metadata | [Sequence prototype](sequence-editor.md), [notes](scene-and-layer-descriptions.md) | Trim/retiming/references, persistence and production usability; no finished editor claim. |
+| Companion projects | [Status](companion-compositor-status.md) | Independent runtime/editor builds and tests; pinned integration SHA, dependency/license review. |
+
+## Latest change
+
+AC-R225 updates README, engineering notes, upstream proposal/issue and the Puppet continuation checkpoint. Root REVISION is AC-R225; no implementation changes after AC-R224. R224 adds phase-local Puppet declarations and instance overrides, with native document format v11 when new fields are present. No current Cargo, Windows GUI or export acceptance results are available. Run the ordinary workspace check/test/release workflow and the targeted checks in [Puppet controls](puppet-controls.md). Historical results do not certify R224/R225.
+
+## Review boundaries
+
+Separate reusable contracts, app UI, shared dependencies and experimental extensions into maintainable PRs with maintainer agreement. Keep historical progress records and distinguish source implementation, experimental design and runtime verification. Do not represent upstream's existing features as fork inventions. Exact differences from upstream and release acceptance are still required.

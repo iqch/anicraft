@@ -136,6 +136,11 @@ impl MotionTween {
             }
             t.keys = keys;
         }
+        for t in &mut self.puppet_tracks {
+            let mut keys=Vec::<PropertyKey>::new();
+            for k in &t.keys {let mut k=k.clone();k.frame=u32::try_from(map(k.frame)).unwrap_or(u32::MAX);if keys.last().is_some_and(|p|p.frame==k.frame){keys.pop();}keys.push(k);}
+            t.keys=keys;
+        }
         let mut pins: Vec<Pin> = Vec::with_capacity(self.pins.len());
         for q in &self.pins {
             let frame = x_moves.iter().find(|(f, _)| *f == q.frame).map_or_else(|| u32::try_from(map(q.frame)).unwrap_or(u32::MAX), |m| m.1);
@@ -159,7 +164,7 @@ impl MotionTween {
         if frames > 0 && self.split_at(&pa, frames) == *next && self.apply(base, frames as f32) == *next_base {
             return Some(self.clone());
         }
-        if self.path.is_some() || next.path.is_some() || frames == 0 {
+        if self.path.is_some() || next.path.is_some() || frames == 0 || !self.puppet_tracks.is_empty() || !next.puppet_tracks.is_empty() {
             return None;
         }
         let last = frames - 1;
@@ -226,7 +231,7 @@ impl MotionTween {
             keys.truncate(super::MAX_KEYS);
             tracks.push(Track { property: p, keys });
         }
-        Some(MotionTween { target: self.target, tracks, path: None, orient: self.orient, pins: Vec::new(), keep_area: self.keep_area })
+        Some(MotionTween { target: self.target, tracks, puppet_tracks:Vec::new(), path: None, orient: self.orient, pins: Vec::new(), keep_area: self.keep_area })
     }
 }
 

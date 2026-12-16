@@ -1,0 +1,5 @@
+# AC-R220 — selectable legacy/modern bone tools and final proposal
+
+Based on AC-R219. Add persisted, leniently loaded `BoneSystem` preferences; default LayerRig. A named Preferences dropdown routes Bone and Bind through the existing legacy or modern command families. Keep old and new armature models, render semantics and saved document format intact. The editor filters targets for the two authoring tools; Selection remains compatible with both. Legacy construction avoids artwork already owned by a modern rig. Restore legacy point/weight interaction on armature layers and retain the prior native-anchor command path. Update hints, legacy screenshot fixtures and regression cases. Refuse switching during an active Stage gesture or draft.
+
+Consolidate the upstream proposal, issue draft, NURBS attachment contract, rigging preference, companion stack status and current developer acceptance matrix. `REVISION` advanced to AC-R220. No Cargo build, Rust test execution, Windows interactive check or Git publication was performed in this environment.

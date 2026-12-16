@@ -73,22 +73,41 @@ fn paint_adaptive_outlines(
         if !obj.visible { continue; }
         let Ok((sampled, file)) = obj.sampled(local_frame as f32 + 1.0, None) else { continue; };
         if !sampled.visible || sampled.opacity <= 0.0 { continue; }
-        for record in file.curves.iter().filter(|record| record.curve.visible) {
+        // The base-only evaluate(u) is deliberately used for binding/CVs,
+        // not for drawing. Render the composed Bezier outline, including
+        // independent closed pastes and evaluated Debris phases.
+        let authored = file.curves.iter().filter(|record| record.curve.visible).map(|record| record.curve.clone());
+        let debris = anicraft_engine::doc::native_debris_preview_curves(&file);
+        for curve in authored.chain(debris) {
             if points_left < 2 { break; }
-            let n = points_left.min(96);
-            let mut points = Vec::with_capacity(n + 1);
-            for j in 0..=n {
-                let Ok(p) = record.curve.path.evaluate(j as f64 / n as f64) else { continue; };
-                let local = record.curve.xf * p;
-                let q = sampled.transform.apply(Vec2::new(local.x as f32, local.y as f32));
-                if q.x.is_finite() && q.y.is_finite() {
-                    points.push(pos2(origin.x + q.x * zoom, origin.y + q.y * zoom));
+            let Ok(path) = curve.path.to_bezpath(0.5) else { continue; };
+            let mut points = Vec::new();
+            let flush = |points: &mut Vec<Pos2>, closed: bool| {
+                if points.len() > 1 {
+                    let pts = std::mem::take(points);
+                    painter.add(if closed { egui::Shape::closed_line(pts, stroke) } else { egui::Shape::line(pts, stroke) });
+                } else { points.clear(); }
+            };
+            use craft_nurbs::geom::PathEl;
+            // Bound each flattened segment, as well as the total point count.
+            // Transform before flattening so tolerance is measured on-screen.
+            let m = sampled.transform.m.map(f64::from);
+            let xf = craft_nurbs::geom::Affine::translate((f64::from(origin.x),f64::from(origin.y)))
+                * craft_nurbs::geom::Affine::scale(f64::from(zoom)) * craft_nurbs::geom::Affine::new(m) * curve.xf;
+            let screen_path = xf * path;
+            craft_nurbs::geom::flatten(screen_path.elements().iter().copied(), 1.5, |el| {
+                if points_left == 0 { return; }
+                match el {
+                    PathEl::MoveTo(p) | PathEl::LineTo(p) => {
+                        if matches!(el, PathEl::MoveTo(_)) { flush(&mut points, false); }
+                        let q = pos2(p.x as f32,p.y as f32);
+                        if q.x.is_finite() && q.y.is_finite() { points.push(q); points_left -= 1; }
+                    }
+                    PathEl::ClosePath => flush(&mut points, true),
+                    _ => {},
                 }
-            }
-            if points.len() > 1 {
-                painter.add(if record.curve.path.is_periodic() { egui::Shape::closed_line(points, stroke) } else { egui::Shape::line(points, stroke) });
-                points_left -= n;
-            }
+            });
+            flush(&mut points,false);
         }
     }
     painter.text(painter.clip_rect().right_top() + vec2(-8.0, 8.0), egui::Align2::RIGHT_TOP,
@@ -101,7 +120,7 @@ fn paint_adaptive_outlines(
 /// source until the gesture ends. Export and document FX settings are unchanged.
 fn native_geometry_drag(drag: &Drag) -> bool {
     matches!(drag,
-        Drag::NativeControl { .. } | Drag::NativeWeight { .. } |
+        Drag::NativeControl { .. } | Drag::NativeAttachment { .. } | Drag::NativeWeight { .. } |
         Drag::NativeMove { .. } | Drag::NativeEditMove { .. } |
         Drag::NativeXf { .. }
     )
@@ -590,7 +609,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         .is_some_and(|(layer, id)| app.s.inherited_usd_element(layer,id));
     let inherited_usd_selected = app.s.selection.iter().any(|(layer,id)| app.s.inherited_usd_element(layer,id));
     let host_editable = crate::bone_tool::geometry_editable(app, app.s.layer) || effector_hit || effector_selected || inherited_usd_hit || inherited_usd_selected
-        || (app.tool == Tool::Bind && crate::bone_tool::modern_active(app));
+        || app.tool == Tool::Bind; // Both Bind workflows check the actual picked armature, not the active artwork layer.
     let selection_tool_editable = host_editable || selected_artwork || picked_artwork;
     // Pen pressure, when a tablet reports it (the Brush tool's width follows it).
     let pressure = crate::brushtool::frame_pressure(ui.ctx());
@@ -705,13 +724,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             else { xf_frame.map(|frame| (kind, frame.b, Some(frame))) }
         });
         #[cfg(not(target_arch = "wasm32"))]
-        let hydra_grab = if app.tool == Tool::Select && !panning && !preview && !multi && (ctrl || shift) {
+        let hydra_grab = if app.tool == Tool::Select && !panning && !preview && !multi && (ctrl || shift) && !(shift && crate::native_tool::hit_selection(app,press,|p|to_screen(p)).is_some()) {
             crate::usd_hydra::stage_drag_hit(app, to_v(sp))
         } else { None };
         #[cfg(target_arch = "wasm32")]
         let hydra_grab: Option<anicraft_engine::doc::SymbolId> = None;
         #[cfg(not(target_arch = "wasm32"))]
         let hydra_empty = hydra_grab.is_none() && app.tool == Tool::Select && !panning && !preview && !multi && (ctrl || shift)
+            && !(shift && crate::native_tool::hit_selection(app,press,|p|to_screen(p)).is_some())
             && crate::usd_hydra::stage_transparent_drag_candidate(app, to_v(sp));
         #[cfg(target_arch = "wasm32")]
         let hydra_empty = false;
@@ -726,7 +746,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             Drag::None
         } else if through {
             crate::camera_tool::select_press(app, to_v(sp), shift)
-        } else if let Some((kind, bounds, frame)) = free_zone.filter(|_| !native_transform) {
+        } else if app.tool == Tool::NativeNurbs && host_editable && resp.drag_started_by(egui::PointerButton::Primary) {
+            // A small mouse movement must not swallow a construction click.
+            // Existing draft handles remain draggable; otherwise add exactly
+            // one CV at the press origin and let the same gesture place it.
+            if let Some(index) = crate::native_tool::hit_draft(app,press,|p|to_screen(p)) {
+                Drag::NativeDraftControl {index}
+            } else {
+                let index = app.native_draft.points.len();
+                crate::native_tool::draft_click(app,sp);
+                if app.native_draft.points.len() > index { Drag::NativeDraftControl {index} } else { Drag::None }
+            }
+        } else if let Some((kind, bounds, frame)) = free_zone.filter(|_| !native_transform && app.tool != Tool::NativeNurbsEdit) {
             // Use the same oriented box for hit testing and the entire gesture.
             // Shape hints and guides must not intercept its handles.
             if let Some(frame) = frame {
@@ -741,12 +772,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 app.s.begin_gesture(tr_noop!("Free Transform"));
                 Drag::MultiTransform { kind, start: sp, bounds, applied: Affine::IDENTITY }
             }
-        } else if let Some(i) = crate::rulers::guide_at(app, geo, press) {
+        } else if app.tool != Tool::NativeNurbsEdit && let Some(i) = crate::rulers::guide_at(app, geo, press) {
             // The Selection tool on a guide moves it; onto a ruler, deletes it (ADR 0076).
             crate::rulers::drag_start(app, i)
-        } else if let Some(guide) = crate::scale_grid::hit(app, press, xf) {
+        } else if app.tool != Tool::NativeNurbsEdit && let Some(guide) = crate::scale_grid::hit(app, press, xf) {
             crate::scale_grid::drag_start(app, guide)
-        } else if let Some(m) = hint_at(press) {
+        } else if app.tool != Tool::NativeNurbsEdit && let Some(m) = hint_at(press) {
             // Undo labels stay English in the history and are translated where they show.
             app.s.begin_gesture(tr_noop!("Move Shape Hint"));
             Drag::Hint { index: m.index, side: m.side }
@@ -766,7 +797,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     app.xf.drag = Some(frame);
                     Drag::NativeXf { native, kind, start: sp, bounds: frame.b, applied: Affine::IDENTITY }
                 },
-                Tool::Transform if let Some((native,curve,_)) = crate::native_tool::hit_curve(app,press, |p| to_screen(p)).or_else(|| crate::native_tool::hit_fill(app,press,|p| to_screen(p)).map(|(n,c)| (n,c,0.0))) => {
+                Tool::Transform if let Some((native,curve,_)) = crate::native_tool::hit_selection(app,press, |p| to_screen(p)) => {
                     crate::native_tool::select(app, native, curve, false);
                     app.s.begin_gesture(tr_noop!("Move Native NURBS"));
                     Drag::NativeMove { native, last: sp }
@@ -780,12 +811,17 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 // On an armature, a drag poses it (ADR 0043).
                 // Effector handles are ordinary selectable clips and win over bones
                 // when both occupy the same screen point.
+                Tool::Select if !effector_pressed && shift && let Some((native,curve,_))=crate::native_tool::hit_selection(app,press,|p|to_screen(p)) => {
+                    app.joint_sel=None;
+                    crate::native_tool::select(app,native,curve,true);
+                    Drag::None
+                },
                 Tool::Select if !effector_pressed && ctrl && crate::bone_tool::pick(app, xf, press).is_some() => Drag::None,
                 Tool::Select if !effector_pressed && !ctrl && let Some(d) = crate::bone_tool::select_drag_start(app, xf, press) => d,
                 Tool::Select | Tool::Transform if !selection_tool_editable => Drag::None,
-                Tool::Select if let Some((native, curve, _)) = crate::native_tool::hit_curve(app, press, |p| to_screen(p)).or_else(|| crate::native_tool::hit_fill(app, press, |p| to_screen(p)).map(|(n,c)| (n,c,0.0))) => {
+                Tool::Select if let Some((native, curve, _)) = crate::native_tool::hit_selection(app, press, |p| to_screen(p)) => {
                     app.joint_sel = None;
-                    if crate::native_tool::select(app, native, curve, shift) {
+                    if crate::native_tool::select(app, native, curve, shift) && !shift {
                         app.s.begin_gesture(tr_noop!("Move Native NURBS"));
                         Drag::NativeMove { native, last: sp }
                     } else { Drag::None }
@@ -815,7 +851,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             Some((layer, id)) => {
                                 // A drag from an unselected symbol moves that symbol,
                                 // not the previous selection. This includes linked scenes.
-                                if !app.s.selection.contains(layer, id) {
+                                if !shift && app.s.pick_puppet_child(layer,id,to_v(sp),3.0/zoom.max(1e-3)) { }
+                                else if !app.s.selection.contains(layer, id) {
                                     app.run("element.pick", json!({"x": sp.x, "y": sp.y, "add": shift, "slop": 9.0 / zoom.max(1e-3)}));
                                 }
                                 match bounds_arr(app.s.selection_bounds()) {
@@ -831,17 +868,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         },
                     }
                 }
-                Tool::NativeNurbs => {
-                    // Only the draft's own controls can drag. Existing curves must never steal
-                    // a construction click, even when a new CV overlaps their fill or outline.
-                    if let Some(index) = crate::native_tool::hit_draft(app, press, |p| to_screen(p)) {
-                        Drag::NativeDraftControl { index }
-                    } else { Drag::None }
-                },
+                Tool::NativeNurbs => Drag::None,
                 Tool::NativeNurbsEdit => {
-                    if let Some((native, curve, index)) = crate::native_tool::hit(app, press, |p| to_screen(p)) {
-                        if !app.native_edit_set.contains(&(native,curve)) { Drag::None }
-                        else {
+                    if let Some((native,target,kind)) = crate::native_tool::hit_attachment(app,ui.ctx(),press,|p| to_screen(p)) {
+                        crate::native_tool::select_attachment_handle(ui.ctx(),native,target,kind);
+                        app.s.begin_gesture(tr_noop!("Edit NURBS Attachment"));
+                        Drag::NativeAttachment {native,target,kind}
+                    } else if let Some((native, curve, index)) = crate::native_tool::hit(app, press, |p| to_screen(p)) {
+                        if !app.native_edit_set.contains(&(native,curve)) { crate::native_tool::select_edit(app,native,curve,false); }
+                        if app.native_edit_set.contains(&(native,curve)) {
                             app.native_pick = Some((native, curve, index));
                             if command {
                                 app.s.begin_gesture(tr_noop!("Change NURBS Weight"));
@@ -850,13 +885,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 app.s.begin_gesture(tr_noop!("Edit Native NURBS Control"));
                                 Drag::NativeControl { native, curve, index }
                             }
-                        }
-                    } else if let Some((native,curve,_)) = crate::native_tool::hit_curve(app, press, |p| to_screen(p)).or_else(|| crate::native_tool::hit_fill(app, press, |p| to_screen(p)).map(|(n,c)| (n,c,0.0))) {
-                        if !app.native_edit_set.contains(&(native,curve)) { Drag::None }
-                        else {
+                        } else { Drag::None }
+                    } else if let Some((native,curve,_)) = crate::native_tool::hit_selection(app, press, |p| to_screen(p)) {
+                        if !app.native_edit_set.contains(&(native,curve)) { crate::native_tool::select_edit(app,native,curve,false); }
+                        if app.native_edit_set.contains(&(native,curve)) {
                             app.s.begin_gesture(tr_noop!("Move Native NURBS"));
-                            Drag::NativeEditMove { native, curve, last: sp, isolated: command }
-                        }
+                            Drag::NativeEditMove { native, curve, last: sp, isolated: command || app.s.doc.native_object(native).is_some_and(|o| matches!(o.representation, anicraft_engine::doc::NativeRepresentation::Region { .. })) }
+                        } else { Drag::None }
                     } else { Drag::None }
                 },
                 Tool::Subselect => crate::pathtools::subselect_drag_start(app, press, shift, xf),
@@ -883,7 +918,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 Tool::Zoom => Drag::None,
             }
         };
-        if matches!(app.drag, Drag::NativeControl { .. } | Drag::NativeWeight { .. } | Drag::NativeEditMove { .. } | Drag::BoneAttraction { .. } | Drag::BoneRestJoint { .. }) {
+        if matches!(app.drag, Drag::NativeControl { .. } | Drag::NativeAttachment { .. } | Drag::NativeWeight { .. } | Drag::NativeEditMove { .. } | Drag::BoneAttraction { .. } | Drag::BoneRestJoint { .. }) {
             crate::bone_tool::set_binding_preview_dragging(true);
         }
     }
@@ -924,6 +959,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         }
         match (&mut app.drag, cur) {
             (Drag::Pan, _) => app.view.pan += resp.drag_delta(),
+            (Drag::NativeAttachment { native, target, kind }, Some(c)) => {
+                let (native,target,kind)=(*native,*target,*kind);
+                crate::native_tool::drag_attachment(app,native,target,kind,c);
+            },
             (Drag::NativeControl { native, curve, index }, Some(c)) => {
                 let (native, curve, index) = (*native, *curve, *index);
                 crate::native_tool::drag_to(app, native, curve, index, c)
@@ -943,7 +982,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     for id in ids { crate::native_tool::translate(app, id, dx, dy); }
                 } else { crate::native_tool::translate(app, native, dx, dy); }
                 // A Shift-selected ordinary artwork item must follow the same drag.
-                if !app.s.selection.is_empty() { app.run("element.translate", json!({"dx":dx,"dy":dy})); }
+                if !app.s.selection.is_empty() { crate::puppet_ui::interactive_transform(app, "element.translate", json!({"dx":dx,"dy":dy})); }
             },
             (Drag::NativeXf { native, kind, start, bounds, applied }, Some(c)) => {
                 let (native, kind, start, bounds, applied) = (*native, *kind, *start, *bounds, *applied);
@@ -970,7 +1009,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 let [a,b,cc,d,e,f] = delta.m;
                                 let mut args = json!({"a":a,"b":b,"c":cc,"d":d,"e":e,"f":f});
                                 if kind != XfKind::Move { args["origin"] = json!(app.s.style.transform_origin.key()); }
-                                success |= app.s.execute("modify.transform", &args).is_ok();
+                                success |= if app.s.puppet_child_target().is_some() {
+                                    crate::puppet_ui::interactive_transform(app, "modify.transform", args).is_some()
+                                } else { app.s.execute("modify.transform", &args).is_ok() };
                             }
                             if success {
                                 if let Some((id, point)) = app.xf.native_point {
@@ -1001,8 +1042,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             (Drag::Move { last }, Some(c)) => {
                 let d = c - *last;
                 if d.length_sq() > 0.0 {
-                    *last = c;
-                    app.run("element.translate", json!({"dx": d.x, "dy": d.y}));
+                    let child = app.s.puppet_child_target().is_some();
+                    if !child { *last = c; }
+                    let accepted = crate::puppet_ui::interactive_transform(app, "element.translate", json!({"dx": d.x, "dy": d.y})).is_some();
+                    if child && accepted && let Drag::Move { last } = &mut app.drag { *last = c; }
                 }
             }
             (Drag::SnapMove { .. }, Some(c)) => snap_move(app, c, zoom, shift),
@@ -1071,7 +1114,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         if kind != XfKind::Move {
                             p["origin"] = json!(app.s.style.transform_origin.key());
                         }
-                        if app.s.execute("modify.transform", &p).is_ok() {
+                        let success = if app.s.puppet_child_target().is_some() {
+                            crate::puppet_ui::interactive_transform(app, "modify.transform", p).is_some()
+                        } else { app.s.execute("modify.transform", &p).is_ok() };
+                        if success {
                             // A point held for the selection goes with the artwork.
                             crate::xform::carried(app, &delta);
                             if let Drag::Transform { applied, .. } = &mut app.drag {
@@ -1146,7 +1192,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     if resp.drag_stopped() {
-        if matches!(app.drag, Drag::NativeControl { .. } | Drag::NativeWeight { .. } | Drag::NativeEditMove { .. } | Drag::BoneAttraction { .. } | Drag::BoneRestJoint { .. }) {
+        if matches!(app.drag, Drag::NativeControl { .. } | Drag::NativeAttachment { .. } | Drag::NativeWeight { .. } | Drag::NativeEditMove { .. } | Drag::BoneAttraction { .. } | Drag::BoneRestJoint { .. }) {
             crate::bone_tool::set_binding_preview_dragging(false);
         }
         match app.drag {
@@ -1156,7 +1202,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 app.s.end_gesture();
             }
             Drag::Bend { .. } | Drag::RawPoint { .. } | Drag::RawHandle { .. } => end_raw_drag(app),
-            Drag::Transform { .. } | Drag::SliceGuide { .. } | Drag::Points { .. } | Drag::Hint { .. } | Drag::MotionMove { .. } | Drag::CameraPan { .. } | Drag::CameraRotate { .. } | Drag::BonePose { .. } | Drag::JointPose { .. } | Drag::BoneRotate { .. } | Drag::JointRotate { .. } | Drag::ArmatureMove { .. } | Drag::PushupFalloff { .. } | Drag::BoneAttraction { .. } | Drag::PushupRadius { .. } | Drag::BoneRestJoint { .. } | Drag::WarpPin { .. } | Drag::NativeControl { .. } | Drag::NativeWeight { .. } | Drag::NativeMove { .. } | Drag::NativeEditMove { .. } | Drag::NativeXf { .. } => app.s.end_gesture(),
+            Drag::Transform { .. } | Drag::SliceGuide { .. } | Drag::Points { .. } | Drag::Hint { .. } | Drag::MotionMove { .. } | Drag::CameraPan { .. } | Drag::CameraRotate { .. } | Drag::BonePose { .. } | Drag::JointPose { .. } | Drag::BoneRotate { .. } | Drag::JointRotate { .. } | Drag::ArmatureMove { .. } | Drag::PushupFalloff { .. } | Drag::BoneAttraction { .. } | Drag::PushupRadius { .. } | Drag::BoneRestJoint { .. } | Drag::WarpPin { .. } | Drag::NativeControl { .. } | Drag::NativeAttachment { .. } | Drag::NativeWeight { .. } | Drag::NativeMove { .. } | Drag::NativeEditMove { .. } | Drag::NativeXf { .. } => app.s.end_gesture(),
             Drag::Bone { from, parent, head, cur } => crate::bone_tool::drag_end(app, xf, from, parent, head, cur),
             Drag::NativeBone { native, curve, parent, head, cur } => crate::bone_tool::native_drag_end(app, native, curve, parent, head, cur),
             Drag::BoneDraftJoint { .. } => {},
@@ -1208,6 +1254,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     app.joint_sel = None;
                     app.run("element.pick", json!({"x":sp.x,"y":sp.y,"slop":9.0 / zoom.max(1e-3),"add":shift}));
                 },
+                Tool::Select if !panning && !through && shift && let Some((native,curve,_)) = crate::native_tool::hit_selection(app,p,|point|to_screen(point)) => {
+                    app.joint_sel=None;
+                    crate::native_tool::select(app,native,curve,true);
+                },
                 // The Armature sublayer has no editable artwork, but its joints
                 // and bone bodies must still be selectable on the stage.
                 Tool::Select if !panning && !through && !app.s.hit_test(to_v(sp), 9.0 / zoom.max(1e-3)).is_some_and(|(layer, _)| app.s.timeline().layer(layer).is_some_and(|row| row.editor_only)) && crate::bone_tool::pick(app, xf, p).is_some() => crate::bone_tool::click(app, xf, p, ctrl),
@@ -1238,18 +1288,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         app.status_ok(tr!("The text follows the shape's outline. {undo} to undo.", undo = app.undo_key()));
                     }
                 }
-                Tool::NativeNurbs if !panning => {
-                    if crate::native_tool::hit_draft(app, p, |point| to_screen(point)).is_none() {
-                        crate::native_tool::draft_click(app, sp);
-                    }
+                Tool::NativeNurbs if !panning && resp.clicked_by(egui::PointerButton::Primary) => {
+                    crate::native_tool::draft_click(app, sp);
                 }
                 Tool::NativeNurbsEdit if !panning && !resp.double_clicked() => {
-                    if let Some((native,curve,index)) = crate::native_tool::hit(app, p, |point| to_screen(point)) {
+                    if let Some((native,target,kind)) = crate::native_tool::hit_attachment(app,ui.ctx(),p,|point| to_screen(point)) {
+                        crate::native_tool::select_attachment_handle(ui.ctx(),native,target,kind);
+                    } else if let Some((native,curve,index)) = crate::native_tool::hit(app, p, |point| to_screen(point)) {
+                        if !app.native_edit_set.contains(&(native,curve)) { crate::native_tool::select_edit(app,native,curve,false); }
                         if app.native_edit_set.contains(&(native,curve)) { app.native_pick = Some((native,curve,index)); }
+                    } else if !shift && let Some((native,curve,_)) = crate::native_tool::hit_selection(app,p,|point|to_screen(point)) {
+                        crate::native_tool::select_edit(app,native,curve,false);
                     }
                 }
                 Tool::Select if !panning && crate::bone_tool::falloff_hit(app, xf, p).is_some() => {},
-                Tool::Select if !panning && let Some((native, curve, _)) = crate::native_tool::hit_curve(app, p, |point| to_screen(point)).or_else(|| crate::native_tool::hit_fill(app, p, |point| to_screen(point)).map(|(n,c)| (n,c,0.0))) => {
+                Tool::Select if !panning && let Some((native, curve, _)) = crate::native_tool::hit_selection(app, p, |point| to_screen(point)) => {
                     crate::native_tool::select(app, native, curve, shift);
                 },
                 Tool::Subselect if !panning => {
@@ -1356,23 +1409,22 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         && let Some(p) = resp.interact_pointer_pos()
     {
         let sp = to_stage(p);
-        if let Some((native, curve, _)) = crate::native_tool::hit_curve(app, p, |point| to_screen(point))
-            .or_else(|| crate::native_tool::hit_fill(app, p, |point| to_screen(point)).map(|(n,c)| (n,c,0.0))) {
+        let native_hit = crate::native_tool::hit_selection(app, p, |point| to_screen(point));
+        if let Some((native, curve, _)) = native_hit {
             if !crate::native_tool::selected_ids(app).contains(&native) { crate::native_tool::select(app, native, curve, false); }
         }
         let under = app.s.hit_test(to_v(sp), 3.0 / zoom);
         // On the motion path, the menu is for its points: the selection stays.
         let on_path = !panning && crate::motion_path::secondary_click(app, p, xf);
-        if !on_path && under.is_none_or(|(l, e)| !app.s.selection.contains(l, e)) {
+        if native_hit.is_none() && !on_path && under.is_none_or(|(l, e)| !app.s.selection.contains(l, e)) {
             app.run("element.pick", json!({"x": sp.x, "y": sp.y, "add": false}));
         }
     }
     // A native object is edited in-place on double-click, without opening a symbol
     // or passing the same click into the CV corner toggle.
     let mut opened_native_edit = false;
-    if app.tool == Tool::Select && !preview && resp.double_clicked() && let Some(p) = resp.interact_pointer_pos() {
-        if let Some((native,curve,_)) = crate::native_tool::hit_curve(app,p,|point| to_screen(point))
-            .or_else(|| crate::native_tool::hit_fill(app,p,|point| to_screen(point)).map(|(n,c)| (n,c,0.0))) {
+    if app.tool == Tool::Select && !preview && !shift && resp.double_clicked() && let Some(p) = resp.interact_pointer_pos() {
+        if let Some((native,curve,_)) = crate::native_tool::hit_selection(app,p,|point| to_screen(point)) {
             crate::native_tool::select(app, native, curve, false);
             app.tool = Tool::NativeNurbsEdit;
             crate::native_tool::activate_edit(app);
@@ -1383,6 +1435,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if app.tool == Tool::Select
         && !preview
         && resp.double_clicked()
+        && !(shift && resp.interact_pointer_pos().is_some_and(|p|crate::native_tool::hit_selection(app,p,|point|to_screen(point)).is_some()))
+        && app.s.puppet_child_target().is_none()
         && let Some(p) = resp.interact_pointer_pos()
     {
         commit_text(app);
@@ -1415,7 +1469,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // Double-click in the native editor: CV → corner or Alt colour; segment with
     // Ctrl → exact CN.008 insertion; otherwise curve selection (Shift toggles).
     if app.tool == Tool::NativeNurbsEdit && !opened_native_edit && !preview && resp.double_clicked() && let Some(p) = resp.interact_pointer_pos() {
-        if command {
+        if let Some((native,target,kind)) = crate::native_tool::hit_attachment(app,ui.ctx(),p,|point| to_screen(point)) {
+            crate::native_tool::select_attachment_handle(ui.ctx(),native,target,kind);
+        } else if command {
             if let Some((native,curve,u)) = crate::native_tool::hit_curve(app, p, |point| to_screen(point)) {
                 if u > 0.000001 && u < 0.999999 {
                     app.run("native.edit_topology", json!({"native":native,"curve":curve,"operation":"insert","parameter":u}));
@@ -1981,6 +2037,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // joints and other bone manipulators, regardless of the document z-order.
     if matches!(app.tool, Tool::NativeNurbs | Tool::NativeNurbsEdit) && !preview {
         crate::native_tool::paint(app, &painter, |p| to_screen(p));
+        crate::native_tool::paint_attachments(app, &painter, |p| to_screen(p));
         crate::native_tool::paint_draft(app, &painter, |p| to_screen(p));
     }
     let t_pose_overlays = app.s.timeline().layers.iter().any(|layer| layer.is_layer_rig() && layer.bone_data().is_some_and(|arm| arm.t_pose));
@@ -2112,7 +2169,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         crate::onion::stage_badge(app, &painter, canvas);
     }
     // Every selected element, on whichever layer it is (ADR 0044).
-    let marked = if show_edges { app.s.selected_elements() } else { Vec::new() };
+    let puppet_child=app.s.puppet_child_target().is_some();
+    if show_edges && puppet_child && !transforming && let Some((m,b))=app.s.puppet_child_frame(){
+        let q=[b.min,Vec2::new(b.max.x,b.min.y),b.max,Vec2::new(b.min.x,b.max.y)].map(|p|to_screen(m.apply(p)));
+        painter.add(egui::Shape::closed_line(q.to_vec(),sel_stroke));
+    }
+    let marked = if show_edges && !puppet_child { app.s.selected_elements() } else { Vec::new() };
     for (layer, e) in marked {
         let id = e.id;
         let b = app.s.element_bounds_on(layer, id);
@@ -2344,7 +2406,7 @@ fn snap_move(app: &mut App, c: Pos2, zoom: f32, shift: bool) {
     }
     let snap = if shift { 0.0 } else { SNAP_PX / zoom };
     let p = json!({"dx": d.x, "dy": d.y, "snap": snap, "from": [c.x, c.y]});
-    if let Some(v) = app.run("element.translate", p) {
+    if let Some(v) = crate::puppet_ui::interactive_transform(app, "element.translate", p) {
         let f = |k: &str| v.get(k).and_then(serde_json::Value::as_f64).unwrap_or(0.0) as f32;
         app.drag = Drag::SnapMove { start, applied: applied + vec2(f("dx"), f("dy")) };
         app.snap_ring = ring_at(&v);
@@ -2419,6 +2481,11 @@ fn move_raw_point(app: &mut App, c: Pos2, zoom: f32) {
 /// is) and moved. With `corner` (Ctrl, ⌘ on macOS), as in Animate, an edge gets a corner point
 /// where it was pressed and the drag pulls that point, so the edge peaks there (#200).
 fn select_press(app: &mut App, sp: Pos2, shift: bool, corner: bool, copy: bool, zoom: f32) -> Drag {
+    if copy && app.s.puppet_child_target().is_some(){return Drag::None;}
+    if !shift && !copy && let Some((l,id))=app.s.hit_test(to_v(sp),3.0/zoom.max(1e-3)) && app.s.pick_puppet_child(l,id,to_v(sp),3.0/zoom.max(1e-3)){
+        app.s.begin_gesture("Move Puppet child");return Drag::SnapMove{start:sp,applied:egui::Vec2::ZERO};
+    }
+    app.s.clear_puppet_child();
     let point_drag = |app: &mut App, at: Vec2| {
         app.raw_points = serde_json::Value::Null;
         app.raw_with.clear();

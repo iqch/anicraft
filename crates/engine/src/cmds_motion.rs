@@ -137,6 +137,10 @@ pub(crate) fn finish_edit(s: &mut Session, e: MotionEdit) {
     let tracks_color = m.tracks.iter().any(|t| t.property.style().is_some());
     let filters = key_filters(m, &e, &after);
     let mut base = after;
+    if let (anicraft_doc::ElementKind::Symbol {symbol:old,playback:own,..},anicraft_doc::ElementKind::Symbol {symbol:previous,playback:shown,..},anicraft_doc::ElementKind::Symbol {symbol:new,playback:edited,..})=(&e.base.kind,&e.before.kind,&mut base.kind){
+        if *old!=*new {m.puppet_tracks.clear();}
+        else if old==previous && edited.puppet_values==shown.puppet_values{edited.puppet_values=own.puppet_values.clone();}
+    }
     if let (Some(f), Some(slot)) = (filters, base.kind.filters_mut()) {
         *slot = f;
     }
@@ -810,6 +814,10 @@ fn remove_key(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    if only.is_none(){
+        for t in &mut m.puppet_tracks{let n=t.keys.len();t.keys.retain(|k|k.frame!=offset);if n!=t.keys.len(){removed.push(std::borrow::Cow::Owned(format!("puppet.{}",t.control.field.label())));}}
+        m.puppet_tracks.retain(|t|!t.keys.is_empty());
+    }
     if removed.is_empty() {
         return Err(EngineError::State(format!("there is no property keyframe at frame {}", start + offset + 1)));
     }
@@ -835,6 +843,9 @@ fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
             k.ease = easing.clone();
             set.push(t.property.key());
         }
+    }
+    if only.is_none(){
+        for t in &mut m.puppet_tracks{if matches!(t.control.field,anicraft_doc::puppet::Field::Motion(p) if p.is_stepped()){continue;}let i=t.keys.partition_point(|k|k.frame<=offset);if i>0&&i<t.keys.len(){t.keys[i-1].ease=easing.clone();set.push(std::borrow::Cow::Owned(format!("puppet.{}",t.control.field.label())));}}
     }
     if set.is_empty() {
         return Err(EngineError::State(format!("frame {} is not between two property keyframes{}", start + offset + 1, only.as_deref().and_then(<[Property]>::first).map_or_else(String::new, |o| format!(" of {}", o.label())))));

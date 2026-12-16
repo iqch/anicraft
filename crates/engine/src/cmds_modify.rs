@@ -212,6 +212,11 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     // Raster-on-Path references a bitmap stored in the document library. The clipboard
     // must carry that resource too, or a paste into another tab would leave a broken ID.
     for item in &native {
+        for bitmap in item.object.region_bitmap_ids() {
+            if !carried.bitmaps.iter().any(|b| b.id.0 == bitmap) {
+                if let Some(source) = s.doc.bitmaps.iter().find(|b| b.id.0 == bitmap) { carried.bitmaps.push(source.clone()); }
+            }
+        }
         for representation in std::iter::once(&item.object.representation).chain(item.object.components.iter().map(|c| &c.representation)) {
             if let NativeRepresentation::RasterOnPath { bitmap, .. } = *representation
                 && !carried.bitmaps.iter().any(|b| b.id.0 == bitmap)
@@ -343,6 +348,10 @@ fn insert_native(s: &mut Session, source: &ClipNative, owner: NativeOwner, offse
             *bitmap = map.bitmap(*bitmap);
         }
     }
+    for style in object.region_styles.values_mut() {
+        if let Some(bitmap) = &mut style.bitmap { *bitmap = map.bitmap(*bitmap); }
+    }
+    object.sampled_region_style = None;
     // Resolve aliases before inserting the new object, retaining local curve IDs and all
     // authored dynamic targets (tracks, Debris, pastes, widths and colors).
     let timeline = crate::native_namespace::timeline_of(&s.doc, owner).ok_or_else(|| EngineError::State("missing native target timeline".into()))?;
@@ -521,6 +530,7 @@ fn apply_each(s: &mut Session, of: impl Fn(ElementId) -> Affine) -> Result<usize
 
 fn transform(s: &mut Session, p: &Value) -> Result<Value> {
     let m = Affine { m: [f32_req(p, "a")?, f32_req(p, "b")?, f32_req(p, "c")?, f32_req(p, "d")?, f32_req(p, "e")?, f32_req(p, "f")?] };
+    if s.puppet_child_target().is_some(){return s.transform_puppet_child(m,origin_param(p)?.unwrap_or(TransformOrigin::Selection));}
     match origin_param(p)?.unwrap_or(TransformOrigin::Selection) {
         TransformOrigin::Selection => s.each_layer(true, |s| Ok(json!({"transformed": apply(s, &m)?}))),
         mode => about_own(s, &m, mode),
@@ -625,6 +635,7 @@ impl Session {
     /// nothing selected.
     pub fn transformation_point(&self) -> Option<(Vec2, bool)> {
         let (frame, bounds) = self.transform_frame()?;
+        if self.puppet_child_target().is_some(){return Some((frame.apply(bounds.center()),false));}
         if let [(_, e)] = self.selected_elements().as_slice()
             && let Some(p) = e.pivot()
         {
@@ -642,6 +653,7 @@ impl Session {
     /// transform); anything else (several elements, raw pieces, a flattened element) the
     /// upright bounds of the selection under the identity. `None` with nothing to show.
     pub fn transform_frame(&self) -> Option<(Affine, Rect)> {
+        if self.puppet_child_target().is_some(){return self.puppet_child_frame();}
         let selected = self.selected_elements();
         if let [(layer, e)] = selected.as_slice()
             && !matches!(e.kind, ElementKind::Camera)

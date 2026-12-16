@@ -346,6 +346,9 @@ impl Document {
         for tl in self.scenes.iter().map(|s| &s.timeline).chain(self.library.iter().map(|s| &s.timeline)) {
             visit_refs(tl, |item| *uses.entry(item).or_default() += 1);
         }
+        for object in self.native_objects.iter() {
+            for bitmap in object.region_bitmap_ids() { *uses.entry(LibraryItem::Bitmap(BitmapId(bitmap))).or_default() += 1; }
+        }
         // A data table is used once by each binding that reads it (ADR 0118).
         for b in &self.data.bindings {
             *uses.entry(LibraryItem::Data(b.table)).or_default() += 1;
@@ -377,6 +380,10 @@ impl Document {
             if let Some(sym) = self.symbol(id) {
                 visit_refs(&sym.timeline, |item| reach(item, &mut reached, &mut stack));
             }
+        }
+        // Keep authored Region resources even when a symbol is not currently placed.
+        for object in self.native_objects.iter() {
+            for bitmap in object.region_bitmap_ids() { reached.insert(LibraryItem::Bitmap(BitmapId(bitmap))); }
         }
         // A data table is reached by a binding that reads it (whatever instance it drives).
         for b in &self.data.bindings {
@@ -446,7 +453,7 @@ impl Document {
             }
         }
         let layer_mapping: HashMap<LayerId, LayerId> = src.timeline.layers.iter().zip(&timeline.layers).map(|(old, new)| (old.id, new.id)).collect();
-        let copy = Symbol { usd, id: new_id, name, kind: src.kind, linkage: None, scale_grid_kept: src.scale_grid_kept, scale_grid: src.scale_grid, timeline };
+        let copy = Symbol { description: src.description.clone(), usd, id: new_id, name, kind: src.kind, linkage: None, scale_grid_kept: src.scale_grid_kept, scale_grid: src.scale_grid, timeline };
         self.library.insert(at + 1, Arc::new(copy));
         for mut object in inherited {
             object.id = self.alloc_id();

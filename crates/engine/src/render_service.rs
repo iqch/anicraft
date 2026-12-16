@@ -360,6 +360,9 @@ pub fn static_hold_source(doc: &Document, frame: u32) -> Option<u32> {
             || layer.video.is_some() || layer.motion_blur.enabled || !layer.fx_stack.is_empty()
             || layer.layer_rig.is_some() || layer.armature.is_some() || layer.rig_parent.is_some()
             || !layer.depth_keys.is_empty() { return None; }
+        // Legacy unkeyed native artwork may not appear in Keyframe.native_ids.
+        // Exclude its layer, but do not disable aliases in unrelated scenes.
+        if doc.native_objects_iter().any(|obj| !obj.keyed && obj.owner == anicraft_doc::NativeOwner::Layer(layer.id)) { return None; }
         if layer.keyframes.is_empty() { continue; }
         let key = layer.keyframe_at(local)?;
         if key.motion.is_some() || key.tween.is_some() || !key.pose.is_empty() || !key.native_ids.is_empty()

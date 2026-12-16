@@ -169,7 +169,7 @@ pub fn select_external(app: &mut App, namespace: &str, scene: &str) {
         Ok(path) => path,
         Err(error) => { app.status_err(error); return; }
     };
-    let mut doc = match anicraft_engine::format::load(&path) {
+    let doc = match anicraft_engine::format::load(&path) {
         Ok(doc) => doc,
         Err(error) => { app.status_err(error.to_string()); return; }
     };

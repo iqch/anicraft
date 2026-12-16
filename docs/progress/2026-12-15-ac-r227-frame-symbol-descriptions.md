@@ -1,0 +1,3 @@
+# AC-R227 — frame and symbol descriptions
+
+2026-12-15. Added optional UTF-8 `description` fields to `Symbol` and `Keyframe`, retaining the existing scene/layer descriptions. Properties has a collapsed multiline editor for scenes, symbols and authored keys. Registered description get/set support explicit owner, layer and key start; Puppet inspect returns raw symbol/phase strings. No parser or layout protocol is introduced. Existing v1 description hierarchy import/export is unchanged. Format v13 protects new fields from older readers. Added tests for roundtrip, undo, phase identity and duplication; not run (Cargo unavailable). See `docs/iqch/frame-and-symbol-descriptions.md`.

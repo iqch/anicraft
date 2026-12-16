@@ -288,6 +288,16 @@ pub fn evaluate_timeline_at(doc: &Document, tl: &Timeline, frame: u32, xf: Affin
     out
 }
 
+/// Puppet child picking uses the same phase-local overrides as rendering, retaining direct child IDs.
+pub fn evaluate_puppet_children(doc:&Document,sym:&crate::Symbol,timing:&crate::MovieClipTiming,xf:Affine)->DisplayList {
+    let mut out=DisplayList::default();let Some(frame)=timing.puppet_phase else{return out};
+    if !crate::puppet::ready(sym){return out;}
+    let work=Work::new(MAX_EVAL_ELEMENTS);
+    let mut cx=Ctx::top(xf,&work);cx.depth=1;cx.stage=false;cx.puppet=crate::puppet::Scope::new(sym,timing,frame);
+    eval_timeline(doc,&sym.timeline,frame,&cx,&mut out,None,None);
+    out.left_out|=work.ran_out();out
+}
+
 /// Scene `scene` at its own `frame` as the movie shows it: through the scene's camera, each
 /// layer shifted by its depth, the camera's tint over everything (ADR 0027). Without a camera
 /// this is [`evaluate_scene`].
@@ -375,6 +385,10 @@ impl<'a> Play<'a> {
 pub fn evaluate_layer_elements(layer: &Layer, frame: u32) -> Option<(u32, Cow<'_, [Arc<Element>]>)> {
     evaluate_guided(layer, frame, None)
 }
+/// Document-aware evaluation resolves sparse Puppet values against their source phase.
+pub fn evaluate_layer_elements_in<'a>(doc: &Document, layer: &'a Layer, frame: u32) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
+    evaluate_guided_impl(layer, frame, None, Some(doc))
+}
 
 /// [`evaluate_layer_elements`] with a motion guide: tweened elements travel along `guide` (in
 /// the layer's own space) from the point nearest their start to the point nearest their end,
@@ -383,7 +397,10 @@ pub fn evaluate_layer_elements(layer: &Layer, frame: u32) -> Option<(u32, Cow<'_
 /// On an armature layer (ADR 0043) the instances are then placed by the pose at the frame
 /// (tweened between pose keyframes): forward kinematics from the root's own transform.
 pub fn evaluate_guided<'a>(layer: &'a Layer, frame: u32, guide: Option<&PathWalk>) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
-    let (start, els) = evaluate_tweened(layer, frame, guide)?;
+    evaluate_guided_impl(layer, frame, guide, None)
+}
+fn evaluate_guided_impl<'a>(layer: &'a Layer, frame: u32, guide: Option<&PathWalk>, doc: Option<&Document>) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
+    let (start, els) = evaluate_tweened_at(layer, frame, frame as f32, guide, doc)?;
     let Some(arm) = layer.bone_data().filter(|a| layer.kind == crate::LayerKind::Armature && !a.is_empty()) else { return Some((start, els)) };
     let pose = crate::armature::pose_at(layer, layer.displayed_frame(frame)?).unwrap_or_default();
     let mut els = els.into_owned();
@@ -397,8 +414,14 @@ pub fn evaluate_guided<'a>(layer: &'a Layer, frame: u32, guide: Option<&PathWalk
 /// renderer, export, the player and the stage draw; commands edit the keyed pose
 /// ([`evaluate_guided`]). The same as [`evaluate_guided`] without springs.
 pub fn evaluate_shown<'a>(layer: &'a Layer, frame: u32, guide: Option<&PathWalk>, fps: f32) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
-    let Some(arm) = layer.bone_data().filter(|a| layer.kind == crate::LayerKind::Armature && a.has_springs()) else { return evaluate_guided(layer, frame, guide) };
-    let (start, els) = evaluate_tweened(layer, frame, guide)?;
+    evaluate_shown_impl(layer, frame, guide, fps, None)
+}
+pub(crate) fn evaluate_shown_in<'a>(doc: &Document, layer: &'a Layer, frame: u32, guide: Option<&PathWalk>, fps: f32) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
+    evaluate_shown_impl(layer, frame, guide, fps, Some(doc))
+}
+fn evaluate_shown_impl<'a>(layer: &'a Layer, frame: u32, guide: Option<&PathWalk>, fps: f32, doc: Option<&Document>) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
+    let Some(arm) = layer.bone_data().filter(|a| layer.kind == crate::LayerKind::Armature && a.has_springs()) else { return evaluate_guided_impl(layer, frame, guide, doc) };
+    let (start, els) = evaluate_tweened_at(layer, frame, frame as f32, guide, doc)?;
     let pose = crate::spring::sprung_pose(layer, layer.displayed_frame(frame)?, fps).unwrap_or_default();
     let mut els = els.into_owned();
     if let Some(rig) = &layer.layer_rig { rig.apply(&mut els, &pose); }
@@ -407,10 +430,10 @@ pub fn evaluate_shown<'a>(layer: &'a Layer, frame: u32, guide: Option<&PathWalk>
 }
 
 pub(crate) fn evaluate_tweened<'a>(layer: &'a Layer, frame: u32, guide: Option<&PathWalk>) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
-    evaluate_tweened_at(layer, frame, frame as f32, guide)
+    evaluate_tweened_at(layer, frame, frame as f32, guide, None)
 }
 
-fn evaluate_tweened_at<'a>(layer: &'a Layer, frame: u32, subframe: f32, guide: Option<&PathWalk>) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
+fn evaluate_tweened_at<'a>(layer: &'a Layer, frame: u32, subframe: f32, guide: Option<&PathWalk>, doc: Option<&Document>) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
     let shown = layer.displayed_frame(frame)?;
     let subframe = if shown == frame && subframe.is_finite() { subframe.max(shown as f32) } else { shown as f32 };
     let frame = shown;
@@ -419,7 +442,7 @@ fn evaluate_tweened_at<'a>(layer: &'a Layer, frame: u32, subframe: f32, guide: O
     // A motion tween: its target follows the property curves (and its motion path, ADR 0030);
     // anything else on the key holds.
     if let Some(m) = &kf.motion {
-        let Some(i) = m.target_index(&kf.elements).filter(|_| !m.tracks.is_empty() || m.path.is_some()) else { return Some((kf.start, Cow::Borrowed(&kf.elements))) };
+        let Some(i) = m.target_index(&kf.elements).filter(|_| !m.tracks.is_empty() || !m.puppet_tracks.is_empty() || m.path.is_some()) else { return Some((kf.start, Cow::Borrowed(&kf.elements))) };
         let mut els = kf.elements.clone();
         if let Some(slot) = els.get_mut(i) {
             *slot = Arc::new(m.apply(slot, subframe - kf.start as f32));
@@ -448,16 +471,16 @@ fn evaluate_tweened_at<'a>(layer: &'a Layer, frame: u32, subframe: f32, guide: O
         .enumerate()
         .map(|(i, a)| {
             let hints: Vec<_> = pairs.iter().filter(|h| h.0 == i).map(|h| (h.1, h.2)).collect();
-            next.elements.get(i).and_then(|b| interpolate(a, b, t, morph, &hints, path)).map_or_else(|| a.clone(), Arc::new)
+            next.elements.get(i).and_then(|b| interpolate_in(a, b, t, morph, &hints, path, doc)).map_or_else(|| a.clone(), Arc::new)
         })
         .collect();
     Some((kf.start, Cow::Owned(els)))
 }
 
 /// Fractional evaluation for shutter accumulation, without mutating authoring keyframes.
-fn evaluate_shown_fractional<'a>(layer: &'a Layer, frame: u32, subframe: f32, guide: Option<&PathWalk>, fps: f32) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
-    if layer.bone_data().is_some_and(|a| a.has_springs()) { return evaluate_shown(layer, frame, guide, fps); }
-    let (start, els) = evaluate_tweened_at(layer, frame, subframe, guide)?;
+fn evaluate_shown_fractional<'a>(doc: &Document, layer: &'a Layer, frame: u32, subframe: f32, guide: Option<&PathWalk>, fps: f32) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
+    if layer.bone_data().is_some_and(|a| a.has_springs()) { return evaluate_shown_in(doc, layer, frame, guide, fps); }
+    let (start, els) = evaluate_tweened_at(layer, frame, subframe, guide, Some(doc))?;
     let Some(arm) = layer.bone_data().filter(|a| layer.kind == LayerKind::Armature && !a.is_empty()) else { return Some((start, els)); };
     let pose = crate::armature::pose_at(layer, frame).unwrap_or_default();
     let mut els = els.into_owned();
@@ -757,6 +780,9 @@ fn morph_raw_strokes(kf: &crate::Keyframe, next: &crate::Keyframe, t: Progress, 
 /// (shape hints in each element's own space, ADR 0023); otherwise a shape changes only when
 /// both keyframes share its structure.
 fn interpolate(a: &Element, b: &Element, pr: Progress, morph: bool, hints: &[(anicraft_geom::Vec2, anicraft_geom::Vec2)], guide: Option<(&PathWalk, bool)>) -> Option<Element> {
+    interpolate_in(a,b,pr,morph,hints,guide,None)
+}
+fn interpolate_in(a: &Element, b: &Element, pr: Progress, morph: bool, hints: &[(anicraft_geom::Vec2, anicraft_geom::Vec2)], guide: Option<(&PathWalk, bool)>, doc: Option<&Document>) -> Option<Element> {
     let t = pr.main;
     let kind = match (&a.kind, &b.kind) {
         (ElementKind::Shape(sa), ElementKind::Shape(sb)) => {
@@ -800,6 +826,9 @@ fn interpolate(a: &Element, b: &Element, pr: Progress, morph: bool, hints: &[(an
             if let (ElementKind::Symbol { filters, .. }, Some(lerped)) = (&mut k, crate::filter::lerp_filters(fa, fb, pr.filters)) {
                 *filters = lerped;
             }
+            if let (ElementKind::Symbol {playback,..},ElementKind::Symbol {playback:pa,..},ElementKind::Symbol {playback:pb,..})=(&mut k,&a.kind,&b.kind){
+                playback.puppet_values=if let Some(doc)=doc {crate::puppet::classic_values_in(doc,*s1,pa,pb,pr)} else {crate::puppet::classic_values(pa,pb,pr)};
+            }
             k
         }
         // Text tweens its placement, colour effect and filters (ADR 0099); the words stay the
@@ -815,7 +844,7 @@ fn interpolate(a: &Element, b: &Element, pr: Progress, morph: bool, hints: &[(an
             let mut members = ma.clone();
             for (la, lb) in members.layers.iter_mut().zip(&mb.layers) {
                 let (Some(ka), Some(kb)) = (la.keyframe_at(0), lb.keyframe_at(0)) else { continue };
-                let els: Vec<Arc<Element>> = ka.elements.iter().enumerate().map(|(i, x)| kb.elements.get(i).and_then(|y| interpolate(x, y, Progress::uniform(t), morph, &[], None)).map_or_else(|| x.clone(), Arc::new)).collect();
+                let els: Vec<Arc<Element>> = ka.elements.iter().enumerate().map(|(i, x)| kb.elements.get(i).and_then(|y| interpolate_in(x, y, Progress::uniform(t), morph, &[], None, doc)).map_or_else(|| x.clone(), Arc::new)).collect();
                 if let Some(k) = Arc::make_mut(la).keyframe_mut(0) {
                     k.elements = els;
                 }
@@ -896,11 +925,12 @@ struct Ctx<'a> {
     /// The 9-slice scaling of the instance whose timeline this is (ADR 0055): its own shapes go
     /// through it, in place of the scale in `xf`. Not passed on to nested symbols.
     slice: Option<Slicing>,
+    puppet: Option<crate::puppet::Scope<'a>>,
 }
 
 impl<'a> Ctx<'a> {
     fn top(xf: Affine, work: &'a Work) -> Ctx<'a> {
-        Ctx { work, xf, color: ColorTransform::IDENTITY, depth: 0, root: None, outline: None, stage: true, clip: None, masks: None, guide: false, group: None, camera: None, slice: None }
+        Ctx { work, xf, color: ColorTransform::IDENTITY, depth: 0, root: None, outline: None, stage: true, clip: None, masks: None, guide: false, group: None, camera: None, slice: None, puppet: None }
     }
 
     /// A main timeline seen through `camera`: its tint colours everything.
@@ -1083,8 +1113,8 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
         let drawn_frame = layer.displayed_frame(frame);
         let sampled = subframe.filter(|_| drawn_frame == Some(frame));
         let shown = match sampled {
-            Some(t) => evaluate_shown_fractional(layer, frame, t, walk.as_ref(), doc.stage.fps),
-            None => evaluate_shown(layer, frame, walk.as_ref(), doc.stage.fps),
+            Some(t) => evaluate_shown_fractional(doc, layer, frame, t, walk.as_ref(), doc.stage.fps),
+            None => evaluate_shown_in(doc, layer, frame, walk.as_ref(), doc.stage.fps),
         };
         let layer_outline = cx.outline.or(if layer.outline && cx.stage { Some(layer.color) } else { None });
         // Through a camera, each layer is placed by the camera and its own depth (an attached
@@ -1130,6 +1160,7 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
         let (kf_start, elements) = shown.unwrap_or_else(|| (frame, Cow::Borrowed(&[])));
         // Data bindings (ADR 0118): a table's column in place of a bound instance's property.
         let mut elements = doc.bound_elements(elements, frame);
+        if let Some(scope) = cx.puppet && crate::puppet::visible_layer(tl,layer.id) { scope.apply_elements(layer.id, elements.to_mut()); }
         // Layer-wide armature lives on a dedicated child layer and affects ALL host
         // artwork in the canonical DisplayList used by stage, player and exports.
         if let Some(bones) = tl.bone_sublayer(layer.id) {
@@ -1325,12 +1356,21 @@ fn emit_native(doc: &Document, owner: NativeOwner, placement: NativePlacement, c
         if !cx.work.spend(1) { return; }
         let sampled = (|| {
             let instance = cx.root.map(|(_, id)| id.0);
-            let (sampled, mut file) = obj.sampled(subframe.unwrap_or(frame as f32) + 1.0, instance)?;
+            let (mut sampled, mut file) = obj.sampled(subframe.unwrap_or(frame as f32) + 1.0, instance)?;
+            if let Some(scope) = cx.puppet && (matches!(owner, NativeOwner::Symbol(_)) || crate::puppet::visible_layer(tl,layer)) { scope.apply_native(&mut sampled, &mut file); }
             if !sampled.visible || sampled.opacity == 0.0 { return Ok((sampled, Vec::new())); }
             crate::native_motion::apply_bone_anchors(&mut file, obj, doc, tl, frame)?;
-            let previews = crate::native_render::render_previews(&sampled, &file, |bitmap| {
-                doc.bitmap(crate::BitmapId(bitmap)).and_then(|b| b.pixels())
-            })?;
+            let previews = if matches!(sampled.representation, crate::NativeRepresentation::Region { .. }) {
+                // Inherited transforms can enlarge a Region even when its own
+                // matrix is unchanged. Evaluate at the resulting pixel density.
+                let m = cx.xf.m;
+                let parent = m[0].hypot(m[1]).max(m[2].hypot(m[3])).max(1.0);
+                crate::native_render::with_native_display_scale(crate::native_render::display_scale()*parent, || {
+                    crate::native_render::render_previews(&sampled, &file, |bitmap| doc.bitmap(crate::BitmapId(bitmap)).and_then(|b| b.pixels()))
+                })?
+            } else {
+                crate::native_render::render_previews(&sampled, &file, |bitmap| doc.bitmap(crate::BitmapId(bitmap)).and_then(|b| b.pixels()))?
+            };
             Ok::<_, String>((sampled, previews))
         })();
         match sampled {
@@ -1518,7 +1558,7 @@ fn eval_element(doc: &Document, cx: &Ctx<'_>, lc: &LayerCtx<'_>, el: &Element, o
             } else {
                 (color, cx.group)
             };
-            let inner = Ctx { color, depth: cx.depth + 1, root: Some((root_layer, root_el)), group, slice: None, camera: None, ..*cx };
+            let inner = Ctx { color, depth: cx.depth + 1, root: Some((root_layer, root_el)), group, slice: None, camera: None, puppet: None, ..*cx };
             let lc = LayerCtx { xf, ..*lc };
             for m in members.layers.iter().rev().filter(|l| l.visible && l.kind != LayerKind::Guide).filter_map(|l| l.keyframe_at(0)).flat_map(|k| k.elements.iter()) {
                 eval_element(doc, &inner, &lc, m, out, play);
@@ -1581,7 +1621,7 @@ fn eval_element(doc: &Document, cx: &Ctx<'_>, lc: &LayerCtx<'_>, el: &Element, o
             };
             // A symbol with 9-slice guides, scaled: its shapes are sliced (ADR 0055).
             let slice = crate::nine_slice::slicing(doc, sym, &el.transform).map(|s| Slicing { post: layer_xf.mul(&s.post), ..s });
-            let inner = Ctx { work: cx.work, xf, color, depth: cx.depth + 1, root: Some((root_layer, root_el)), outline: layer_outline, stage: cx.stage, clip, masks, guide, group, camera: None, slice };
+            let inner = Ctx { work: cx.work, xf, color, depth: cx.depth + 1, root: Some((root_layer, root_el)), outline: layer_outline, stage: cx.stage, clip, masks, guide, group, camera: None, slice, puppet: crate::puppet::Scope::new(sym, playback, local) };
             // A symbol is not a still image: its own tween phase must follow the
             // shutter sample. The integer local frame keeps looping/instance-start
             // semantics; only its fractional remainder is carried into the child.

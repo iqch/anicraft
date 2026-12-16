@@ -32,3 +32,18 @@ In **Edit NURBS**, CVs always refer to the source geometry, not the post-FX outp
 ### AC-R184: Colored NURBS gradient preview
 
 The **Gradient** strip in the Native NURBS Properties panel previews the authored control-point colors, taking the effective stroke multiplier and opacity profiles into account. `Paint::None` means there is no additional stroke paint; it must **not** suppress the colored NURBS control-point gradient. This editor preview is separate from the final renderer and does not modify keyed colors, control points, or Layer FX. The R184 source fix requires GUI verification on Windows.
+
+
+## AC-R222: continuous appearance
+
+`frame_curve_files` already stores the authored appearance at native Timeline keys. R222 samples the visual values between adjacent authored states (with the base CurveFile as frame 1 when no explicit earlier state exists), before applying `NativeTrack` and per-instance overrides. No document migration is required. Exact keys and the final held state are unchanged. Snapshot appearance interpolation is linear, including fractional frames; explicit property tracks retain their own easing.
+
+Continuous fields include solid fill/stroke colors and linked tints, stroke width and miter limit, curve opacity, stable-index CV RGBA, compatible gradient stop offsets/colors/opacity/midpoints, angle, compatible placed geometry and freeform points, same-resource pattern placement, and compatible Colored NURBS width/offset/transverse-opacity/length-opacity profiles and offset amount. Color components interpolate in the left endpoint's authoring model, converting the right color when necessary. Solid Paint has no separate alpha channel in Craft NURBS R10: use curve/object opacity or the appropriate colored profile.
+
+Material types, resource selection, visibility, cap/join, topology, and incompatible gradient/profile layouts remain stepped; profile correspondence is by ordered index. Geometry positions and weights continue to use the existing CV tracks. New frame-local edits start from the evaluated appearance so inserting a key does not reset unrelated visual values. The first later-frame object-opacity edit seeds its authored frame-1 value. Existing CurveOpacity tracks remain authoritative and receive explicit opacity edits. No new per-property style easing editor, representation/bitmap animation, sampling-quality animation or unrelated data-model changes are included.
+
+Stage, exports and native evaluation already share the same `sampled` path. Native render cache keys include the sampled CurveFile. Legacy unkeyed native layers are excluded from static-hold aliases. Added source regressions cover old snapshots, new edits, fractional frames, gradients, save/reopen and Undo. Cargo and GUI verification are pending.
+
+## AC-R223: visible Colored NURBS gradient preview
+
+The Properties ramp no longer multiplies its color alpha by transverse opacity at the center of the stroke or by length opacity. These separate profiles remain active in Stage and export. The upper part of the existing swatch shows RGB at full opacity; the lower part shows intrinsic vertex/paint alpha over the checkerboard. Sampling uses the composed curve (including open pastes) and its placed length metric, with the selected RGB/HSV and Parameter/Length modes. Preview errors are displayed explicitly rather than as an empty checkerboard. Source-only fix; Windows UI and Rust tests remain unverified. No change to stroke tessellation, rendering or animation evaluation.

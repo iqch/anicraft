@@ -56,6 +56,32 @@ impl PlaybackDisplayMode {
     ];
 }
 
+/// Which authoring workflow the shared Bone and Bind tools use. Existing
+/// document rigs keep their own representation regardless of this setting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BoneSystem {
+    Legacy,
+    #[default]
+    LayerRig,
+}
+
+impl BoneSystem {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Legacy => tr_noop!("Legacy armature"),
+            Self::LayerRig => tr_noop!("LayerRig (new)"),
+        }
+    }
+
+    pub fn accepts(self, is_layer_rig: bool) -> bool {
+        (self == Self::LayerRig) == is_layer_rig
+    }
+}
+
+fn lenient_bone_system<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BoneSystem, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
+}
+
 /// Which renderer draws the stage (ADR 0019, ADR 0032). The GPU takes part in builds with the
 /// `gpu-stage` feature (on by default) on a computer with a usable graphics card; elsewhere
 /// the setting is kept but the CPU draws.
@@ -139,6 +165,8 @@ pub struct Prefs {
     /// Interface scale (1.0 = 100%).
     pub ui_scale: f32,
     pub render_mode: RenderMode,
+    #[serde(deserialize_with = "lenient_bone_system")]
+    pub bone_system: BoneSystem,
     /// Interactive playback only; distinct from the immediate/background edit renderer.
     pub playback_display: PlaybackDisplayMode,
     /// Memory budget for completed Stage frame pictures, in MiB (not disk cache).
@@ -269,6 +297,7 @@ impl Default for Prefs {
             theme_follows_system: None,
             ui_scale: 1.0,
             render_mode: RenderMode::Auto,
+            bone_system: BoneSystem::LayerRig,
             playback_display: PlaybackDisplayMode::Realtime,
             stage_cache_mb: 768,
             stage_renderer: StageRenderer::Gpu,
@@ -573,6 +602,21 @@ mod tests {
             assert_eq!((ok.gif.scale, ok.audio.bits), (anicraft_engine::doc::publish::MAX_PUBLISH_SCALE, 16));
         }
         assert_eq!(Prefs::from_json(r#"{"publish_presets": {"": {}, "a": {"gif": {"enabled": true}}}}"#).publish_presets.len(), 1);
+    }
+
+    #[test]
+    fn bone_system_preserves_other_preferences_and_round_trips() {
+        assert_eq!(Prefs::from_json("{}").bone_system, BoneSystem::LayerRig);
+        let p = Prefs { bone_system: BoneSystem::Legacy, ..Prefs::default() };
+        let restored = Prefs::from_json(&serde_json::to_string(&p).unwrap());
+        assert_eq!(restored.bone_system, BoneSystem::Legacy);
+        assert!(restored.bone_system.accepts(false));
+        assert!(!restored.bone_system.accepts(true));
+        assert!(BoneSystem::LayerRig.accepts(true));
+        assert!(!BoneSystem::LayerRig.accepts(false));
+        let unknown = Prefs::from_json(r#"{"bone_system":"FutureRig","render_mode":"Background"}"#);
+        assert_eq!(unknown.bone_system, BoneSystem::LayerRig);
+        assert_eq!(unknown.render_mode, RenderMode::Background);
     }
 
     #[test]

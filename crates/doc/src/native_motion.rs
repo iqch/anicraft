@@ -2,7 +2,7 @@
 //!
 //! Keys reuse AniCraft's `PropertyKey` and `Easing`; no evaluated geometry is written to
 //! a document. Native curve/anchor IDs are the stable IDs from the CN.007 authoring file.
-use crate::{armature, motion::PropertyKey, Document, NativeNurbsObject, Timeline};
+use crate::{armature, motion::PropertyKey, Document, NativeNurbsObject, Timeline, native_attachments as attachments};
 use craft_nurbs::{CurveFile, NodeId, geom::Point};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -19,6 +19,9 @@ pub enum NativeChannel {
     CurveOpacity, CurveVisible, Red, Green, Blue, Alpha,
     ControlX, ControlY, ControlWeight, ControlRed, ControlGreen, ControlBlue, ControlAlpha,
     DebrisBlend, DebrisScale, DebrisOffset,
+    AttachmentStart, AttachmentEnd, PasteScale, DebrisRed, DebrisGreen, DebrisBlue, DebrisAlpha,
+    AttachmentControlU, AttachmentControlTangent, AttachmentControlNormal,
+    AttachmentControlWeight, AttachmentControlCorner,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -29,6 +32,10 @@ pub enum NativeTarget {
     /// Stable curve plus authored control index; topology changes with keyed controls must be resolved explicitly.
     Control { curve: u64, index: u32 },
     Debris(u64),
+    Paste { curve: u64, name_id: u64 },
+    /// Direct attachment control index; independent of the base CV topology.
+    PasteControl { curve: u64, name_id: u64, index: u32 },
+    DebrisControl { debris: u64, index: u32 },
 }
 
 /// Frame 1 is the first authored frame in the owner's timeline (no seconds/FPS conversion).
@@ -63,19 +70,21 @@ impl NativeTrack {
             NativeTarget::Object => matches!(self.channel, NativeChannel::Opacity | NativeChannel::X | NativeChannel::Y | NativeChannel::Visible | NativeChannel::TransformA | NativeChannel::TransformB | NativeChannel::TransformC | NativeChannel::TransformD),
             NativeTarget::Curve(id) => geometry.curve(NodeId(id)).is_some() && matches!(self.channel, NativeChannel::CurveOpacity | NativeChannel::CurveVisible | NativeChannel::Red | NativeChannel::Green | NativeChannel::Blue | NativeChannel::Alpha),
             NativeTarget::Control { curve, index } => geometry.curve(NodeId(curve)).is_some_and(|r| (index as usize) < r.path.controls().len()) && matches!(self.channel, NativeChannel::ControlX | NativeChannel::ControlY | NativeChannel::ControlWeight | NativeChannel::ControlRed | NativeChannel::ControlGreen | NativeChannel::ControlBlue | NativeChannel::ControlAlpha),
-            NativeTarget::Debris(id) => geometry.debris.iter().any(|d| d.id.0 == id) && matches!(self.channel, NativeChannel::DebrisBlend | NativeChannel::DebrisScale | NativeChannel::DebrisOffset),
+            NativeTarget::Debris(id) => geometry.debris.iter().any(|d| d.id.0 == id) && matches!(self.channel, NativeChannel::DebrisBlend | NativeChannel::DebrisScale | NativeChannel::DebrisOffset | NativeChannel::AttachmentStart | NativeChannel::AttachmentEnd | NativeChannel::DebrisRed | NativeChannel::DebrisGreen | NativeChannel::DebrisBlue | NativeChannel::DebrisAlpha),
+            NativeTarget::Paste { curve, name_id } => geometry.curve(NodeId(curve)).is_some_and(|c| attachments::paste_name(&c.path, name_id).is_some()) && matches!(self.channel, NativeChannel::AttachmentStart | NativeChannel::AttachmentEnd | NativeChannel::PasteScale | NativeChannel::Red | NativeChannel::Green | NativeChannel::Blue | NativeChannel::Alpha),
+            NativeTarget::PasteControl { .. } | NativeTarget::DebrisControl { .. } => crate::native_attachment_controls::valid_channel(geometry,self.target,self.channel),
         };
         if !valid_target { return Err("native track refers to a missing or incompatible curve/Debris field".into()); }
         for key in &self.keys {
             let value = key.value;
             let allowed = match self.channel {
-                NativeChannel::Opacity | NativeChannel::CurveOpacity | NativeChannel::Red | NativeChannel::Green | NativeChannel::Blue | NativeChannel::Alpha | NativeChannel::ControlRed | NativeChannel::ControlGreen | NativeChannel::ControlBlue | NativeChannel::ControlAlpha => (0.0..=1.0).contains(&value),
-                NativeChannel::Visible | NativeChannel::CurveVisible => value == 0.0 || value == 1.0,
+                NativeChannel::Opacity | NativeChannel::CurveOpacity | NativeChannel::Red | NativeChannel::Green | NativeChannel::Blue | NativeChannel::Alpha | NativeChannel::ControlRed | NativeChannel::ControlGreen | NativeChannel::ControlBlue | NativeChannel::ControlAlpha | NativeChannel::DebrisRed | NativeChannel::DebrisGreen | NativeChannel::DebrisBlue | NativeChannel::DebrisAlpha => (0.0..=1.0).contains(&value),
+                NativeChannel::Visible | NativeChannel::CurveVisible | NativeChannel::AttachmentControlCorner => value == 0.0 || value == 1.0,
                 NativeChannel::X | NativeChannel::Y | NativeChannel::ControlX | NativeChannel::ControlY | NativeChannel::DebrisOffset => value.abs() <= 1_000_000.0,
                 NativeChannel::TransformA | NativeChannel::TransformB | NativeChannel::TransformC | NativeChannel::TransformD => value.abs() <= 1_000_000.0,
-                NativeChannel::ControlWeight => (0.0001..=100_000.0).contains(&value),
-                NativeChannel::DebrisScale => (0.0..=1_000_000.0).contains(&value),
-                NativeChannel::DebrisBlend => (-1_000_000.0..=1_000_000.0).contains(&value),
+                NativeChannel::ControlWeight | NativeChannel::AttachmentControlWeight => (0.0001..=100_000.0).contains(&value),
+                NativeChannel::DebrisScale => (-1_000_000.0..=1_000_000.0).contains(&value),
+                NativeChannel::DebrisBlend | NativeChannel::AttachmentStart | NativeChannel::AttachmentEnd | NativeChannel::PasteScale | NativeChannel::AttachmentControlU | NativeChannel::AttachmentControlTangent | NativeChannel::AttachmentControlNormal => (-1_000_000.0..=1_000_000.0).contains(&value),
             };
             if !allowed { return Err("native keyframe value is out of range".into()); }
         }
@@ -92,11 +101,140 @@ impl NativeTrack {
         let right = self.keys.partition_point(|k| (k.frame as f32) <= time);
         let left = self.keys.get(right.checked_sub(1)?)?;
         let next = self.keys.get(right)?;
-        if matches!(self.channel, NativeChannel::Visible | NativeChannel::CurveVisible) { return Some(left.value); }
+        if matches!(self.channel, NativeChannel::Visible | NativeChannel::CurveVisible | NativeChannel::AttachmentControlCorner) { return Some(left.value); }
         let width = (next.frame - left.frame).max(1) as f32;
         let t = left.ease.apply(((time - left.frame as f32) / width).clamp(0.0, 1.0));
         Some(left.value + (next.value - left.value) * t)
     }
+}
+
+// Frame snapshots are also appearance keys. Only continuous appearance values
+// are interpolated here; topology and discrete material choices remain held.
+// NativeTrack values are applied afterwards, as before.
+fn lerp64(a: f64, b: f64, t: f64) -> f64 { if a == b { a } else { a * (1.0 - t) + b * t } }
+fn lerp32(a: f32, b: f32, t: f64) -> f32 { lerp64(f64::from(a), f64::from(b), t) as f32 }
+fn lerp_point(a: Point, b: Point, t: f64) -> Point { Point::new(lerp64(a.x,b.x,t), lerp64(a.y,b.y,t)) }
+
+fn lerp_color(a: craft_nurbs::color::Color, b: craft_nurbs::color::Color, t: f64) -> craft_nurbs::color::Color {
+    use craft_nurbs::color::Color;
+    let l = |a,b| lerp32(a,b,t);
+    // Work in the authored color model (convert the right endpoint if needed).
+    match (a, b.in_model(a.model())) {
+        (Color::Rgb {r,g,b}, Color::Rgb {r:rr,g:gg,b:bb}) => Color::rgb(l(r,rr),l(g,gg),l(b,bb)),
+        (Color::Cmyk {c,m,y,k}, Color::Cmyk {c:cc,m:mm,y:yy,k:kk}) => Color::cmyk(l(c,cc),l(m,mm),l(y,yy),l(k,kk)),
+        (Color::Gray {k}, Color::Gray {k:kk}) => Color::gray(l(k,kk)),
+        (Color::Lab {l:ll,a,b}, Color::Lab {l:rl,a:ra,b:rb}) => Color::lab(l(ll,rl),l(a,ra),l(b,rb)),
+        _ => a,
+    }
+}
+
+fn lerp_paint(left: &mut craft_nurbs::color::Paint, right: &craft_nurbs::color::Paint, t: f64) {
+    use craft_nurbs::color::Paint;
+    if *left == *right { return; }
+    match (left, right) {
+        (Paint::Solid {color,swatch,tint}, Paint::Solid {color:other,swatch:other_link,tint:other_tint}) => {
+            *color = lerp_color(*color,*other,t);
+            if *swatch == *other_link { *tint = lerp32(*tint,*other_tint,t); }
+            else { *swatch = None; *tint = 1.0; }
+        }
+        (Paint::Gradient(a), Paint::Gradient(b)) if a.gradient.kind == b.gradient.kind => {
+            a.angle = lerp64(a.angle,b.angle,t);
+            if a.gradient.stops.len() == b.gradient.stops.len() {
+                for (x,y) in a.gradient.stops.iter_mut().zip(&b.gradient.stops) {
+                    x.offset = lerp32(x.offset,y.offset,t);
+                    x.color = lerp_color(x.color,y.color,t);
+                    x.opacity = lerp32(x.opacity,y.opacity,t);
+                    x.midpoint = lerp32(x.midpoint,y.midpoint,t);
+                    if x.swatch == y.swatch {
+                        x.tint = lerp32(x.tint,y.tint,t);
+                        if let (Some(p),Some(q)) = (&mut x.plates,&y.plates) {
+                            for (v,w) in p.iter_mut().zip(q) { *v = lerp32(*v,*w,t); }
+                        }
+                    } else { x.swatch = None; x.tint = 1.0; x.plates = None; }
+                }
+            }
+            if let (Some(x),Some(y)) = (&mut a.geom,&b.geom) {
+                let start = x.start;
+                if x.focal.is_some() || y.focal.is_some() {
+                    x.focal = Some(lerp_point(x.focal.unwrap_or(start),y.focal.unwrap_or(y.start),t));
+                }
+                x.start = lerp_point(start,y.start,t);
+                x.end = lerp_point(x.end,y.end,t);
+                x.aspect = lerp64(x.aspect,y.aspect,t);
+            }
+            if let (Some(x),Some(y)) = (&mut a.freeform,&b.freeform) {
+                if x.points.len() == y.points.len() && x.lines == y.lines {
+                    for (p,q) in x.points.iter_mut().zip(&y.points) {
+                        p.at = lerp_point(p.at,q.at,t);
+                        p.color = lerp_color(p.color,q.color,t);
+                        p.opacity = lerp32(p.opacity,q.opacity,t);
+                        p.spread = lerp32(p.spread,q.spread,t);
+                    }
+                }
+            }
+            if a.swatch != b.swatch { a.swatch = None; }
+        }
+        (Paint::Pattern {pattern,xf}, Paint::Pattern {pattern:other,xf:target}) if *pattern == *other => {
+            let a = xf.as_coeffs(); let b = target.as_coeffs();
+            let m = std::array::from_fn(|i| lerp64(a[i],b[i],t));
+            // A singular placement cannot be sampled by a pattern renderer.
+            let [a,b,c,d,_,_] = m;
+            if m.iter().all(|v| v.is_finite()) && (a*d-b*c).abs() > 1e-12 { *xf = craft_nurbs::geom::Affine::new(m); }
+        }
+        _ => {}, // A change of paint kind or pattern resource is a discrete key.
+    }
+}
+
+fn lerp_profile(left: &mut craft_nurbs::colored::Profile, right: &craft_nurbs::colored::Profile, t: f64, range: (f64,f64)) {
+    if left.points.len() != right.points.len() { return; }
+    let candidate = craft_nurbs::colored::Profile { points: left.points.iter().zip(&right.points).map(|(a,b)| [lerp64(a[0],b[0],t),lerp64(a[1],b[1],t)]).collect() };
+    // Preserve endpoint precision and all Craft NURBS profile invariants.
+    if candidate.valid(range.0,range.1) { *left = candidate; }
+}
+
+fn lerp_appearance(left: &mut craft_nurbs::model::Curve, right: &craft_nurbs::model::Curve, t: f64) {
+    left.opacity = lerp32(left.opacity,right.opacity,t);
+    lerp_paint(&mut left.appearance.fill,&right.appearance.fill,t);
+    let a = &mut left.appearance.stroke;
+    let b = &right.appearance.stroke;
+    lerp_paint(&mut a.paint,&b.paint,t);
+    a.width = lerp64(a.width,b.width,t);
+    a.miter_limit = lerp64(a.miter_limit,b.miter_limit,t);
+    if let (Some(a),Some(b)) = (&mut left.colored,&right.colored) {
+        a.offset_amount = lerp64(a.offset_amount,b.offset_amount,t);
+        if a.width_domain == b.width_domain { lerp_profile(&mut a.width,&b.width,t,(0.0,2.0)); }
+        if a.offset_domain == b.offset_domain { lerp_profile(&mut a.offset,&b.offset,t,(-1.0,1.0)); }
+        lerp_profile(&mut a.opacity,&b.opacity,t,(0.0,1.0));
+        lerp_profile(&mut a.length_opacity,&b.length_opacity,t,(0.0,1.0));
+    }
+}
+
+/// Interpolate snapshot attachments independently of NativeTrack overrides.
+/// Only matching identities and topology are continuous. Visibility is held.
+fn lerp_pastes(left: &craft_nurbs::NurbsPath, right: &craft_nurbs::NurbsPath, t: f64) -> craft_nurbs::NurbsPath {
+    if left.pastes().is_empty() { return left.clone(); }
+    let mut children = left.pastes().to_vec();
+    for child in &mut children {
+        let Some(other) = right.pastes().iter().find(|p| p.name == child.name && p.enabled && child.enabled) else { continue; };
+        if child.mode != other.mode || child.anchors.len() != other.anchors.len() || child.curve.is_periodic() != other.curve.is_periodic() { continue; }
+        child.scale = lerp64(child.scale, other.scale, t);
+        for (a,b) in child.anchors.iter_mut().zip(&other.anchors) {
+            a.coordinate = lerp64(a.coordinate,b.coordinate,t);
+            a.tangent = lerp64(a.tangent,b.tangent,t);
+            a.normal = lerp64(a.normal,b.normal,t);
+        }
+        if child.curve.controls().len() == other.curve.controls().len() && child.curve.corners() == other.curve.corners() {
+            for i in 0..child.curve.controls().len() {
+                let mut cp = child.curve.controls()[i];
+                let old = cp.color;
+                cp.color = std::array::from_fn(|j| lerp64(old[j],other.curve.controls()[i].color[j],t));
+                if cp.color != old {
+                    if let Ok(path) = child.curve.set_control(i,cp) { child.curve = path; }
+                }
+            }
+        }
+    }
+    left.clone().with_pastes(children).unwrap_or_else(|_| left.clone())
 }
 
 impl NativeNurbsObject {
@@ -128,15 +266,110 @@ impl NativeNurbsObject {
         Ok(())
     }
 
+    /// Sample visual values between the existing frame-scoped authoring keys.
+    /// Geometry, identities, and discrete choices still use the held source.
+    /// This is also the edit baseline for a new snapshot: unrelated visual
+    /// fields must not jump back to the preceding authored key on insertion.
+    pub fn curve_file_with_sampled_appearance(&self, time: f32) -> Result<CurveFile, String> {
+        if !time.is_finite() || time < 1.0 { return Err("native frame must be finite and >= 1".into()); }
+        let frame = time.floor() as u32;
+        let mut file = self.typed_curve_file_at(frame)?;
+        let left = self.frame_curve_files.range(..=frame).next_back().map_or(1, |(&key,_)| key);
+        // Exact keys and the final held segment must preserve authored values bit-for-bit.
+        if f64::from(time) <= f64::from(left) { return Ok(file); }
+        let Some((&right,_)) = self.frame_curve_files.range((std::ops::Bound::Excluded(frame), std::ops::Bound::Unbounded)).next() else { return Ok(file); };
+        let t = ((f64::from(time)-f64::from(left))/f64::from(right-left)).clamp(0.0,1.0);
+        let next = self.typed_curve_file_at(right)?;
+        for rec in &mut file.curves {
+            if let Some(other) = next.curve(rec.id) {
+                lerp_appearance(&mut rec.curve,other,t);
+                // Imported frame states can also carry vertex colors without
+                // NativeTracks. Stable control indices are required; never
+                // infer a correspondence across a topology change.
+                let path = &rec.curve.path;
+                if path.controls().len() == other.path.controls().len() && path.is_periodic() == other.path.is_periodic() && path.corners() == other.path.corners() {
+                    let region_compatible = matches!(self.representation, crate::NativeRepresentation::Region { .. }) && path.knots() == other.path.knots();
+                    if region_compatible {
+                        let a = rec.curve.xf.as_coeffs(); let b = other.xf.as_coeffs();
+                        let xf = craft_nurbs::geom::Affine::new(std::array::from_fn(|i| lerp64(a[i],b[i],t)));
+                        if xf.inverse().as_coeffs().iter().all(|v| v.is_finite()) { rec.curve.xf = xf; }
+                    }
+                    let edits: Vec<_> = path.controls().iter().copied().zip(other.path.controls()).enumerate().filter_map(|(i,(mut a,b))| {
+                        if region_compatible {
+                            a.position = lerp_point(a.position, b.position, t);
+                            a.weight = lerp64(a.weight, b.weight, t);
+                        }
+                        a.color = std::array::from_fn(|k| lerp64(a.color[k],b.color[k],t));
+                        (a != path.controls()[i]).then_some((i,a))
+                    }).collect();
+                    for (i,control) in edits { rec.curve.path = rec.curve.path.set_control(i,control).map_err(|e| e.to_string())?; }
+                }
+                rec.curve.path = lerp_pastes(&rec.curve.path, &other.path, t);
+            }
+        }
+        for binding in &mut file.debris {
+            let Some(other) = next.debris.iter().find(|b| b.id == binding.id && b.base == binding.base) else { continue; };
+            if binding.display == craft_nurbs::DebrisDisplay::Mute || other.display == craft_nurbs::DebrisDisplay::Mute { continue; }
+            binding.blend = lerp64(binding.blend, other.blend, t);
+            binding.scale = lerp64(binding.scale, other.scale, t);
+            binding.offset = lerp64(binding.offset, other.offset, t);
+            // Reversing the map orientation is a discrete edit, not a zero-width map.
+            if binding.map[1].signum() == other.map[1].signum() {
+                binding.map = std::array::from_fn(|i| lerp64(binding.map[i], other.map[i], t));
+            }
+        }
+        Ok(file)
+    }
+
+    pub fn region_style_at(&self, time: f32, file: &CurveFile) -> crate::native_nurbs::NativeRegionStyle {
+        let frame = time.floor() as u32;
+        let Some((&left, style)) = self.region_styles.range(..=frame).next_back() else { return Self::legacy_region_style(file); };
+        let mut result = style.clone();
+        if let Some((&right, next)) = self.region_styles.range((std::ops::Bound::Excluded(frame), std::ops::Bound::Unbounded)).next() {
+            let t = ((f64::from(time)-f64::from(left))/f64::from(right-left)).clamp(0.0,1.0);
+            lerp_profile(&mut result.profile, &next.profile, t, (0.0,1.0));
+            result.opacity = lerp32(result.opacity,next.opacity,t);
+            if result.bitmap.is_none() && next.bitmap.is_none() { lerp_paint(&mut result.paint, &next.paint, t); }
+        }
+        result
+    }
+
     /// Evaluate authoring properties, then the particular symbol-instance override, without
     /// duplicating the symbol's authored CurveFile or changing its stable IDs.
     pub fn sampled(&self, time: f32, instance: Option<u64>) -> Result<(Self, CurveFile), String> {
+        let (object, mut file) = self.sampled_attachment_base(time, instance)?;
+        crate::native_attachment_controls::apply(self, &mut file, time, instance)?;
+        crate::native_attachment_controls::apply_styles(self, &mut file, time, instance)?;
+        Ok((object, file))
+    }
+
+    /// Nominal attachment domains are independent of CV offsets. Properties,
+    /// domain keys and CV inverse mapping use this pre-offset sampled pose.
+    pub fn sampled_attachment_base(&self, time: f32, instance: Option<u64>) -> Result<(Self, CurveFile), String> {
         let mut object = self.clone();
         if !time.is_finite() || time < 1.0 { return Err("native frame must be finite and >= 1".into()); }
-        let mut file = self.typed_curve_file_at(time.floor() as u32)?;
+        let mut file = self.curve_file_with_sampled_appearance(time)?;
         self.validate_dynamic(&file)?;
+        object.sampled_debris_colors.clear();
+        if !self.region_styles.is_empty() && matches!(self.representation, crate::NativeRepresentation::Region { .. }) {
+            object.sampled_region_style = Some(self.region_style_at(time, &file));
+        }
+        // Range endpoints are evaluated together: never create an invalid temporary
+        // interval while applying one animated endpoint before the other.
+        let mut attachment_values = Vec::<(NativeTarget, Vec<(NativeChannel, f32)>)>::new();
         for track in self.tracks.iter().chain(instance.and_then(|id| self.instance_overrides.get(&id)).into_iter().flatten()) {
+            if track.target.attachment_parent().is_some() { continue; }
             let Some(value) = track.at(time) else { continue };
+            if matches!(track.target, NativeTarget::Debris(_) | NativeTarget::Paste { .. }) {
+                let index = match attachment_values.iter().position(|(target, _)| *target == track.target) {
+                    Some(i) => i,
+                    None => { attachment_values.push((track.target, Vec::new())); attachment_values.len()-1 }
+                };
+                let values = &mut attachment_values[index].1;
+                if let Some(entry) = values.iter_mut().find(|(channel,_)| *channel == track.channel) { entry.1 = value; }
+                else { values.push((track.channel, value)); }
+                continue;
+            }
             match track.target {
                 NativeTarget::Object => match track.channel {
                     NativeChannel::Opacity => object.opacity = value,
@@ -180,15 +413,74 @@ impl NativeNurbsObject {
                     }
                     rec.curve.path = rec.curve.path.set_control(index as usize, control).map_err(|e| e.to_string())?;
                 }
+                NativeTarget::Debris(_) | NativeTarget::Paste { .. } | NativeTarget::PasteControl { .. } | NativeTarget::DebrisControl { .. } => return Err("unexpected attachment dispatch".into()),
+            }
+        }
+        // Evaluate all children of a base together. An intermediate move can
+        // overlap a sibling's OLD domain even when their final domains are disjoint.
+        let mut pasted_edits = BTreeMap::<u64, Vec<(u64, Option<f64>, Option<f64>, Option<f64>, [Option<f64>;4])>>::new();
+        for (target, values) in attachment_values {
+            let value = |channel| values.iter().find(|(c,_)| *c == channel).map(|(_,v)| f64::from(*v));
+            let start = value(NativeChannel::AttachmentStart);
+            let end = value(NativeChannel::AttachmentEnd);
+            match target {
                 NativeTarget::Debris(id) => {
                     let binding = file.debris.iter_mut().find(|b| b.id == NodeId(id)).ok_or("missing native animated Debris")?;
-                    match track.channel {
-                        NativeChannel::DebrisBlend => binding.blend = f64::from(value),
-                        NativeChannel::DebrisScale => binding.scale = f64::from(value),
-                        NativeChannel::DebrisOffset => binding.offset = f64::from(value),
-                        _ => return Err("invalid animated Debris property".into()),
+                    if let Some(v) = value(NativeChannel::DebrisBlend) { binding.blend = v; }
+                    if let Some(v) = value(NativeChannel::DebrisScale) { binding.scale = v.clamp(-1_000_000.0,1_000_000.0); }
+                    if let Some(v) = value(NativeChannel::DebrisOffset) { binding.offset = v; }
+                    let binding = file.debris.iter().find(|b| b.id == NodeId(id)).ok_or("missing native animated Debris")?;
+                    let color_channels = [NativeChannel::DebrisRed, NativeChannel::DebrisGreen, NativeChannel::DebrisBlue, NativeChannel::DebrisAlpha];
+                    if color_channels.iter().any(|c| value(*c).is_some()) {
+                        let mut rgba = attachments::debris_color(&file, binding);
+                        for (i, channel) in color_channels.into_iter().enumerate() { if let Some(v) = value(channel) { rgba[i] = v.clamp(0.0,1.0) as f32; } }
+                        object.sampled_debris_colors.insert(id, rgba);
+                    }
+                    if start.is_some() || end.is_some() {
+                        if let Ok(range) = attachments::debris_domain(&file, binding) {
+                            // On a conflict leave the authored/previously accepted map intact.
+                            let _ = attachments::set_debris_domain(&mut file, id, [start.unwrap_or(range[0]), end.unwrap_or(range[1])]);
+                        }
                     }
                 }
+                NativeTarget::Paste { curve, name_id } => {
+                    pasted_edits.entry(curve).or_default().push((name_id, start, end, value(NativeChannel::PasteScale), [NativeChannel::Red,NativeChannel::Green,NativeChannel::Blue,NativeChannel::Alpha].map(value)));
+                }
+                _ => return Err("unexpected non-attachment target".into()),
+            }
+        }
+        for (curve, edits) in pasted_edits {
+            let rec = file.curves.iter_mut().find(|r| r.id == NodeId(curve)).ok_or("missing animated paste base")?;
+            let original = &rec.curve.path;
+            let mut children = original.pastes().to_vec();
+            for (name_id, start, end, scale, rgba) in edits {
+                let name = attachments::paste_name(original, name_id).ok_or("missing animated paste")?;
+                let child = children.iter_mut().find(|p| p.name == name).ok_or("missing animated paste")?;
+                if let Some(scale) = scale { child.scale = scale; }
+                if rgba.iter().any(Option::is_some) {
+                    for i in 0..child.curve.controls().len() {
+                        let mut control = child.curve.controls()[i];
+                        for (j, value) in rgba.iter().enumerate() { if let Some(v) = value { control.color[j] = v.clamp(0.0,1.0); } }
+                        child.curve = child.curve.set_control(i,control).map_err(|e| e.to_string())?;
+                    }
+                }
+                if !child.enabled || (start.is_none() && end.is_none()) { continue; }
+                // Remove siblings only in a temporary path. The combined path is
+                // validated once, so no intermediate overlap influences animation.
+                let isolated = original.clone().with_pastes(vec![child.clone()]).map_err(|e| e.to_string())?;
+                let range = isolated.paste_ranges(name).map_err(|e| e.to_string())?.0;
+                if let Ok(path) = attachments::set_paste_domain(&isolated, name, [start.unwrap_or(range[0]), end.unwrap_or(range[1])]) {
+                    *child = path.pastes()[0].clone();
+                }
+            }
+            if let Ok(path) = original.clone().with_pastes(children.clone()) {
+                rec.curve.path = path;
+            } else {
+                // Invalid user-authored overlap: preserve the valid base domains,
+                // but don't discard independent scale animation.
+                let mut fallback = original.pastes().to_vec();
+                for (a,b) in fallback.iter_mut().zip(&children) { a.scale = b.scale; a.curve = b.curve.clone(); }
+                rec.curve.path = original.clone().with_pastes(fallback).map_err(|e| e.to_string())?;
             }
         }
         file.validate().map_err(|e| e.to_string())?;
@@ -615,7 +907,87 @@ mod tests {
         NativeNurbsObject { id: 17, owner: NativeOwner::Layer(LayerId(19)), keyed: false, visible: true,
             transform: Affine::IDENTITY, opacity: 1.0, sampling: crate::NativeSampling::default(), placement: NativePlacement::AboveTimeline, stack_position: None,
             curve_file: serde_json::to_value(CurveFile::new(curve)).expect("json"), frame_curve_files: BTreeMap::new(), tracks: Vec::new(),
-            instance_overrides: BTreeMap::new(), anchors: Vec::new(), representation: NativeRepresentation::ColoredNurbs, components: Vec::new(), inactive_colored: BTreeMap::new() }
+            instance_overrides: BTreeMap::new(), anchors: Vec::new(), representation: NativeRepresentation::ColoredNurbs, components: Vec::new(), inactive_colored: BTreeMap::new(), sampled_debris_colors: BTreeMap::new(), region_styles: BTreeMap::new(), sampled_region_style: None }
+    }
+    fn attachment_line(points: &[(f64,f64)]) -> NurbsPath {
+        NurbsPath::from_controls(points.iter().map(|&(x,y)| ControlPoint::new(Point::new(x,y),1.0)).collect()).unwrap()
+    }
+    fn attachment_track(target: NativeTarget, channel: NativeChannel, a: f32, b: f32) -> NativeTrack {
+        NativeTrack { target, channel, keys: vec![PropertyKey {frame:1,value:a,ease:crate::Easing::Linear}, PropertyKey {frame:11,value:b,ease:crate::Easing::Linear}] }
+    }
+    #[test]
+    fn pasted_domain_and_scale_are_keyed_without_crossing_other_contours() {
+        use craft_nurbs::nurbs::PasteMode;
+        let mut object = authored();
+        let mut file = object.typed_curve_file().unwrap();
+        let root = &mut file.curves[0].curve;
+        root.path = attachment_line(&[(0.0,0.0),(100.0,0.0)])
+            .paste_curve(attachment_line(&[(10.0,0.0),(15.0,10.0),(20.0,0.0)]),"first".into(),PasteMode::Normalized,1.0).unwrap()
+            .paste_curve(attachment_line(&[(55.0,0.0),(60.0,10.0),(65.0,0.0)]),"second".into(),PasteMode::Normalized,1.0).unwrap();
+        let original = root.path.paste_ranges("first").unwrap().0;
+        object.curve_file = serde_json::to_value(&file).unwrap();
+        let target = NativeTarget::Paste {curve:file.root.0,name_id:attachments::paste_id("first")};
+        object.tracks = vec![attachment_track(target,NativeChannel::AttachmentStart,0.1,0.45),attachment_track(target,NativeChannel::AttachmentEnd,0.2,0.60),attachment_track(target,NativeChannel::PasteScale,1.0,2.0)];
+        let (_, mid) = object.sampled(6.0,None).unwrap();
+        let path = &mid.curve(mid.root).unwrap().path;
+        let domain = path.paste_ranges("first").unwrap().0;
+        assert!((domain[0]-0.275).abs()<1e-6 && (domain[1]-0.4).abs()<1e-6);
+        assert!((path.pastes()[0].scale-1.5).abs()<1e-6);
+        let (_, conflict) = object.sampled(11.0,None).unwrap();
+        let range = conflict.curve(conflict.root).unwrap().path.paste_ranges("first").unwrap().0;
+        assert!((range[0]-original[0]).abs()<1e-6 && (range[1]-original[1]).abs()<1e-6);
+        assert_eq!(object.typed_curve_file().unwrap(), file);
+    }
+    #[test]
+    fn sibling_domains_are_sampled_as_one_final_state() {
+        use craft_nurbs::nurbs::PasteMode;
+        let mut object = authored();
+        let mut file = object.typed_curve_file().unwrap();
+        file.curves[0].curve.path = attachment_line(&[(0.0,0.0),(100.0,0.0)])
+            .paste_curve(attachment_line(&[(10.0,0.0),(15.0,10.0),(20.0,0.0)]),"first".into(),PasteMode::Normalized,1.0).unwrap()
+            .paste_curve(attachment_line(&[(30.0,0.0),(35.0,10.0),(40.0,0.0)]),"second".into(),PasteMode::Normalized,1.0).unwrap();
+        object.curve_file = serde_json::to_value(&file).unwrap();
+        let first = NativeTarget::Paste {curve:file.root.0,name_id:attachments::paste_id("first")};
+        let second = NativeTarget::Paste {curve:file.root.0,name_id:attachments::paste_id("second")};
+        object.tracks = vec![attachment_track(first,NativeChannel::AttachmentStart,0.1,0.5),attachment_track(first,NativeChannel::AttachmentEnd,0.2,0.6),
+            attachment_track(second,NativeChannel::AttachmentStart,0.3,0.7),attachment_track(second,NativeChannel::AttachmentEnd,0.4,0.8)];
+        let (_, mid) = object.sampled(6.0,None).unwrap();
+        for (target,expected) in [(first,[0.3,0.4]),(second,[0.5,0.6])] {
+            let (_, range) = attachments::attachment_domain(&mid,target).unwrap();
+            assert!(range.iter().zip(expected).all(|(a,b)| (*a-b).abs()<1e-6));
+        }
+        // Snapshot-only native files must also animate, without explicit tracks.
+        object.tracks.clear();
+        let mut next = file.clone();
+        let path = next.curves[0].curve.path.clone().update_paste("second",Some([0.7,0.8]),Some(2.0)).unwrap()
+            .update_paste("first",Some([0.5,0.6]),Some(3.0)).unwrap();
+        next.curves[0].curve.path = path;
+        object.frame_curve_files.insert(11,serde_json::to_value(next).unwrap());
+        let (_, mid) = object.sampled(6.0,None).unwrap();
+        let (_, range) = attachments::attachment_domain(&mid,first).unwrap();
+        assert!((range[0]-0.3).abs()<1e-6 && (range[1]-0.4).abs()<1e-6);
+        assert!((mid.curves[0].curve.path.pastes()[0].scale-2.0).abs()<1e-6);
+    }
+    #[test]
+    fn debris_domains_phase_scale_offset_and_color_use_native_tracks() {
+        use craft_nurbs::{CurveRecord, DebrisBinding, DebrisPhase, DebrisDisplay, nurbs::debris::DebrisAnchor};
+        let mut object = authored();
+        let mut file = object.typed_curve_file().unwrap();
+        let source = file.curves[0].curve.clone();
+        file.curves.push(CurveRecord {id:NodeId(2),name:"source".into(),curve:source.clone()});
+        file.debris.push(DebrisBinding {id:NodeId(3),name:"debris".into(),base:file.root,phases:vec![DebrisPhase {key:0.0,source:NodeId(2),reference:source.path.clone(),bind_scale:1.0,bind_offset:0.0,bind_map:[0.0,1.0],anchors:[0.2,0.4].map(|u| DebrisAnchor{u,tangent:0.0,normal:5.0}).to_vec(),signature:0}],blend:0.0,scale:1.0,offset:0.0,map:[0.0,1.0],display:DebrisDisplay::Normal});
+        object.curve_file = serde_json::to_value(&file).unwrap();
+        let target=NativeTarget::Debris(3);
+        object.tracks=vec![attachment_track(target,NativeChannel::AttachmentStart,0.2,0.5),attachment_track(target,NativeChannel::AttachmentEnd,0.4,0.8),attachment_track(target,NativeChannel::DebrisBlend,0.0,1.0),attachment_track(target,NativeChannel::DebrisScale,1.0,3.0),attachment_track(target,NativeChannel::DebrisOffset,0.0,10.0),attachment_track(target,NativeChannel::DebrisRed,0.0,1.0),attachment_track(target,NativeChannel::DebrisAlpha,1.0,0.0)];
+        let (shown,sampled)=object.sampled(6.0,None).unwrap();
+        let b=&sampled.debris[0];
+        let range=attachments::debris_domain(&sampled,b).unwrap();
+        assert!((range[0]-0.35).abs()<1e-6 && (range[1]-0.6).abs()<1e-6);
+        assert_eq!((b.blend,b.scale,b.offset),(0.5,2.0,5.0));
+        assert_eq!(shown.sampled_debris_colors[&3],[0.5,1.0,1.0,0.5]);
+        assert_eq!(sampled.curves[1].curve,source);
+        let restored:NativeNurbsObject=serde_json::from_value(serde_json::to_value(&object).unwrap()).unwrap();
+        assert_eq!(restored.sampled(6.0,None).unwrap().0.sampled_debris_colors,shown.sampled_debris_colors);
     }
     #[test]
     fn rig_knot_targets_are_even_in_arclength_not_parameter() {
@@ -923,6 +1295,74 @@ mod tests {
         let encoded = serde_json::to_string(&obj).expect("serialize");
         let restored: NativeNurbsObject = serde_json::from_str(&encoded).expect("deserialize");
         assert_eq!(restored, obj);
+    }
+
+    #[test]
+    fn existing_appearance_snapshots_interpolate_without_modifying_authored_keys() {
+        let mut object = authored();
+        let mut base = object.typed_curve_file().unwrap();
+        let curve = &mut base.curves[0].curve;
+        curve.appearance.fill = Paint::solid(Color::rgb(1.0,0.0,0.0));
+        curve.appearance.stroke.paint = Paint::solid(Color::BLACK);
+        curve.colored = Some(craft_nurbs::colored::ColorStroke::default());
+        object.curve_file = serde_json::to_value(&base).unwrap();
+        let mut end = base.clone();
+        let curve = &mut end.curves[0].curve;
+        curve.appearance.fill = Paint::solid(Color::rgb(0.0,0.0,1.0));
+        curve.appearance.stroke.paint = Paint::solid(Color::WHITE);
+        curve.appearance.stroke.width = 10.0;
+        curve.appearance.stroke.miter_limit = 20.0;
+        curve.appearance.stroke.cap = craft_nurbs::LineCap::Round;
+        curve.opacity = 0.0;
+        let colored = curve.colored.as_mut().unwrap();
+        colored.width = craft_nurbs::colored::Profile::constant(2.0);
+        colored.offset_amount = 20.0;
+        colored.length_opacity = craft_nurbs::colored::Profile::constant(0.0);
+        object.frame_curve_files.insert(11,serde_json::to_value(&end).unwrap());
+        let original = object.clone();
+        let (_, mid) = object.sampled(6.0,None).unwrap();
+        let c = &mid.curves[0].curve;
+        assert_eq!(c.appearance.fill.color(),Some(Color::rgb(0.5,0.0,0.5)));
+        assert_eq!(c.appearance.stroke.paint.color(),Some(Color::rgb(0.5,0.5,0.5)));
+        assert_eq!(c.appearance.stroke.width,6.0);
+        assert_eq!(c.appearance.stroke.miter_limit,15.0);
+        assert_eq!(c.appearance.stroke.cap,craft_nurbs::LineCap::Butt);
+        assert_eq!(c.opacity,0.5);
+        let colored = c.colored.as_ref().unwrap();
+        assert_eq!(colored.width.at(0.5),1.5);
+        assert_eq!(colored.offset_amount,10.0);
+        assert_eq!(colored.length_opacity.at(0.5),0.5);
+        assert_eq!(c.path,base.curves[0].curve.path);
+        assert_eq!(object.sampled(1.0,None).unwrap().1,base);
+        assert_eq!(object.sampled(11.0,None).unwrap().1,end);
+        assert_eq!(object.sampled(16.0,None).unwrap().1,end);
+        assert_eq!(object,original);
+        let restored: NativeNurbsObject = serde_json::from_str(&serde_json::to_string(&object).unwrap()).unwrap();
+        assert_eq!(restored.sampled(6.0,None).unwrap().1,mid);
+        assert_eq!(restored.sampled(3.5,None).unwrap().1.curves[0].curve.appearance.stroke.width,4.0);
+    }
+
+    #[test]
+    fn gradient_stops_and_geometry_interpolate_with_discrete_choices_held() {
+        use craft_nurbs::color::{Gradient,GradientPaint,GradientGeom};
+        let mut a = GradientPaint::new(Gradient::default());
+        a.geom = Some(GradientGeom { start:Point::new(0.0,0.0),end:Point::new(10.0,0.0),aspect:1.0,focal:None });
+        let mut b = a.clone();
+        b.gradient.stops[0].color = Color::BLACK;
+        b.gradient.stops[0].opacity = 0.0;
+        b.angle = 30.0;
+        b.geom.as_mut().unwrap().end.x = 30.0;
+        let mut left = Paint::Gradient(Box::new(a));
+        lerp_paint(&mut left,&Paint::Gradient(Box::new(b)),0.5);
+        assert!(matches!(&left,Paint::Gradient(_)));
+        let Paint::Gradient(mid) = &left else { return; };
+        assert_eq!(mid.gradient.stops[0].color,Color::rgb(0.5,0.5,0.5));
+        assert_eq!(mid.gradient.stops[0].opacity,0.5);
+        assert_eq!(mid.angle,15.0);
+        assert_eq!(mid.geom.unwrap().end.x,20.0);
+        let before = left.clone();
+        lerp_paint(&mut left,&Paint::None,0.5);
+        assert_eq!(left,before);
     }
 
     #[test]

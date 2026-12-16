@@ -156,7 +156,7 @@ mod tests {
         use std::sync::Arc;
         let mut doc = Document::default();
         let sid = SymbolId(997);
-        doc.library.push(Arc::new(Symbol {
+        doc.library.push(Arc::new(Symbol { description: String::new(),
             id: sid, name: "Locator".into(), kind: SymbolKind::MovieClip,
             linkage: None, scale_grid: None, scale_grid_kept: None, usd: None,
             timeline: Timeline { layers: vec![Arc::new(Layer::new(LayerId(999), "Shape"))] },
@@ -196,7 +196,7 @@ mod tests {
         use std::sync::Arc;
         let mut doc = Document::default();
         let sid = SymbolId(123456);
-        doc.library.push(Arc::new(Symbol {
+        doc.library.push(Arc::new(Symbol { description: String::new(),
             id: sid, name: "Locator".into(), kind: SymbolKind::MovieClip,
             linkage: None, scale_grid: None, scale_grid_kept: None, usd: None,
             timeline: Timeline { layers: vec![Arc::new(Layer::new(LayerId(999999), "Shape"))] },
@@ -231,7 +231,7 @@ mod tests {
         use std::sync::Arc;
         let mut doc = Document::default();
         let symbol = SymbolId(987654);
-        doc.library.push(Arc::new(Symbol {
+        doc.library.push(Arc::new(Symbol { description: String::new(),
             id: symbol, name: "Emitter".into(), kind: SymbolKind::MovieClip,
             linkage: None, scale_grid: None, scale_grid_kept: None, usd: None,
             timeline: Timeline { layers: vec![Arc::new(Layer::new(LayerId(987655), "Content"))] },

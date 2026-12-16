@@ -49,42 +49,7 @@ pub(crate) fn console_has_keyboard(ctx: &egui::Context) -> bool {
     ctx.memory(|m| m.has_focus(editor) || m.has_focus(output) || m.has_focus(path))
 }
 
-/// egui-winit normally sends clipboard events, not Ctrl+C/X/V key presses.
-/// Also accept raw Ctrl/Cmd keys (e.g. a platform backend or scripted input).
-/// Leave actual edits to TextEdit so its cursor and undo history stay consistent.
-fn normalize_edit_events(events: &mut Vec<egui::Event>, read_only: bool, mut clipboard: impl FnMut() -> Option<String>) {
-    use egui::{Event, Key};
-    if events.is_empty() { return; }
-    let has_copy = events.iter().any(|e| matches!(e, Event::Copy));
-    let has_cut = events.iter().any(|e| matches!(e, Event::Cut));
-    let has_paste = events.iter().any(|e| matches!(e, Event::Paste(_)));
-    let mut normalized = Vec::with_capacity(events.len());
-    for mut event in std::mem::take(events) {
-        if let Event::Key { key, pressed: true, modifiers, .. } = &mut event
-            && (modifiers.command || (!cfg!(target_os = "macos") && modifiers.ctrl)) && !modifiers.alt
-        {
-            if !modifiers.shift {
-                match *key {
-                    Key::C => { if !has_copy { normalized.push(Event::Copy); } continue; }
-                    Key::X => { if !has_cut && !read_only { normalized.push(Event::Cut); } continue; }
-                    Key::V => {
-                        if !has_paste && !read_only && let Some(text) = clipboard() {
-                            normalized.push(Event::Paste(text.replace("\r\n", "\n").replace('\r', "\n")));
-                        }
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            if matches!(*key, Key::A | Key::Z | Key::Y | Key::Enter | Key::L) {
-                modifiers.command = true;
-            }
-        }
-        if read_only && matches!(&event, Event::Cut | Event::Paste(_)) { continue; }
-        normalized.push(event);
-    }
-    *events = normalized;
-}
+use crate::text_clipboard::normalize_edit_events;
 
 fn prepare_text_keys(ui: &Ui, id: Id, read_only: bool) {
     if ui.memory(|m| m.has_focus(id)) {
@@ -133,7 +98,7 @@ fn replace_selection(text: &mut String, range: (usize, usize), paste: &str) -> u
     range.0 + paste.chars().count()
 }
 
-fn run_source(app: &mut App, source: &str) {
+pub(super) fn run_source(app: &mut App, source: &str) {
     if source.trim().is_empty() { return; }
     let source = source.replace("\r\n", "\n").replace('\r', "\n");
     if source.len() > MAX_EDITOR_BYTES {
@@ -169,7 +134,7 @@ fn text_format(color: Color32) -> TextFormat {
 
 /// A lightweight lexer: it never changes source bytes (including Unicode), and
 /// handles multiline strings/comments without invoking Python on every keystroke.
-fn python_job(source: &str, wrap: f32, dark: bool) -> LayoutJob {
+pub(super) fn python_job(source: &str, wrap: f32, dark: bool) -> LayoutJob {
     let mut job = LayoutJob::default();
     job.wrap.max_width = wrap;
     let normal = T.text;

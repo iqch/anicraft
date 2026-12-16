@@ -1,6 +1,8 @@
 # Verification status and upstream review checklist
 
-**Review updated:** 2026-12-10. **Runtime source examined:** AC-R205 full snapshot plus AC-R206–R210 sequential deltas. Documentation-only revision **AC-R211** does not change runtime behavior. Historical Windows test evidence is from older baselines, largely R55–R76. We have **no supplied AC-R210 Windows build/test log or interactive acceptance report**; the R201–R210 code and dated progress notes are source evidence, not passing test evidence. Record the real checkout, dependency lock SHA and binary hash for each new run. [Dependency policy](current-compositor-dependency.md) · [Reviewer handoff](developer-handoff-r211.md).
+**Current review pointer (2026-12-16):** [AC-R240 handoff](developer-handoff-r240.md) documents the supplied R239 runtime source and the pending CN.011 integration. The R235–R239 attachment tests are source-level evidence only; the operator reported basic R237/R238 functionality and the Corner parameter jump, not a complete acceptance run. The detailed evidence below is retained at its original revision.
+
+**Historical review updated:** 2026-12-10. **Runtime source examined:** AC-R205 full snapshot plus AC-R206–R210 sequential deltas. Documentation-only revision **AC-R211** does not change runtime behavior. Historical Windows test evidence is from older baselines, largely R55–R76. We have **no supplied AC-R210 Windows build/test log or interactive acceptance report**; the R201–R210 code and dated progress notes are source evidence, not passing test evidence. Record the real checkout, dependency lock SHA and binary hash for each new run. [Dependency policy](current-compositor-dependency.md) · [Reviewer handoff](developer-handoff-r211.md).
 
 ## Evidence to date
 

@@ -104,7 +104,7 @@ fn shown(app: &App) -> Vec<Points> {
     tl.layers
         .iter()
         .enumerate()
-        .filter(|(i, l)| l.kind == LayerKind::Armature && l.visible && !tl.hidden_by_folder(*i))
+        .filter(|(i, l)| l.kind == LayerKind::Armature && !l.is_layer_rig() && l.visible && !tl.hidden_by_folder(*i))
         .filter_map(|(_, l)| Some((l, l.armature.as_deref()?, evaluate_layer_elements(l, app.s.frame)?.1)))
         .flat_map(|(l, arm, els)| arm.skins.iter().map(move |skin| (l, skin, els.clone())).collect::<Vec<_>>())
         .map(|(l, skin, els)| {
@@ -163,7 +163,8 @@ fn picked_in(app: &App, layer: LayerId, shape: ElementId) -> Option<BoneId> {
 /// The picked bone when it is inside a shape (any layer).
 fn picked_shape_bone(app: &App) -> Option<BoneId> {
     let id = app.bone_sel?;
-    app.s.timeline().layers.iter().any(|l| l.armature.as_ref().is_some_and(|a| a.skin_of(id).is_some())).then_some(id)
+    let tl = app.s.timeline();
+    tl.layers.iter().enumerate().any(|(i,l)| l.visible && !l.locked && !tl.hidden_by_folder(i) && !tl.locked_by_folder(l.id) && !l.is_layer_rig() && l.armature.as_ref().is_some_and(|a| a.skin_of(id).is_some())).then_some(id)
 }
 
 fn bind(app: &mut App, bone: BoneId, points: Vec<usize>, shift: bool, command: bool) {

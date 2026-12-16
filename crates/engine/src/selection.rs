@@ -12,7 +12,7 @@
 //!   the Eraser's selected fills): [`Selection::on`] with [`Session::layer`].
 
 use crate::{EngineError, Result, Session};
-use anicraft_doc::{Element, ElementId, ElementKind, LayerId, LayerKind, evaluate_layer_elements};
+use anicraft_doc::{Element, ElementId, ElementKind, LayerId, LayerKind, evaluate_layer_elements_in};
 use anicraft_geom::Rect;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -185,7 +185,7 @@ impl Session {
     /// The elements on `layer` at the playhead (tweens applied), in stage space: on a layer
     /// that follows a parent layer (ADR 0113) they are placed as the stage shows them.
     pub fn elements_on(&self, layer: LayerId) -> Vec<Arc<Element>> {
-        let els = self.timeline().layer(layer).and_then(|l| evaluate_layer_elements(l, self.frame)).map(|(_, e)| e.into_owned()).unwrap_or_default();
+        let els = self.timeline().layer(layer).and_then(|l| evaluate_layer_elements_in(&self.doc, l, self.frame)).map(|(_, e)| e.into_owned()).unwrap_or_default();
         self.shown_on(layer, els)
     }
 
@@ -269,6 +269,7 @@ impl Session {
 
     /// Bounds of the whole selection, over every layer (the Free Transform box).
     pub fn selection_bounds(&self) -> Rect {
+        if self.puppet_child_target().is_some(){return self.puppet_child_frame().map_or(Rect::EMPTY,|(m,b)|b.transformed(&m));}
         let sel: HashSet<(LayerId, ElementId)> = self.selection.iter().collect();
         let linked: HashMap<_, _> = self.selection.iter().filter_map(|(layer, id)|
             self.linked_scene_stage_bounds(layer, id).map(|bounds| ((layer, id), bounds))).collect();
@@ -294,6 +295,7 @@ impl Session {
             self.layer = self.timeline().layers.first().map_or(LayerId(0), |l| l.id);
         }
         if self.selection.is_empty() {
+            self.puppet_child=None;
             return;
         }
         let mut present: HashMap<LayerId, HashSet<ElementId>> = HashMap::new();
@@ -303,6 +305,7 @@ impl Session {
             }
         }
         self.selection.retain(|l, id| present.get(&l).is_some_and(|ids| ids.contains(&id)));
+        if self.puppet_child_target().is_none(){self.puppet_child=None;}
     }
 
     /// Runs a command's single-layer body once for every layer with selected items, top to

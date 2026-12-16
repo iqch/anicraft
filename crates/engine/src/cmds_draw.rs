@@ -309,8 +309,10 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
         Some("camera") => true,
         Some(v) => return Err(EngineError::Param(format!("unknown view '{v}' (stage or camera)"))),
     };
+    s.clear_puppet_child();
     match if through { s.hit_test_camera(pt, slop) } else { s.hit_test(pt, slop) } {
         Some((layer, el)) => {
+            if !through&&!add&&s.pick_puppet_child(layer,el,pt,slop){return Ok(json!({"layer":layer.0,"element":el.0,"puppet_child":true}));}
             // Shift adds it to (or takes it from) the selection, whichever layers that is on.
             if add {
                 s.selection.toggle(layer, el);
@@ -333,6 +335,11 @@ fn pick(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn translate(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut dx, mut dy) = (f32_req(p, "dx")?, f32_req(p, "dy")?);
+    if s.puppet_child_target().is_some(){
+        let v=s.transform_puppet_child(Affine::translate(dx,dy),crate::TransformOrigin::Selection)?;
+        // The requested delta is consumed, even if an unexposed axis was constrained.
+        return Ok(json!({"moved":v["updated"],"dx":dx,"dy":dy,"snapped":null}));
+    }
     let snap = opt_f32(p, "snap")?.unwrap_or(0.0).clamp(0.0, 1000.0);
     let from = match p.get("from").filter(|v| !v.is_null()) {
         None => None,
@@ -824,6 +831,17 @@ fn set_movieclip_timing(s: &mut Session, p: &Value) -> Result<Value> {
     // must consult the same symbol set that the Stage renderer consults.
     let ids: std::collections::HashSet<_> = s.doc.library.iter().chain(s.doc.resolved_symbols.iter())
         .filter(|sym| sym.kind == SymbolKind::MovieClip).map(|sym| sym.id).collect();
+    // Only local, fully labelled definitions can enter the new Puppet mode.
+    // Existing older phase instances can still be opened, and null exits Puppet.
+    if let Some(Some(frame)) = puppet {
+        for (_, el) in s.selected_elements() {
+            if let ElementKind::Symbol { symbol, .. } = &el.kind {
+                if !s.doc.library.iter().any(|sym| sym.id == *symbol && anicraft_doc::puppet::ready(sym) && anicraft_doc::puppet::phase(&sym.timeline, frame).is_some()) {
+                    return Err(EngineError::State("Puppet requires a local MovieClip with a complete named-frame layer".into()));
+                }
+            }
+        }
+    }
     let mut changed = 0;
     // An armature poses the same instances on several keys. Their playback
     // settings belong to the instance, and must not be lost at the next pose.
@@ -1097,7 +1115,7 @@ pub(crate) fn convert_to_symbol(s: &mut Session, p: &Value) -> Result<Value> {
         }
         inner.push(Arc::new(layer));
     }
-    s.doc.library.push(Arc::new(Symbol { usd: None,  id: sym_id, name: name.clone(), kind, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: inner } }));
+    s.doc.library.push(Arc::new(Symbol { description: String::new(), usd: None,  id: sym_id, name: name.clone(), kind, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: inner } }));
     if folder.is_some() {
         s.doc.place_entry(LibraryEntry::Item(LibraryItem::Symbol(sym_id)), folder);
     }
@@ -1569,7 +1587,7 @@ mod movieclip_speed_command_tests {
         let mut session = Session::default();
         let symbol_id = SymbolId(session.doc.alloc_id());
         let instance_id = ElementId(session.doc.alloc_id());
-        let definition = Arc::new(Symbol {
+        let definition = Arc::new(Symbol { description: String::new(),
             id: symbol_id, name: "Test MovieClip".into(), kind: SymbolKind::MovieClip,
             linkage: None, scale_grid: None, scale_grid_kept: None,
             timeline: Timeline::default(), usd: None,

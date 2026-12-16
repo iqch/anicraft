@@ -973,11 +973,6 @@ impl FxClock {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn composecraft_context(clock: FxClock, doc: Option<&Document>, fields: Option<&Value>) -> Result<composecraft_runtime::ContextNode, String> {
-    composecraft_context_in_layer(clock, doc, None, fields)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn composecraft_context_in_layer(clock: FxClock, doc: Option<&Document>, layer: Option<anicraft_doc::LayerId>, fields: Option<&Value>) -> Result<composecraft_runtime::ContextNode, String> {
     let empty = serde_json::json!({});
     let fields = fields.unwrap_or(&empty);
@@ -2875,8 +2870,8 @@ mod layer_fx_cpu_tests {
         let a = FxClock::new(120, 2.25);
         let b = FxClock::new(120, 2.75);
         let fields = serde_json::json!({"amount": 0.5, "flag": true});
-        let first = composecraft_context(a, Some(&doc), Some(&fields)).unwrap();
-        let second = composecraft_context(b, Some(&doc), None).unwrap();
+        let first = composecraft_context_in_layer(a, Some(&doc), None, Some(&fields)).unwrap();
+        let second = composecraft_context_in_layer(b, Some(&doc), None, None).unwrap();
         assert_eq!(first.frame(), 3);
         assert_eq!(second.frame(), 3);
         assert!((first.time() - 3.25).abs() < 1e-12);
@@ -2884,7 +2879,7 @@ mod layer_fx_cpu_tests {
         assert_eq!(first.get("amount"), Some(serde_json::json!(0.5)));
         assert_eq!(second.get("amount"), None);
         assert_eq!(a.render_frame, b.render_frame);
-        assert!(composecraft_context(a, Some(&doc), Some(&serde_json::json!({"time": 99}))).is_err());
+        assert!(composecraft_context_in_layer(a, Some(&doc), None, Some(&serde_json::json!({"time": 99}))).is_err());
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -3129,7 +3124,7 @@ mod linked_scene_movieclip_tests {
                     bitmap: original_image.id, repeat: false, matrix: Affine::IDENTITY,
                 })),
         }));
-        let original = Symbol {
+        let original = Symbol { description: String::new(),
             id: foreign_id, name: "USD tree".into(), kind: SymbolKind::Graphic,
             linkage: None, scale_grid: None, scale_grid_kept: None,
             timeline: anicraft_doc::Timeline { layers: vec![Arc::new(symbol_layer)] },
@@ -3157,7 +3152,7 @@ mod linked_scene_movieclip_tests {
         };
         Arc::make_mut(&mut Arc::make_mut(&mut host.scenes[0]).timeline.layers[0])
             .keyframe_mut(0).unwrap().elements.push(Arc::new(instance));
-        host.resolved_symbols.push(Arc::new(Symbol { id: clip_id, name: "linked scene".into(),
+        host.resolved_symbols.push(Arc::new(Symbol { description: String::new(), id: clip_id, name: "linked scene".into(),
             kind: SymbolKind::MovieClip, linkage: None, scale_grid: None, scale_grid_kept: None,
             timeline: source.timeline(0).clone(), usd: None }));
         let mut current = original;
@@ -3225,7 +3220,7 @@ mod linked_scene_movieclip_tests {
         };
         Arc::make_mut(&mut Arc::make_mut(&mut host.scenes[0]).timeline.layers[0])
             .keyframe_mut(0).unwrap().elements.push(Arc::new(instance));
-        host.resolved_symbols.push(Arc::new(Symbol {id, name:"linked".into(),
+        host.resolved_symbols.push(Arc::new(Symbol { description: String::new(),id, name:"linked".into(),
             kind:SymbolKind::MovieClip, linkage:None, scale_grid:None,
             scale_grid_kept:None, timeline:source.timeline(0).clone(), usd:None}));
         host.resolved_scene_sources.push(ResolvedSceneSource {
@@ -3259,7 +3254,7 @@ mod linked_scene_movieclip_tests {
         let mut host = Document::default();
         Arc::make_mut(&mut Arc::make_mut(&mut host.scenes[0]).timeline.layers[0])
             .keyframe_mut(0).unwrap().elements.push(Arc::new(instance));
-        host.resolved_symbols.push(Arc::new(Symbol { id: clip, name: "linked".into(),
+        host.resolved_symbols.push(Arc::new(Symbol { description: String::new(), id: clip, name: "linked".into(),
             kind: SymbolKind::MovieClip, linkage: None, scale_grid: None, scale_grid_kept: None,
             timeline: source.timeline(0).clone(), usd: None }));
         host.resolved_scene_sources.push(ResolvedSceneSource {

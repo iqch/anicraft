@@ -82,6 +82,8 @@ pub struct DockView {
     /// The panel open over the stage from a dock collapsed to icons (Esc or a click outside
     /// closes it).
     pub flyout: Option<Panel>,
+    /// Session-only companion of Properties. Never serialized into a workspace.
+    pub(crate) puppet_controls_tab: bool,
     pub(crate) drawn: Vec<Drawn>,
     pub(crate) stage: Option<Rect>,
     /// Floating windows placed this session (later frames leave them where the user put them).
@@ -347,6 +349,7 @@ impl App {
     }
 
     fn set_layout(&mut self, l: Layout) {
+        self.dock_view.puppet_controls_tab = false;
         self.dock = l;
         self.dock_view.epoch += 1;
         self.dock_view.placed.clear();
@@ -392,6 +395,7 @@ pub fn remember(app: &mut App) {
 
 /// The tools, the docks and the stage, and a dragged tab's drop target over them.
 pub fn workspace(app: &mut App, ui: &mut egui::Ui) {
+    refresh_puppet_tab(app);
     let ctx = ui.ctx().clone();
     // Docks start at their usual size, but never take most of a small window or a large
     // interface scale (200 % on a laptop leaves under 1000 × 600 points), and the stage always
@@ -614,6 +618,57 @@ fn group_ui(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, rect: Rect,
     }
 }
 
+/// View-only tabs: Puppet Controls travels with Properties, including floating and
+/// collapsed docks. It cannot be dragged/closed independently or saved in a layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InspectorTab {
+    Panel(Panel),
+    Puppet,
+}
+
+impl InspectorTab {
+    fn id(self) -> &'static str {
+        match self { Self::Panel(p) => p.id(), Self::Puppet => "puppet_controls" }
+    }
+    fn label(self) -> &'static str {
+        match self { Self::Panel(p) => crate::i18n::t(p.label()), Self::Puppet => tr!("Puppet Controls") }
+    }
+}
+
+fn inspector_tabs(panels: &[Panel], puppet_available: bool) -> Vec<InspectorTab> {
+    let mut tabs = Vec::with_capacity(panels.len() + 1);
+    for &panel in panels {
+        tabs.push(InspectorTab::Panel(panel));
+        if panel == Panel::Properties && puppet_available { tabs.push(InspectorTab::Puppet); }
+    }
+    tabs
+}
+
+fn active_inspector_tab(shown: Panel, puppet_available: bool, puppet_selected: bool) -> InspectorTab {
+    if shown == Panel::Properties && puppet_available && puppet_selected { InspectorTab::Puppet }
+    else { InspectorTab::Panel(shown) }
+}
+
+fn refresh_puppet_tab(app: &mut App) {
+    if app.dock_view.puppet_controls_tab && !crate::puppet_ui::controls_available(app) {
+        app.dock_view.puppet_controls_tab = false;
+    }
+}
+
+fn select_inspector_tab(app: &mut App, tab: InspectorTab, acts: &mut Vec<Act>) {
+    match tab {
+        InspectorTab::Puppet => {
+            app.dock_view.puppet_controls_tab = true;
+            acts.push(Act::Show(Panel::Properties));
+        }
+        InspectorTab::Panel(Panel::Properties) => {
+            app.dock_view.puppet_controls_tab = false;
+            acts.push(Act::Show(Panel::Properties));
+        }
+        InspectorTab::Panel(p) => acts.push(Act::Show(p)),
+    }
+}
+
 /// A side dock's group header: a band (fold chevron, the tabs, collapsing the dock to icons
 /// on the first, the panel menu).
 fn band_header(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, rect: Rect, first_group: bool, layout: &Layout, acts: &mut Vec<Act>) {
@@ -665,8 +720,11 @@ fn band_header(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, rect: Re
     // wide for it shrink, their names cut with an ellipsis (the whole name is in the tooltip);
     // at their narrowest the strip scrolls with the wheel, keeping the shown tab in view.
     let strip = Rect::from_min_max(pos2(rect.left() + 30.0, rect.top()), pos2(right, rect.bottom()));
-    let active_i = g.active.min(g.tabs.len().saturating_sub(1));
-    let names: Vec<&str> = g.tabs.iter().map(|t| crate::i18n::t(t.label())).collect();
+    let available = g.tabs.contains(&Panel::Properties) && crate::puppet_ui::controls_available(app);
+    let tabs = inspector_tabs(&g.tabs, available);
+    let selected = active_inspector_tab(shown, available, app.dock_view.puppet_controls_tab);
+    let active_i = tabs.iter().position(|t| *t == selected).unwrap_or(0);
+    let names: Vec<&str> = tabs.iter().map(|t| t.label()).collect();
     let natural: Vec<f32> = names.iter().map(|n| p.layout_no_wrap(n.to_string(), font(Type::Heading), T.text).rect.width() + TAB_PAD).collect();
     let mut widths = fit_tabs(&natural, strip.width());
     // Too narrow even for the shrunk tabs: the strip scrolls, and the shown tab keeps as much of
@@ -678,7 +736,7 @@ fn band_header(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, rect: Re
     }
     let total = widths.iter().sum::<f32>() + TAB_GAP * widths.len().saturating_sub(1) as f32;
     let overflow = (total - strip.width()).max(0.0);
-    let key = Id::unique(("dock_tab_scroll", shown.id(), g.tabs.first().map_or("", |t| t.id())));
+    let key = Id::unique(("dock_tab_scroll", g.tabs.first().map_or("", |t| t.id())));
     let (mut scroll, last_active) = ui.ctx().data(|d| d.get_temp::<(f32, usize)>(key)).unwrap_or((0.0, usize::MAX));
     if overflow > 0.0 && ui.rect_contains_pointer(strip) {
         let d = ui.input(|i| i.smooth_scroll_delta);
@@ -696,10 +754,13 @@ fn band_header(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, rect: Re
         for t in &g.tabs {
             d.remove::<(Rect, bool)>(Id::unique(("dock_tab_rect", t.id())));
         }
+        if g.tabs.contains(&Panel::Properties) {
+            d.remove::<(Rect, bool)>(Id::unique(("dock_tab_rect", InspectorTab::Puppet.id())));
+        }
     });
     let mut x = strip.left() - scroll;
-    let several = g.tabs.len() > 1;
-    for (i, (tab, w)) in g.tabs.iter().zip(&widths).enumerate() {
+    let several = tabs.len() > 1;
+    for (i, (tab, w)) in tabs.iter().zip(&widths).enumerate() {
         let r = Rect::from_min_size(pos2(x, rect.top() + 3.0), vec2(*w, rect.height() - 6.0));
         x += w + TAB_GAP;
         let shown_r = r.intersect(strip);
@@ -711,9 +772,18 @@ fn band_header(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, rect: Re
         let galley = if cut { elided(&p, name, w - TAB_PAD) } else { p.layout_no_wrap(name.to_string(), font(Type::Heading), T.text) };
         let resp = tab_widget(ui, *tab, r, shown_r, i == active_i, &galley, several);
         ui.ctx().data_mut(|d| d.insert_temp(Id::unique(("dock_tab_rect", tab.id())), (shown_r, cut)));
-        tab_actions(ui, at, *tab, &resp, cut, layout, acts);
+        match *tab {
+            InspectorTab::Panel(p) => {
+                if p == Panel::Properties && resp.clicked() { app.dock_view.puppet_controls_tab = false; }
+                tab_actions(ui, at, p, &resp, cut, layout, acts);
+            }
+            InspectorTab::Puppet => {
+                if resp.clicked() { select_inspector_tab(app, *tab, acts); }
+                resp.clone().on_hover_text(tr!("Puppet Controls"));
+            }
+        }
         if i == active_i {
-            a11y::anchor(ui, region(*tab), Rect::from_min_max(rect.min, pos2(rect.right(), ui.max_rect().bottom().max(rect.bottom()))), &resp);
+            a11y::anchor(ui, region(shown), Rect::from_min_max(rect.min, pos2(rect.right(), ui.max_rect().bottom().max(rect.bottom()))), &resp);
         }
     }
     // More tabs past an edge: the strip fades there.
@@ -797,23 +867,32 @@ fn row_header(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, group: Re
 /// move, right-click for the panel's menu. Returns the shown tab's response.
 pub(crate) fn tab_row(app: &mut App, ui: &mut egui::Ui, at: Where, tabs: &[Panel], active: usize, layout: &Layout, acts: &mut Vec<Act>) -> Option<egui::Response> {
     let mut anchor = None;
-    for (i, tab) in tabs.iter().enumerate() {
-        let on = i == active.min(tabs.len().saturating_sub(1));
+    let available = tabs.contains(&Panel::Properties) && crate::puppet_ui::controls_available(app);
+    let selected = tabs.get(active.min(tabs.len().saturating_sub(1))).copied()
+        .map(|p| active_inspector_tab(p, available, app.dock_view.puppet_controls_tab));
+    for tab in inspector_tabs(tabs, available) {
+        let on = Some(tab) == selected;
+        let InspectorTab::Panel(tab) = tab else {
+            let r = ui.selectable_label(on, text(Type::Heading, tr!("Puppet Controls")));
+            if r.clicked() { select_inspector_tab(app, InspectorTab::Puppet, acts); }
+            if on { anchor = Some(r); }
+            continue;
+        };
         // Dragged, the tab moves its panel (a drag begins only once the pointer moves, so a
         // click still shows it).
         let r = ui.selectable_label(on, text(Type::Heading, crate::i18n::t(tab.label()))).interact(Sense::drag());
         #[cfg(test)]
         ui.ctx().data_mut(|data| data.insert_temp(Id::unique(("dock_row_tab_rect", tab.id())), r.rect));
         if r.drag_started() && app.dock_view.drag.is_none() {
-            app.dock_view.drag = Some(Drag::Panel(*tab));
+            app.dock_view.drag = Some(Drag::Panel(tab));
             let vp = ui.ctx().viewport_id();
             app.dock_view.from_window = (matches!(at, Where::Floating { .. }) && vp != egui::ViewportId::ROOT).then_some(vp);
         }
-        let r = r.on_hover_text(tab_tip(*tab));
+        let r = r.on_hover_text(tab_tip(tab));
         if r.clicked() {
-            acts.push(Act::Show(*tab));
+            select_inspector_tab(app, InspectorTab::Panel(tab), acts);
         }
-        r.context_menu(|ui| panel_menu(ui, at, *tab, layout, acts));
+        r.context_menu(|ui| panel_menu(ui, at, tab, layout, acts));
         if on {
             anchor = Some(r);
         }
@@ -839,9 +918,10 @@ fn elided(p: &egui::Painter, name: &str, width: f32) -> std::sync::Arc<egui::Gal
 
 /// A side dock's tab: named and selectable for screen readers, dragged to move its panel.
 /// `shown` is the part of `r` inside the tab strip (it scrolls).
-fn tab_widget(ui: &mut egui::Ui, tab: Panel, r: Rect, shown: Rect, active: bool, galley: &std::sync::Arc<egui::Galley>, several: bool) -> egui::Response {
-    let resp = ui.interact(shown, Id::unique(("dock_tab", tab.id())), Sense::click_and_drag());
-    let name = crate::i18n::t(tab.label());
+fn tab_widget(ui: &mut egui::Ui, tab: InspectorTab, r: Rect, shown: Rect, active: bool, galley: &std::sync::Arc<egui::Galley>, several: bool) -> egui::Response {
+    let sense = if tab == InspectorTab::Puppet { Sense::click() } else { Sense::click_and_drag() };
+    let resp = ui.interact(shown, Id::unique(("dock_tab", tab.id())), sense);
+    let name = tab.label();
     resp.widget_info(|| egui::WidgetInfo::selected(Role::Button, true, active, name));
     let p = ui.painter().with_clip_rect(shown.intersect(ui.painter().clip_rect()));
     if resp.hovered() && !active {
@@ -999,10 +1079,19 @@ pub fn panel_body(app: &mut App, ui: &mut egui::Ui, p: Panel) {
             });
         }
         Panel::Properties => {
-            scroll("props").show(ui, |ui| {
-                held(ui);
-                pad(12, 8).show(ui, |ui| crate::panels::properties(app, ui))
-            });
+            refresh_puppet_tab(app);
+            if app.dock_view.puppet_controls_tab {
+                app.text_props_rect = None;
+                scroll("puppet_controls").show(ui, |ui| {
+                    held(ui);
+                    pad(12, 8).show(ui, |ui| crate::puppet_ui::controls_panel(app, ui))
+                });
+            } else {
+                scroll("props").show(ui, |ui| {
+                    held(ui);
+                    pad(12, 8).show(ui, |ui| crate::panels::properties(app, ui))
+                });
+            }
         }
         Panel::Align => {
             scroll("align").show(ui, |ui| {
@@ -1177,9 +1266,28 @@ fn flyout(app: &mut App, ctx: &egui::Context, auto: (f32, f32), layout: &Layout,
         ui.painter().rect_filled(header, theme::SQUARE, T.panel_alt);
         crate::theme::accent_bar(ui.painter(), Rect::from_min_size(header.left_top(), vec2(3.0, header.height())));
         let title = crate::i18n::t(p.label());
-        let galley = ui.painter().layout_no_wrap(title.to_string(), font(Type::Heading), theme::color(Type::Heading));
         let tr = Rect::from_min_max(header.min + vec2(12.0, 0.0), pos2(header.right() - 2.0 * MENU_W - 6.0, header.bottom()));
-        ui.painter().with_clip_rect(tr).galley(pos2(tr.left(), header.center().y - galley.rect.height() * 0.5), galley, theme::color(Type::Heading));
+        if p == Panel::Properties && crate::puppet_ui::controls_available(app) {
+            let tabs = inspector_tabs(&[p], true);
+            let selected = active_inspector_tab(p, true, app.dock_view.puppet_controls_tab);
+            let painter = ui.painter().clone();
+            let natural: Vec<_> = tabs.iter().map(|t| painter.layout_no_wrap(t.label().to_string(), font(Type::Heading), T.text).rect.width() + TAB_PAD).collect();
+            let widths = fit_tabs(&natural, tr.width());
+            let mut x = tr.left();
+            for (tab, width) in tabs.into_iter().zip(widths) {
+                let r = Rect::from_min_size(pos2(x, header.top() + 3.0), vec2(width, header.height() - 6.0));
+                x += width + TAB_GAP;
+                let clipped = r.intersect(tr);
+                if clipped.width() < 4.0 { continue; }
+                let galley = elided(&painter, tab.label(), clipped.width() - TAB_PAD);
+                let resp = tab_widget(ui, tab, r, clipped, tab == selected, &galley, true);
+                if resp.clicked() { select_inspector_tab(app, tab, acts); }
+                resp.on_hover_text(tab.label());
+            }
+        } else {
+            let galley = ui.painter().layout_no_wrap(title.to_string(), font(Type::Heading), theme::color(Type::Heading));
+            ui.painter().with_clip_rect(tr).galley(pos2(tr.left(), header.center().y - galley.rect.height() * 0.5), galley, theme::color(Type::Heading));
+        }
         let close = Rect::from_center_size(pos2(header.right() - MENU_W * 0.5 - 2.0, header.center().y), vec2(MENU_W - 2.0, 24.0));
         let resp = icon_button(ui, close, Id::unique("dock_flyout_close"), Icon::ChevronRight, &tr!("Close {panel}", panel = title), None);
         // Its first control: Ctrl+F6's stop while it is open.
@@ -1647,6 +1755,74 @@ mod tests {
         settle(&ctx, &mut app);
         assert_eq!(app.view.pan, egui::Vec2::ZERO, "a fitted view stays centred");
         assert!(app.view.zoom > fitted, "a fitted view fits the larger canvas: {} -> {}", fitted, app.view.zoom);
+    }
+
+    #[test]
+    fn puppet_tab_appears_on_mode_change_and_disappears_on_deselection() {
+        use anicraft_engine::doc::{Document, Element, ElementId, ElementKind, Keyframe, Layer, LayerId, Symbol, SymbolId, SymbolKind, Timeline};
+        use std::sync::Arc;
+        let mut doc = Document::default();
+        let symbol = SymbolId(doc.alloc_id());
+        let mut labels = Layer::new(LayerId(doc.alloc_id()), "Phases");
+        labels.puppet_labels = true;
+        let mut phase = Keyframe::new(0, 1);
+        phase.label = "START".into();
+        labels.keyframes = vec![Arc::new(phase)];
+        doc.library.push(Arc::new(Symbol {
+            id: symbol, name: "Puppet".into(), kind: SymbolKind::MovieClip,
+            description: String::new(), linkage: None, scale_grid: None,
+            scale_grid_kept: None, usd: None,
+            timeline: Timeline { layers: vec![Arc::new(labels)] },
+        }));
+        let id = ElementId(doc.alloc_id());
+        let mut host = Keyframe::new(0, 1);
+        host.elements.push(Arc::new(Element {
+            id, name: "instance".into(), transform: anicraft_geom::Affine::IDENTITY,
+            color: Default::default(), kind: ElementKind::Symbol {
+                symbol, loop_mode: Default::default(), first_frame: 0,
+                playback: Default::default(), blend: Default::default(),
+                filters: Vec::new(), events: Vec::new(), pivot: None,
+            },
+        }));
+        Arc::make_mut(&mut doc.timeline_mut(0).layers[0]).keyframes = vec![Arc::new(host)];
+        let ctx = egui::Context::default();
+        let session = anicraft_engine::Session::new(doc);
+        let mut app = App::with_context(&ctx, session, Some(std::path::PathBuf::from("unused.png")));
+        app.s.select_only([id]);
+        app.dock.right.size = Some(440.0);
+        let tab_rect = |ctx: &egui::Context| ctx.data(|d| d.get_temp::<(Rect, bool)>(Id::unique(("dock_tab_rect", "puppet_controls"))));
+        settle(&ctx, &mut app);
+        assert!(tab_rect(&ctx).is_none());
+        app.s.execute("element.set_movieclip_timing", &serde_json::json!({"puppet_phase":0})).unwrap();
+        settle(&ctx, &mut app);
+        let (rect, _) = tab_rect(&ctx).expect("Puppet tab appears beside Properties");
+        click(&ctx, &mut app, rect.center());
+        assert!(app.dock_view.puppet_controls_tab);
+        assert!(app.dock.is_shown(Panel::Properties));
+        app.s.select_only([]);
+        settle(&ctx, &mut app);
+        assert!(tab_rect(&ctx).is_none());
+        assert!(!app.dock_view.puppet_controls_tab);
+        app.s.select_only([id]);
+        settle(&ctx, &mut app);
+        let (rect, _) = tab_rect(&ctx).expect("Puppet tab reappears");
+        click(&ctx, &mut app, rect.center());
+        app.s.execute("element.set_movieclip_timing", &serde_json::json!({"puppet_phase":null})).unwrap();
+        settle(&ctx, &mut app);
+        assert!(tab_rect(&ctx).is_none());
+        assert!(!app.dock_view.puppet_controls_tab);
+    }
+
+    #[test]
+    fn contextual_puppet_tab_follows_properties_and_falls_back_when_unavailable() {
+        use InspectorTab::{Panel as P, Puppet};
+        let group = [Panel::Align, Panel::Properties, Panel::Hydra];
+        assert_eq!(inspector_tabs(&group, false), vec![P(Panel::Align), P(Panel::Properties), P(Panel::Hydra)]);
+        assert_eq!(inspector_tabs(&group, true), vec![P(Panel::Align), P(Panel::Properties), Puppet, P(Panel::Hydra)]);
+        assert_eq!(inspector_tabs(&[Panel::Align], true), vec![P(Panel::Align)]);
+        assert_eq!(active_inspector_tab(Panel::Properties, true, true), Puppet);
+        assert_eq!(active_inspector_tab(Panel::Properties, false, true), P(Panel::Properties));
+        assert_eq!(active_inspector_tab(Panel::Hydra, true, true), P(Panel::Hydra));
     }
 
     #[test]

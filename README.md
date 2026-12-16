@@ -35,6 +35,8 @@
   <a href="https://getartcraft.com/apps">All Crafting Apps</a>
 </p>
 
+**Fork review: AC-R241 (Native NURBS attachment authoring, CV animation, Debris phases, appearance and Properties refinements).** The [final upstream proposal](UPSTREAM_PROPOSAL.md), [GitHub issue draft](docs/iqch/upstream-issue.md) and [R240 acceptance matrix](docs/iqch/developer-handoff-r240.md) describe the source candidates and remaining verification. AC-R235–R239 extend Native NURBS attachment authoring and animation; AC-R220 restores selectable Legacy and LayerRig authoring workflows.
+
 **R217 Stage cache + Tint points:** Timeline dark-green markers show resident full Stage images; View → Stage Rendering controls the memory limit. `geometry:points` carries a MovieClip Tint as PointRgba (alpha = Tint amount) with CORE-R73. [Details](docs/progress/2026-12-10-ac-r217-stage-cache-tint-point.md).
 
 **R182 geometry Context:** per-FX lists of named MovieClip origins (`geometry:points`), MovieClip matrices (`geometry:frames`) and typed NURBS bundles (`geometry:curves`), with scoped names and stable missing-object defaults. [Contract](docs/iqch/composecraft-context.md#r182-named-geometry-selectors-source-candidate).
@@ -155,13 +157,15 @@ with extensions for connected animation and digital production workflows. The Fe
 section above describes the upstream foundation; the following highlights the areas
 added or extended in this fork, rather than claiming every underlying capability as new.
 
-**Current review scope (AC-R211 documentation / AC-R210 runtime source):** This section is a map of fork capabilities, **not a claim of current Windows release acceptance**. The [upstream proposal](UPSTREAM_PROPOSAL.md) and [developer handoff](docs/iqch/developer-handoff-r211.md) distinguish verified historical runs from later code candidates.
+**Current review scope: AC-R241 source candidate.** This section is a map of fork capabilities, **not a claim of current Windows release acceptance**. The [final upstream proposal](UPSTREAM_PROPOSAL.md) and [developer handoff](docs/iqch/developer-handoff-r240.md) distinguish verified historical runs from later source candidates. AC-R222 adds continuous appearance interpolation for existing Native NURBS frame states.
 
 ### Animation and production workflow
 
 * **External references**: link symbol libraries and scenes from other `.anicraft` files. The **Reference Editor** presents a selectable source list, per-reference unload/reload/remove, and **File → Create Reference…**; choosing a file creates and selects the link immediately, with scene import enabled by default. Imported scenes are inspected without editing the source. [Workflow](docs/iqch/references-editor.md) · [Architecture](docs/iqch/external-references.md).
 * **Extended scenes (AC-R186+, source candidate)**: create a new local scene inheriting the individual layers and layer FX of an existing local or externally linked scene. Insert editable local layers between source layers and override inherited layer visibility, motion blur or individual FX without modifying the base. Scene MovieClip references also retain native NURBS and nested source FX. [Details](docs/iqch/scene-extension.md).
-* **Sequence Editor**: non-linear assembly of local and referenced scenes on multiple tracks, with overlapping clips, trimming, signed playback speed, retiming and opacity. [Details](docs/iqch/sequence-editor.md).
+* **Linked Scene MovieClips**: place a local or referenced scene as a host-owned clip with full source-Stage transform bounds and independent In Time, Out Time and Playing Speed (R218). Source artwork remains read-only. [Details](docs/progress/2026-12-10-ac-r218-movieclip-playing-speed.md).
+* **Phase-local Puppet MovieClips (R224–R226)**: author a dedicated layer with one unique frame label per phase, expose supported numeric object properties with P in Properties, then select a named phase and edit per-instance values on Stage without changing the Library definition. R226 adds animation on the host timeline, grouped color/vector controls and phase-local selection of opted-in direct MovieClip children. Recursive exposure and full property coverage remain unfinished. [Workflow and limitations](docs/iqch/puppet-controls.md).
+* **Sequence Editor (early prototype)**: non-linear assembly of local and referenced scenes on multiple tracks, with overlapping clips, trimming, signed playback speed, retiming and opacity. [Details](docs/iqch/sequence-editor.md).
 * **Layer timing and scene duration**: independent scene length and Off / Hold / Continue modes before and after each layer's authored frame range. [Details](docs/iqch/layer-boundaries-and-scene-duration.md).
 * **Motion blur**: configurable shutter, exposure curve, temporal and subpixel sampling, stochastic sampling and reconstruction filters, with layer/folder settings and preview bypass. [Details](docs/iqch/layer-motion-blur-and-gpu-effects.md).
 * **Layer and folder effects**: ordered, reorderable and individually bypassable FX, with parameterized WGSL effect packages and embedded ComposeCraft graph execution, including OpenFX hosting. ComposeCraft serves as the external graph editor; AniCraft renders the saved graph locally. Typed per-instance Context, parameter bindings and AnimCurve splines support procedural animation driven by fractional frame time. [Details](docs/iqch/composecraft-context.md).
@@ -169,11 +173,17 @@ added or extended in this fork, rather than claiming every underlying capability
 ### Native NURBS and in-layer composition
 
 * **Editable Native NURBS**: Craft NURBS `CurveFile` geometry is stored as native artwork, with rational control vertices, weights, closed/open topology, per-vertex color/opacity, pasted components and Debris. The dedicated Draw NURBS and Edit NURBS tools support direct authoring and control-point editing without converting the source to a regular Shape.
+* **AC-R235–R239 — animated NURBS attachments and editing workflow:** create Pasted curves and live Debris from two selected native objects; open pasted contours replace a base interval, closed pasted contours attach without replacing it. Edit the shared domain, Position, signed Scale, and individual CV offsets in the base's parameter/tangent/normal frame; weight is continuous, Corner is stepped. Debris supports Phase, Normal offset, instance RGBA, explicit new phase coordinates and extraction as independent current-frame NURBS. Colored NURBS additionally supports pasted vertex RGBA (not a separate material). Remove Attachment removes the binding and its animation from all authored states, with Undo. Only enabled open pasted replacement intervals on the same base must be disjoint, including across the periodic seam; closed pasted contours and Debris may overlap. Existing key values are preserved when editing a different key; F6/Key Attachment/Key CV, composed-contour picking, Shift selection and Build/Edit gesture corrections use the existing engine and Timeline. [Workflow, commands and limits](docs/iqch/native-nurbs-attachments.md).
+* **Shared Corner parameterization (Craft NURBS CN.011):** stable public CV parameter landmarks and periodic seam across Corner changes, using the optional `parameter_map` in the shared native path. This changes the shared library, not AniCraft's key storage. The supplied AniCraft lockfile still resolves the previous Git SHA; update to a validated CN.011-or-later commit and rebuild before claiming the correction in the host. Legacy paths without a map retain their saved evaluation; old readers can discard newly mapped data. The library and host require separate acceptance.
+* **Animated NURBS appearance (R222)**: existing frame-scoped styles interpolate fill and stroke colors, width, opacity, miter limit, compatible gradient values and Colored NURBS profiles. Discrete material/topology choices remain stepped. [Appearance animation](docs/iqch/native-nurbs-keyframes-and-bones.md#ac-r222-continuous-appearance).
+* **Colored NURBS gradient preview (R223)**: color remains visible independently of stroke opacity profiles, with intrinsic alpha shown separately. [Preview behavior](docs/iqch/native-nurbs-keyframes-and-bones.md#ac-r223-visible-colored-nurbs-gradient-preview).
 * **Timeline and derived bind geometry**: Native geometry and properties participate in the existing keyframe workflow. A shape-preserving, arc-length-distributed knot-refinement pass can create extra binding control points without overwriting authored CVs or including Debris/pasted components in bone capture.
 * **Ordering and selection**: Normal Shapes retain the lower portion of a layer's display order; Native NURBS, ordinary symbol instances and Hydra-backed instances share the non-Shape order. Native objects expose a stack slot through Properties/Arrange. Objects on hidden layers or below hidden folders cannot be selected; equal-slot and nested-symbol ordering still have limitations.
 * **FX integration**: Evaluated Native NURBS curves can be routed as frame-scoped geometry to the shared composition runtime without making an external graph editor a requirement for drawing or skinning. R206 adds candidate native-resolution linked-scene and independent layer/FX surface caches, with parallel preparation and ordered compositing. [Technical review](docs/iqch/developer-handoff-r211.md#linked-scene-and-stage-rendering).
 
-### LayerRig: joints, constraints and two skinning methods
+### Rigging: Legacy armature and LayerRig
+
+* **Selectable bone system (R220)**: Preferences → Rigging → Bone system switches the same Bone/Bind buttons and shortcuts between Legacy armature (drag construction and manual weights) and LayerRig (new, default; joint-chain construction and automatic influence inspection). Existing rigs are not converted; selection and posing follow the stored rig type. [Preference contract](docs/iqch/bone-system-preference.md).
 
 * **Bones child layer**: A connected, branching joint hierarchy belongs to a dedicated child of the artwork layer. T-pose editing defines rest geometry; posing uses the existing Stage and Timeline. Source Shapes and Native NURBS stay on their artwork layer, while symbol instances can follow the rig.
 * **Joint constraints**: Free joints, hard **Pinned** joints and soft **Sticky** joints are distinct modes. Pinned has priority over other influences; Sticky has a configurable attraction to its T-pose location. A joint can also be driven by a scene MovieClip/Graphic instance on another layer; modern joint effectors use both position and rotation, with a calibrated angular offset.
@@ -183,24 +193,29 @@ added or extended in this fork, rather than claiming every underlying capability
 * **Equal-status angular springs**: Springs connect any two bones meeting at a joint, with multiple links permitted. Both bones participate in the angular response; no driver/follower relationship is imposed. **Rest angle** is derived from T-pose geometry and is read-only, not a manually animated value.
 * **Geodesic / Harmonic skinning**: Choose **Skinning Method** in the Bones layer's Properties. Geodesic uses bone capture zones and interior distances; the first Harmonic implementation uses a bounded 2D Laplace-style grid with seeded weights. An open curve is treated as a thick ribbon for the binding domain. Harmonic iterations and open-curve width are layer settings; degenerate domains may fall back to Geodesic.
 * **Weights and diagnostics**: Inner/outer influence radii belong to bones and can be inspected in T-pose. Positive weights are normalized among contributing bones, so one contributing bone receives the full normalized weight. The Stage can display weights for all selected bones together, scaling each point by their combined influence.
+* **Skeleton overlays (R212–R213)**: per-layer opacity and bone width, right-click angle-limit capture and compact spring arcs, without changing the solver or export. [Details](docs/progress/2026-12-10-ac-r212-skeleton-overlay-and-spring-arcs.md).
 * **Pushup and smoothing**: Joint-local Pushup is applied after skinning; Native NURBS then uses Delta Mush to reduce deformation artifacts. Pushup radii are not yet coupled to a VIPER-style rod/volume solver. This first harmonic mode is not a complete physical or triangular-FEM implementation.
 
-### USD / Hydra scene instances
+### USD / Hydra scene instances and Stage performance
 
 * **Reusable USD assets**: Import `.usd`, `.usda`, `.usdc` or `.usdz` to Stage or Library as symbol-backed objects. Instances retain ordinary selection, transforms, stacking and FX behavior; **Break Apart** can create a raster intentionally, while normal Hydra refreshes reuse an internal image cache.
 * **Animated USD view**: The Timeline can key point of interest (POI), camera distance/zoom, pitch, yaw and USD frame. On the Stage, Ctrl-drag over nontransparent rendered pixels orbits the view; Shift-horizontal-drag adjusts zoom. A scene can refresh even when its instance is not selected.
 * **Replacing a USD source**: **Replace USD file** updates the referenced scene without replacing its symbol identity. It resets free-camera edits and camera keys while retaining USD-frame keys, then requests **one** Hydra render with Frame Scene enabled. AniCraft no longer measures rendered alpha to rerender for framing. The exact visible margin depends on the external helper's USD-stage bounding-box implementation; a precise 5% margin has not been independently verified.
 * **Optional rendering boundary**: `hydra-render.exe` performs the USD/Hydra work outside the core Rust document engine; Hydra plugin search paths may use `ANICRAFT_HYDRA_PLUGIN_PATH`. The external renderer and its native SDK are optional integration components, not dependencies of normal vector drawing. AC-R203/R206/R207 introduce a private image plus ghost-free clean-underlay drag presentation, still awaiting final Windows acceptance. [Detailed lifecycle](docs/usd-hydra-object.md).
 
+* **Hydra diagnostics (R214–R215)**: retained renderer/delegate selector, latest-attempt `anicraft-hydra-last.log`, visible errors and desktop clipboard copying. RenderMan CPU was reported working; GPU XPU and other delegates are not certified. [Details](docs/progress/2026-12-10-ac-r215-hydra-clipboard-xpu.md).
+* **Stage rendering and cache (R206–R217)**: native-resolution linked-source images, eligible independent layer/FX surface caches, parallel preparation and ordered composition. Timeline dark-green markers indicate resident full Stage images; View → Stage Rendering sets the memory budget. Full-scene static-hold reuse is conservative. [Cache details](docs/progress/2026-12-10-ac-r217-stage-cache-tint-point.md).
+
 These systems are **experimental fork features** and should be evaluated on actual documents and target platforms before being treated as production-ready. The architecture and remaining limitations are described in [the upstream collaboration proposal](UPSTREAM_PROPOSAL.md).
 
 ### Pipeline integration and extensibility
 
 * **VectorCraft exchange**: transfer supported vector and raster artwork into AniCraft in update, copy or raw mode; refresh shared graphic symbols while retaining their animated instances, and transfer a top-level group as one symbol. [Details](docs/iqch/vectorcraft-exchange.md).
-* **Production metadata**: persistent scene and layer descriptions, independent Movie Explorer note editors, and JSON export/merge for production hand-offs. [Details](docs/iqch/scene-and-layer-descriptions.md).
+* **Production metadata**: persistent scene, layer, symbol and keyframe descriptions, independent Movie Explorer note editors, and JSON export/merge for production hand-offs. [Details](docs/iqch/scene-and-layer-descriptions.md).
 * **Embedded Python scripting**: optional CPython runtime, a dockable multi-tab script editor and output console, startup scripts, custom menus, PySide6 tools and asynchronous callbacks. The object API supports addressed document, scene, layer, keyframe and artwork operations, including Motion Blur and individual FX parameters, with native undo and revision checks. [Embedding](docs/iqch/python-embedding.md) · [Object API](docs/iqch/python-object-api.md).
 * **Extended Agent API / MCP**: builds on the existing upstream MCP interface with structured object reads and addressed edits, including inactive document tabs in live mode. Python and MCP share Engine operations and validation; headless MCP has its own document session. [Details](docs/iqch/agent-object-api.md).
-* **Shared Rust libraries**: [craft-nurbs](https://github.com/iqch/craft-nurbs) for reusable NURBS functionality and [craft-compositor](https://github.com/iqch/craft-compositor) for a common GUI-independent composition runtime. The compositor is consumed from GitHub `main` via `Cargo.lock`, **not by a numbered ComposeCraft release**; [current source/update policy](docs/iqch/current-compositor-dependency.md), [integration design](UPSTREAM_PROPOSAL.md#4-shared-libraries-and-integration-boundaries).
+* **Shared Rust libraries**: [craft-nurbs](https://github.com/iqch/craft-nurbs) for reusable NURBS functionality and [craft-compositor](https://github.com/iqch/craft-compositor) for a common GUI-independent composition runtime. The compositor is consumed from GitHub `main` via `Cargo.lock`, **not by a numbered ComposeCraft release**; [current source/update policy](docs/iqch/current-compositor-dependency.md), [integration design](UPSTREAM_PROPOSAL.md#9-dependencies-compatibility-and-evidence).
+* **Companion compositor work**: independent CORE-R84 / CC-R155 source candidates include deferred-coordinate rendering, Transform/Pan/4Points, Solid/Blur, particle modification and diagnostics. These are not confirmed to be the versions linked by AniCraft or requirements for upstream adoption. [Companion stack status](docs/iqch/companion-compositor-status.md).
 
 ### Upstream collaboration and verification
 
@@ -208,21 +223,22 @@ These are experimental production-oriented extensions, not a separate claim of p
 The Windows merged baseline passed its release build and workspace tests; the later R74 embedded
 Python API passed **156/156 automated checks**. The R75 effects API, R76 structured MCP interface,
 and end-to-end compositor/GUI scenarios have separate outstanding integration checks. The newer
-Native NURBS, LayerRig, Harmonic and Hydra source candidates through AC-R210 have ZIP/static checks
-and targeted regression tests in source, but a complete AC-R210 Windows Cargo, UI and export
-acceptance run is not documented here. The newest Reference Editor and cached linked-scene workflows also require acceptance. External Hydra framing margins also require helper-side validation.
+Native NURBS, LayerRig, Harmonic, Hydra, reference and Stage-cache source candidates through AC-R241 have source-level checks and targeted regression tests in source, but no complete AC-R219–R241 Windows Cargo, UI and export acceptance run is documented. External Hydra framing and delegate support, and the latest companion compositor builds, also require acceptance. See the [R240 acceptance matrix](docs/iqch/developer-handoff-r240.md).
 This overview describes the fork relative to its integrated upstream baseline, not a current
 commit-by-commit comparison with upstream main.
 
 **[Proposal for AniCraft maintainers](UPSTREAM_PROPOSAL.md)** ·
 [Engineering documentation](docs/iqch/README.md) ·
+[GitHub issue draft](docs/iqch/upstream-issue.md) ·
 [Verification and reproduction](docs/iqch/verification.md) ·
 [Cross-platform build and optional Python](docs/iqch/cross-platform-build.md)
 
 ## Quick start
 
+To build the fork, clone its repository and check out the intended published revision or review branch. The upstream project is [storytold/anicraft](https://github.com/storytold/anicraft). The commands below are the native upstream-style workflow; optional integrations and platform-specific prerequisites are described in the [fork build notes](docs/iqch/cross-platform-build.md).
+
 ```sh
-git clone https://github.com/storytold/anicraft
+git clone https://github.com/iqch/anicraft
 cd anicraft
 
 cargo run --release                                     # desktop app with the sample animation
@@ -257,7 +273,7 @@ claude mcp add anicraft -- /path/to/anicraft-cli mcp \
 The two folders are required: the assistant's commands read files only inside the first and
 write only inside the second.
 
-The details, including the server entry for other MCP clients, are in [`docs/mcp.md`](docs/mcp.md).
+The details, including the server entry for other MCP clients, are in [`docs/mcp.md`](docs/mcp.md). This example is for a headless document session. For live GUI integration and the distinct transport/lifecycle, see [the fork agent API](docs/iqch/agent-object-api.md) and [control protocol](docs/control-protocol.md).
 
 ## Status
 
@@ -267,7 +283,9 @@ The details, including the server entry for other MCP clients, are in [`docs/mcp
 
 [**docs/roadmap.md**](docs/roadmap.md) has the prioritised backlog, where every open pull request fits, and the honest status by dimension; [**docs/parity.md**](docs/parity.md) compares AniCraft with the reference app feature by feature.
 
-**What's missing:** ActionScript beyond the timeline subset (frame scripts are kept, and those
+**Fork status:** AC-R241 is a source candidate for discussion, not a production-ready release. The Sequence Editor is a prototype; general cross-object property links and optional Python expressions are design-only; phase-local Puppet controls include host-timeline animation and direct-child manipulation in source. Full deferred compositor migration and genuine Viewer proxy computation remain unfinished. [Scope and limitations](UPSTREAM_PROPOSAL.md#8-explicitly-experimental-or-design-only).
+
+**What's missing (upstream foundation):** ActionScript beyond the timeline subset (frame scripts are kept, and those
 that control the timeline run; ADR 0013), and motion tweens from XFL.
 
 **Workspace:** strict downward-only layering, checked by `cargo test`:
@@ -420,3 +438,26 @@ Forks and modified versions must remove them.
 
 <sub>Adobe, Animate and Flash are trademarks or registered trademarks of Adobe Inc. in the United States and/or other countries. AniCraft is an independent, open-source project and is not affiliated with, sponsored by or endorsed by Adobe Inc.; these names are used only to describe the workflows and file formats it is compatible with.</sub>
 
+
+
+**AC-R224–R226 — Puppet controls:** named-frame authoring, instance-local animated overrides, grouped editors and opt-in direct child manipulation. See [Puppet controls](docs/iqch/puppet-controls.md) for readiness, supported properties and current limitations. Source candidate; build and UI acceptance pending.
+
+**AC-R227 — authored descriptions:** multiline text or JSON on scenes, symbols and individual keyframes (including named Puppet phases), editable through Properties and the description commands. The Puppet inspection API exposes raw symbol/phase descriptions; R228 adds declarative Puppet layouts using the existing external controls. [Contract and limitations](docs/iqch/frame-and-symbol-descriptions.md).
+
+**AC-R228 — JSON Puppet layout:** phase-specific tabs, named RGB/RGBA/float/vec2 widgets, numeric ranges, existing exposed-channel validation and Description clipboard handling. Classic Tween resolves missing Puppet endpoints from their source and F6 captures Puppet controls. [Protocol and acceptance](docs/iqch/puppet-json-layout.md). No new native document format.
+
+**AC-R229 — contextual Puppet Controls:** a separate tab next to Properties, shown only when a single placed MovieClip in Puppet mode is selected. JSON layouts and child-filtered controls live inside it. Leaving Puppet or clearing the selection returns to normal Properties. No document format or animation changes. [Usage and acceptance](docs/iqch/puppet-controls.md).
+
+**AC-R230 — Puppet layout extensions:** Phase selection moves into Puppet Controls. Authored JSON supports inline rows (`no wrap`), `pre-space` / `post-space`, `hidden`, rich text labels, local PNG/outline-SVG icons and explicit Python action buttons. First execution of each exact Python source requires session approval; no code runs on loading or changing phases. [Protocol and acceptance](docs/iqch/puppet-json-layout.md#r230--layout-and-actions). No document format or animation changes.
+
+**AC-R231 — frame Python modules and Puppet calls:** `python:run` executes inline code; `python:call` resolves a named callable in Python builtins or the current named frame module and passes the live Puppet instance. Frame Properties provides a separate Python editor; modules are loaded lazily after explicit approval, exposed as `puppet.module`, and cached per instance and phase. Nonempty source uses native format v14. [Protocol and acceptance](docs/iqch/puppet-json-layout.md#r231--python-modules-and-calls).
+
+**AC-R232 — shared Puppet icon lookup:** Puppet `icon` entries and button icons reuse the named asset resolver shared with Python menus. Extensionless Puppet names mean PNG; explicit SVG remains supported. [Protocol and acceptance](docs/iqch/puppet-json-layout.md#r232--shared-icon-resources). No document or animation changes.
+
+**AC-R233 — interactive Puppet validation:** `python:onChange` calls a named builtin/frame-module function with `(puppet, parameter, [old, new])` before committing a user edit. `False` vetoes, `True` or `None` accepts; scripts and animation bypass it. Exact-source session approval is required. No document format changes. [Protocol and acceptance](docs/iqch/puppet-json-layout.md#r233--interactive-python-validation).
+
+**AC-R234 — Native NURBS Regions:** two closed editable contours, independent color/gradient/bitmap fill, animated blend spline and compatible geometry, scale-aware native rasterization, and current-key Break Apart into bitmap plus both source curves. [Implementation and acceptance](docs/iqch/native-nurbs-regions.md). Rust/Windows acceptance pending.
+
+**AC-R240 — documentation synchronization:** no runtime logic or dependency change. See the [R240 handoff](docs/iqch/developer-handoff-r240.md) and [attachment workflow](docs/iqch/native-nurbs-attachments.md).
+
+**AC-R241 — Native NURBS editor polish:** active drafts and committed selections have distinct appearance targets; preview and committed paint/opacity agree. Selection shows a base-contour frame. Related appearance and CV/attachment controls occupy single horizontal rows (scrollable in a narrow Properties dock). [Workflow and limits](docs/iqch/native-nurbs-attachments.md#r241-appearance-and-compact-properties). Source candidate; build and GUI acceptance pending.

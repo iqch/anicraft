@@ -68,7 +68,7 @@ mod tests {
     fn movieclip_and_curve_aliases_share_one_frame_namespace() {
         let mut doc = Document::default();
         let symbol = SymbolId(doc.alloc_id());
-        doc.library.push(Arc::new(Symbol { usd: None,  id: symbol, name: "Doll".into(), kind: SymbolKind::MovieClip, linkage: None, scale_grid: None, scale_grid_kept: None, timeline: Timeline::default() }));
+        doc.library.push(Arc::new(Symbol { description: String::new(), usd: None,  id: symbol, name: "Doll".into(), kind: SymbolKind::MovieClip, linkage: None, scale_grid: None, scale_grid_kept: None, timeline: Timeline::default() }));
         let element = ElementId(doc.alloc_id());
         let layer = Arc::make_mut(&mut doc.timeline_mut(0).layers[0]);
         let key = Arc::make_mut(&mut layer.keyframes[0]);
