@@ -483,6 +483,7 @@ impl<'a> Layout<'a> {
                 }
                 // (A symbol inside a group plays as if it were on the group's layer, ADR 0073.)
                 for el in crate::expand_groups(&k.elements).iter() {
+                    if tl.is_editor_effector(el.id) { continue; }
                     if matches!(&el.kind, ElementKind::Symbol { symbol, .. } if self.sounding.contains(symbol)) {
                         self.instance(layer, k, el, st, gain, depth);
                     }

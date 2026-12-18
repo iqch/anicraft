@@ -34,7 +34,7 @@ impl LayerRig {
     /// This shares pure FK/skin primitives with the historical armature while
     /// ownership, selection and serialisation stay separate.
     pub fn apply(&self, elements: &mut [Arc<Element>], pose: &Pose) -> bool {
-        armature::apply(&self.0, elements, pose)
+        armature::apply_layer_rig(&self.0, elements, pose)
     }
 }
 

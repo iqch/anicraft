@@ -126,7 +126,7 @@ fn buttons(ui: &mut egui::Ui) -> (bool, bool) {
 
 fn spacing_field(ui: &mut egui::Ui, v: &mut f32, name: &str) {
     use anicraft_engine::doc::aids::{GRID_MAX, GRID_MIN};
-    with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(v).range(GRID_MIN..=GRID_MAX).suffix(" px").speed(0.5).max_decimals(2)).named(name));
+    with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(v).range(GRID_MIN..=GRID_MAX).suffix(" px").speed(0.5).max_decimals(2)).named(name));
 }
 
 pub fn window(app: &mut App, ctx: &egui::Context) {
@@ -196,7 +196,7 @@ fn guides_window(app: &mut App, ctx: &egui::Context) {
                     let axis = axis_label(g.axis);
                     ui.add_sized([FORM_LABEL_DIALOG - 8.0, crate::theme::TARGET], egui::Label::new(text(Type::Label, axis)));
                     let name = tr!("{axis} guide {n} position", axis = axis, n = i + 1);
-                    with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut g.at).range(-anicraft_engine::doc::GUIDE_REACH..=anicraft_engine::doc::GUIDE_REACH).suffix(" px").speed(1.0).max_decimals(2)).named(&name));
+                    with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut g.at).range(-anicraft_engine::doc::GUIDE_REACH..=anicraft_engine::doc::GUIDE_REACH).suffix(" px").speed(1.0).max_decimals(2)).named(&name));
                     if ui.button(tr!("Delete")).on_hover_text(tr!("Delete this guide")).named(&tr!("Delete {axis} guide {n}", axis = axis, n = i + 1)).clicked() {
                         remove = Some(i);
                     }
@@ -219,7 +219,7 @@ fn guides_window(app: &mut App, ctx: &egui::Context) {
                 })
                 .response
                 .set_name(tr!("New guide direction"));
-            let r = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut d.new_at).range(-anicraft_engine::doc::GUIDE_REACH..=anicraft_engine::doc::GUIDE_REACH).suffix(" px").speed(1.0).max_decimals(2)).named(tr!("New guide position")));
+            let r = with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut d.new_at).range(-anicraft_engine::doc::GUIDE_REACH..=anicraft_engine::doc::GUIDE_REACH).suffix(" px").speed(1.0).max_decimals(2)).named(tr!("New guide position")));
             if d.focus_new {
                 r.request_focus();
                 d.focus_new = false;

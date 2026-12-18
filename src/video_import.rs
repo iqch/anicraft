@@ -342,20 +342,20 @@ fn form(app: &App, ui: &mut egui::Ui, d: &mut VideoImport, probe: &Probe) {
     });
     let last = probe.duration.map_or(86_400.0, |s| (s - 0.01).max(0.0));
     form_row(ui, FORM_LABEL_DIALOG, tr!("Start at"), |ui| {
-        ui.add(egui::DragValue::new(&mut d.start).range(0.0..=last).speed(0.05).max_decimals(2).suffix(" s")).on_hover_text(tr!("Seconds into the video to begin at")).named(tr!("Start at (seconds)"));
+        ui.add(crate::numeric_drag::DragValue::new(&mut d.start).range(0.0..=last).speed(0.05).max_decimals(2).suffix(" s")).on_hover_text(tr!("Seconds into the video to begin at")).named(tr!("Start at (seconds)"));
     });
     if d.mode == Mode::Frames {
         form_row(ui, FORM_LABEL_DIALOG, tr!("Length"), |ui| {
-            ui.add(egui::DragValue::new(&mut d.length).range(0.0..=86_400.0).speed(0.05).max_decimals(2).suffix(" s")).on_hover_text(tr!("Seconds of video to take. 0 takes it to its end")).named(tr!("Length (seconds, 0 for all)"));
+            ui.add(crate::numeric_drag::DragValue::new(&mut d.length).range(0.0..=86_400.0).speed(0.05).max_decimals(2).suffix(" s")).on_hover_text(tr!("Seconds of video to take. 0 takes it to its end")).named(tr!("Length (seconds, 0 for all)"));
             if d.length <= 0.0 {
                 ui.label(text(Type::Caption, tr!("to the end")).color(T.text_dim));
             }
         });
         form_row(ui, FORM_LABEL_DIALOG, tr!("Frame step"), |ui| {
-            ui.add(egui::DragValue::new(&mut d.step).range(1..=video::MAX_STEP).speed(0.1)).on_hover_text(tr!("One picture every this many frames of the document. 2 animates on twos: half the pictures, each held for two frames")).named(tr!("Frame step"));
+            ui.add(crate::numeric_drag::DragValue::new(&mut d.step).range(1..=video::MAX_STEP).speed(0.1)).on_hover_text(tr!("One picture every this many frames of the document. 2 animates on twos: half the pictures, each held for two frames")).named(tr!("Frame step"));
         });
         form_row(ui, FORM_LABEL_DIALOG, tr!("Largest size"), |ui| {
-            ui.add(egui::DragValue::new(&mut d.max_edge).range(16..=video::MAX_DECODE_EDGE).speed(8.0).suffix(" px")).on_hover_text(tr!("The pictures' longest edge. A smaller video is never enlarged; smaller pictures make a smaller document")).named(tr!("Largest size (pixels)"));
+            ui.add(crate::numeric_drag::DragValue::new(&mut d.max_edge).range(16..=video::MAX_DECODE_EDGE).speed(8.0).suffix(" px")).on_hover_text(tr!("The pictures' longest edge. A smaller video is never enlarged; smaller pictures make a smaller document")).named(tr!("Largest size (pixels)"));
         });
         form_row(ui, FORM_LABEL_DIALOG, tr!("Sound"), |ui| {
             ui.add_enabled_ui(probe.audio, |ui| {

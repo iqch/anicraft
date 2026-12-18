@@ -313,7 +313,7 @@ fn gradient(ui: &mut egui::Ui, popup: Id, stops: &[GradientStop], spread: Spread
             ui.label(tr!("Focal point"));
             let mut pct = f * 100.0;
             let lim = MAX_FOCAL * 100.0;
-            let r = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut pct).suffix(" %").speed(0.5).range(-lim..=lim).max_decimals(0)));
+            let r = with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut pct).suffix(" %").speed(0.5).range(-lim..=lim).max_decimals(0)));
             if r.named(tr!("Focal point")).on_hover_text(tr!("Where the ramp starts, from the centre along the gradient's axis (drag the triangle with the Gradient Transform tool)")).changed() {
                 out = set(tr_noop!("Focal point"), true, json!({"focal": (pct / 100.0).clamp(-MAX_FOCAL, MAX_FOCAL)}));
             }
@@ -491,7 +491,7 @@ fn stop_bar(ui: &mut egui::Ui, popup: Id, stops: &mut Vec<GradientStop>) -> Opti
         ui.horizontal(|ui| {
             ui.label(tr!("Stop {stop} at", stop = sel + 1));
             let mut pct = st.offset * 100.0;
-            let r = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut pct).suffix(" %").speed(0.5).range(0.0..=100.0).max_decimals(0)));
+            let r = with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut pct).suffix(" %").speed(0.5).range(0.0..=100.0).max_decimals(0)));
             if r.named(tr!("Colour stop position")).changed() {
                 st.offset = (pct / 100.0).clamp(0.0, 1.0);
                 changed = Some((tr_noop!("Move colour stop"), true));

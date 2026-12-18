@@ -179,3 +179,7 @@ The Rust workspace tests use temporary directories, not real profile data.
 ### Puppet property validators (R233)
 
 The same phase module is reused for `python:call` and `python:onChange`. The latter receives the live `Puppet`, an `anicraft.PuppetParameter` and one `[old, new]` list, before the user edit is written. False rejects; True/None accepts. Python/API writes do not trigger these UI validators. See [protocol, approval and limits](puppet-json-layout.md#r233--interactive-python-validation).
+
+## R266–R273 — Console and Description editing
+
+The focused console uses a steady contrast caret and handles clipboard events and physical Ctrl+X/C/V shortcuts. Right-click provides Cut, Copy, Paste, Select all, line and cursor comment commands and Expand all. Ctrl+/ toggles `# ` after indentation on selected logical lines. Ctrl+wheel changes console editor/output font size by one point per step (8–48). Logical line numbers and indentation-based folding retain the full source for execution, saving and clipboard operations. Editing a folded view returns to the full source; multiline Python headers are not fully parsed. Properties and Movie Explorer Description fields use shared clipboard handling and context menus; read-only fields allow Copy.

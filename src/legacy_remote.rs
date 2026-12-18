@@ -219,7 +219,7 @@ pub(crate) fn button(app: &mut App, ui: &mut egui::Ui) {
             ui.label(format!("127.0.0.1:{p}"));
             if ui.button(tr!("Disable access")).clicked() { app.legacy_remote.stop(); ui.close(); }
         } else {
-            ui.add(egui::DragValue::new(&mut app.legacy_remote.chosen).range(1..=65535).prefix(tr!("Port "))).named(tr!("API port"));
+            ui.add(crate::numeric_drag::DragValue::new(&mut app.legacy_remote.chosen).range(1..=65535).prefix(tr!("Port "))).named(tr!("API port"));
             if ui.button(tr!("Enable access")).clicked() {
                 if let Err(e) = app.legacy_remote.start(ui.ctx().clone()) { app.legacy_remote.error = e; }
                 else { app.legacy_remote.error.clear(); }

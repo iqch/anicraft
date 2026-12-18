@@ -22,7 +22,8 @@ impl Document {
             NativeOwner::Symbol(id) => self.library.iter().find(|symbol| symbol.id == id).map(|symbol| &symbol.timeline),
             NativeOwner::Layer(id) => self.timelines().find(|timeline| timeline.layer(id).is_some()),
         }.ok_or("native owner timeline not found")?;
-        crate::native_motion::apply_bone_anchors(&mut file, source, self, timeline, (frame.floor() as u32).saturating_sub(1))?;
+        crate::native_motion::apply_bone_anchors(&mut file, &sampled, self, timeline, (frame.floor() as u32).saturating_sub(1))?;
+        self.hide_transient_debris(native,&mut file);
         // Bake native-local pixels, not the current zoom-dependent Stage texture.
         // The caller keeps the sampled object transform on the bitmap element.
         let mut bake_object = sampled.clone();

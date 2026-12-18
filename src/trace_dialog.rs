@@ -71,7 +71,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.set_min_width(340.0);
             form_row(ui, FORM_LABEL_DIALOG, tr!("Colour threshold"), |ui| {
-                let r = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut d.values.color_threshold).range(1..=500).speed(1.0)))
+                let r = with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut d.values.color_threshold).range(1..=500).speed(1.0)))
                     .named(tr!("Colour threshold"))
                     .on_hover_text(tr!("Neighbouring pixels whose colours differ by less than this are one colour: higher makes fewer shapes"));
                 if d.focus {
@@ -83,7 +83,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 }
             });
             form_row(ui, FORM_LABEL_DIALOG, tr!("Minimum area"), |ui| {
-                let r = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut d.values.min_area).range(1..=1000).suffix(" px").speed(0.5)))
+                let r = with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut d.values.min_area).range(1..=1000).suffix(" px").speed(0.5)))
                     .named(tr!("Minimum area"))
                     .on_hover_text(tr!("Areas of colour smaller than this many pixels join their neighbour"));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {

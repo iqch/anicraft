@@ -14,8 +14,8 @@ const EPS: f32 = 1e-5;
 fn smooth(points: &[Vec2], edges: &[(f32, f32)], pinned: &[bool], periodic: bool) -> Vec<Vec2> {
     let n = points.len();
     let mut current = points.to_vec();
+    let mut next = current.clone();
     for _ in 0..ROUNDS {
-        let mut next = current.clone();
         for i in 0..n {
             if pinned[i] { continue; }
             let (left, right) = if periodic { ((i + n - 1) % n, (i + 1) % n) } else { (i.saturating_sub(1), (i + 1).min(n - 1)) };
@@ -27,18 +27,47 @@ fn smooth(points: &[Vec2], edges: &[(f32, f32)], pinned: &[bool], periodic: bool
                 next[i] = current[i] + (average - current[i]) * STEP;
             }
         }
-        current = next;
+        std::mem::swap(&mut current, &mut next);
     }
     current
 }
 
-fn tangent(points: &[Vec2], i: usize, periodic: bool) -> Vec2 {
+fn tangent(points: &[Vec2], i: usize, periodic: bool) -> Option<Vec2> {
     let n = points.len();
     let left = if periodic { (i + n - 1) % n } else { i.saturating_sub(1) };
     let right = if periodic { (i + 1) % n } else { (i + 1).min(n - 1) };
     let dir = points[right] - points[left];
     let norm = dir.dot(dir).sqrt();
-    if norm > EPS && norm.is_finite() { dir * (1.0 / norm) } else { Vec2::new(1.0, 0.0) }
+    if norm > EPS && norm.is_finite() { Some(dir * (1.0 / norm)) } else { None }
+}
+
+struct RestContour {
+    points: Vec<Vec2>,
+    pinned: Vec<bool>,
+    periodic: bool,
+    edges: Vec<(f32, f32)>,
+    detail: Vec<Option<Vec2>>,
+}
+
+thread_local! {
+    static REST: std::cell::RefCell<std::collections::VecDeque<RestContour>> = Default::default();
+}
+
+fn rest_contour(rest: &[Vec2], pinned: Vec<bool>, periodic: bool) -> RestContour {
+    let n = rest.len();
+    let edges: Vec<_> = (0..n).map(|i| {
+        let left = if periodic { (i + n - 1) % n } else { i.saturating_sub(1) };
+        let right = if periodic { (i + 1) % n } else { (i + 1).min(n - 1) };
+        (1.0 / rest[i].distance(rest[left]).max(EPS), 1.0 / rest[i].distance(rest[right]).max(EPS))
+    }).collect();
+    let base = smooth(rest, &edges, &pinned, periodic);
+    let detail = (0..n).map(|i| {
+        if pinned[i] { return None; }
+        let t = tangent(&base, i, periodic)?;
+        let d = rest[i] - base[i];
+        Some(Vec2::new(d.dot(t), d.dot(Vec2::new(-t.y, t.x))))
+    }).collect();
+    RestContour { points: rest.to_vec(), pinned, periodic, edges, detail }
 }
 
 /// Delta Mush on the derived CV polygon. `bound[i]` says whether the vertex can
@@ -50,28 +79,23 @@ pub(crate) fn delta_mush_contour(rest: &[Vec2], posed: &[Vec2], bound: &[bool], 
     let mut pinned: Vec<bool> = bound.iter().map(|&b| !b).collect();
     if !periodic { pinned[0] = true; pinned[n - 1] = true; }
     if pinned.iter().all(|&x| x) { return posed.to_vec(); }
-    // Fixed weights derived from the rest shape: a rigidly transformed pose
-    // commutes with smoothing and must not acquire deformation artifacts.
-    let edges: Vec<(f32, f32)> = (0..n).map(|i| {
-        let left = if periodic { (i + n - 1) % n } else { i.saturating_sub(1) };
-        let right = if periodic { (i + 1) % n } else { (i + 1).min(n - 1) };
-        let dl = rest[i].distance(rest[left]).max(EPS);
-        let dr = rest[i].distance(rest[right]).max(EPS);
-        (1.0 / dl, 1.0 / dr)
-    }).collect();
-    let smooth_rest = smooth(rest, &edges, &pinned, periodic);
-    let smooth_posed = smooth(posed, &edges, &pinned, periodic);
-    posed.iter().enumerate().map(|(i, &p)| {
-        if pinned[i] { return p; }
-        let tr = tangent(&smooth_rest, i, periodic);
-        let tp = tangent(&smooth_posed, i, periodic);
-        let nr = Vec2::new(-tr.y, tr.x);
-        let np = Vec2::new(-tp.y, tp.x);
-        let detail = rest[i] - smooth_rest[i];
-        let restored = smooth_posed[i] + tp * detail.dot(tr) + np * detail.dot(nr);
-        let result = p + (restored - p) * STRENGTH;
-        if result.is_finite() { result } else { p }
-    }).collect()
+    REST.with(|cache| {
+        let mut entries = cache.borrow_mut();
+        let hit = entries.iter().position(|e| e.periodic == periodic && e.pinned == pinned && e.points.as_slice() == rest);
+        let entry = hit.and_then(|i| entries.remove(i)).unwrap_or_else(|| rest_contour(rest, pinned, periodic));
+        let result = smooth(posed, &entry.edges, &entry.pinned, periodic);
+        // Finish reading neighbouring tangents before overwriting any points.
+        let output = posed.iter().enumerate().map(|(i, &p)| {
+            let Some(detail) = entry.detail[i] else { return p; };
+            let Some(t) = tangent(&result, i, periodic) else { return p; };
+            let restored = result[i] + t * detail.x + Vec2::new(-t.y, t.x) * detail.y;
+            let q = p + (restored - p) * STRENGTH;
+            if q.is_finite() { q } else { p }
+        }).collect();
+        entries.truncate(11);
+        entries.push_front(entry);
+        output
+    })
 }
 
 #[cfg(test)]

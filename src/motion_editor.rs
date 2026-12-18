@@ -350,14 +350,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             // Quality: Low, Medium, High (drag, or type the word or 1 to 3).
             Some(_) => with_type(&mut cell, Type::Body, |ui| {
                 let words: [&'static str; 3] = [tr!("Low"), tr!("Medium"), tr!("High")];
-                let dv = egui::DragValue::new(&mut v)
+                let dv = crate::numeric_drag::DragValue::new(&mut v)
                     .speed(0.03)
                     .range(range)
                     .custom_formatter(move |n, _| words.get((n.round() as usize).clamp(1, 3) - 1).copied().unwrap_or_default().to_string())
                     .custom_parser(move |s| words.iter().position(|w| w.eq_ignore_ascii_case(s.trim())).map(|i| (i + 1) as f64).or_else(|| s.trim().parse::<f64>().ok()));
                 ui.add_sized(vec2(field.width(), field.height()), dv).named(label)
             }),
-            None => with_type(&mut cell, Type::Data, |ui| ui.add_sized(vec2(field.width(), field.height()), egui::DragValue::new(&mut v).speed(speed).range(range).max_decimals(1).suffix(suffix)).named(label)),
+            None => with_type(&mut cell, Type::Data, |ui| ui.add_sized(vec2(field.width(), field.height()), crate::numeric_drag::DragValue::new(&mut v).speed(speed).range(range).max_decimals(1).suffix(suffix)).named(label)),
         };
         if p.is_stepped() {
             v = v.round();

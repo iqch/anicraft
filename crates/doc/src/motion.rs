@@ -257,7 +257,7 @@ impl Property {
             Property::Filter(f) => f.param.range(),
             Property::X | Property::Y => -1_000_000.0..=1_000_000.0,
             Property::ScaleX | Property::ScaleY => -1_000_000.0..=1_000_000.0,
-            Property::Rotation => -100_000.0..=100_000.0,
+            Property::Rotation => f32::MIN..=f32::MAX,
             Property::Skew => -89.0..=89.0,
             Property::Alpha | Property::Tint => 0.0..=100.0,
             Property::Brightness | Property::RedMultiplier | Property::GreenMultiplier | Property::BlueMultiplier | Property::AlphaMultiplier => -100.0..=100.0,
@@ -304,7 +304,7 @@ impl Props {
     pub fn of(el: &Element) -> Props {
         let d = el.transform.decompose();
         let mut p = Props([0.0; PROPERTIES]);
-        for (q, v) in [(Property::X, d.tx), (Property::Y, d.ty), (Property::ScaleX, d.sx * 100.0), (Property::ScaleY, d.sy * 100.0), (Property::Rotation, d.rotation.to_degrees()), (Property::Skew, d.skew.atan().to_degrees())] {
+        for (q, v) in [(Property::X, d.tx), (Property::Y, d.ty), (Property::ScaleX, d.sx * 100.0), (Property::ScaleY, d.sy * 100.0), (Property::Rotation, el.rotation_degrees()), (Property::Skew, d.skew.atan().to_degrees())] {
             p.set(q, v);
         }
         p.set_colour(&el.color);
@@ -367,7 +367,7 @@ impl Props {
             ty: Property::Y.clamp(self.get(Property::Y)),
             sx: scale(self.get(Property::ScaleX)),
             sy: scale(self.get(Property::ScaleY)),
-            rotation: Property::Rotation.clamp(self.get(Property::Rotation)).to_radians(),
+            rotation: (Property::Rotation.clamp(self.get(Property::Rotation)) % 360.0).to_radians(),
             skew: Property::Skew.clamp(self.get(Property::Skew)).to_radians().tan(),
         }
         .compose()
@@ -1159,6 +1159,7 @@ impl MotionTween {
         frames.dedup();
         let base_props = Props::of(base);
         let mut placed = base.clone();
+        if let crate::ElementKind::Symbol { playback, .. } = &mut placed.kind { playback.rotation_degrees = None; }
         placed.transform = m.mul(&base.transform);
         let new_base = Props::of(&placed);
         // Every keyed frame's values as they will be, read before any key changes.
@@ -1308,6 +1309,7 @@ impl MotionTween {
             let m = placed(base, &base_props, &props);
             if m.is_finite() {
                 el.transform = m;
+                el.record_rotation(props.get(Property::Rotation));
             }
         }
         // Colour: the styles keyed here and the target's own, composed (ADR 0056).

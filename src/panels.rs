@@ -380,7 +380,7 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
                 }
                 ui.separator();
                 if app.reference_scene.is_none() {
-                    for id in ["scene.new", "scene.duplicate", "scene.rename", "scene.delete", "scene.move_up", "scene.move_down"] {
+                    for id in ["scene.new", "scene.duplicate", "scene.copy_to_movieclip", "scene.rename", "scene.delete", "scene.move_up", "scene.move_down"] {
                         crate::menus::cmd_item(app, ui, id);
                     }
                 }
@@ -657,18 +657,18 @@ pub(crate) fn scale_grid_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_en
         let (mut l, mut r, mut t, mut b) = (g.left, g.right, g.top, g.bottom);
         let mut changed = None;
         row(ui, tr!("Guides x"), |ui| {
-            if ui.add(egui::DragValue::new(&mut l).range(-limit..=g.right).speed(0.5).max_decimals(1)).named(tr!("Left 9-slice guide")).changed() {
+            if ui.add(crate::numeric_drag::DragValue::new(&mut l).range(-limit..=g.right).speed(0.5).max_decimals(1)).named(tr!("Left 9-slice guide")).changed() {
                 changed = Some(("left", l));
             }
-            if ui.add(egui::DragValue::new(&mut r).range(g.left..=limit).speed(0.5).max_decimals(1)).named(tr!("Right 9-slice guide")).changed() {
+            if ui.add(crate::numeric_drag::DragValue::new(&mut r).range(g.left..=limit).speed(0.5).max_decimals(1)).named(tr!("Right 9-slice guide")).changed() {
                 changed = Some(("right", r));
             }
         });
         row(ui, tr!("Guides y"), |ui| {
-            if ui.add(egui::DragValue::new(&mut t).range(-limit..=g.bottom).speed(0.5).max_decimals(1)).named(tr!("Top 9-slice guide")).changed() {
+            if ui.add(crate::numeric_drag::DragValue::new(&mut t).range(-limit..=g.bottom).speed(0.5).max_decimals(1)).named(tr!("Top 9-slice guide")).changed() {
                 changed = Some(("top", t));
             }
-            if ui.add(egui::DragValue::new(&mut b).range(g.top..=limit).speed(0.5).max_decimals(1)).named(tr!("Bottom 9-slice guide")).changed() {
+            if ui.add(crate::numeric_drag::DragValue::new(&mut b).range(g.top..=limit).speed(0.5).max_decimals(1)).named(tr!("Bottom 9-slice guide")).changed() {
                 changed = Some(("bottom", b));
             }
         });
@@ -884,12 +884,60 @@ pub(crate) fn description_has_keyboard(ctx: &egui::Context) -> bool {
     id.is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
 }
 
-/// A focused TextEdit owns native and raw clipboard events, including on non-Python builds.
+// Defer menu commands to the owning TextEdit so undo and Unicode selection
+// follow exactly the same path as keyboard clipboard events.
+pub(crate) fn description_begin(ui:&egui::Ui,id:egui::Id,writable:bool) {
+    use egui::Event;
+    let pending=id.with("description_clipboard");
+    let action=ui.data_mut(|d|d.remove_temp::<Option<(Event,egui::text::CCursorRange)>>(pending).flatten());
+    if let Some((event,range))=action && (writable || matches!(&event,Event::Copy)) {
+        if let Some(mut state)=egui::TextEdit::load_state(ui.ctx(),id) {
+            state.cursor.set_char_range(Some(range));
+            state.store(ui.ctx(),id);
+        }
+        ui.memory_mut(|m|m.request_focus(id));
+        ui.input_mut(|i|i.events.push(event));
+    }
+    crate::text_clipboard::prepare_text_keys(ui,id,!writable);
+}
+
+pub(crate) fn description_menu(ui:&egui::Ui,response:&egui::Response,writable:bool) {
+    use egui::Event;
+    let id=response.id;
+    if response.has_focus() {
+        ui.data_mut(|d|d.insert_temp(egui::Id::unique(DESCRIPTION_FOCUS),id));
+    }
+    let selection=id.with("description_selection");
+    if let Some(range)=egui::TextEdit::load_state(ui.ctx(),id).and_then(|state|state.cursor.char_range())
+        && response.has_focus() && !response.secondary_clicked() {
+        ui.data_mut(|d|d.insert_temp(selection,range));
+    }
+    response.context_menu(|ui|{
+        let range=ui.data(|d|d.get_temp::<egui::text::CCursorRange>(selection))
+            .or_else(||egui::TextEdit::load_state(ui.ctx(),id).and_then(|state|state.cursor.char_range()))
+            .unwrap_or_else(||egui::text::CCursorRange::one(egui::text::CCursor::new(0)));
+        let selected=range.primary.index!=range.secondary.index;
+        let mut action=None;
+        if ui.add_enabled(writable && selected,egui::Button::new(tr!("Cut")).shortcut_text("Ctrl+X")).clicked(){
+            action=Some(Event::Cut);
+        }
+        if ui.add_enabled(selected,egui::Button::new(tr!("Copy")).shortcut_text("Ctrl+C")).clicked(){
+            action=Some(Event::Copy);
+        }
+        if ui.add_enabled(writable,egui::Button::new(tr!("Paste")).shortcut_text("Ctrl+V")).clicked(){
+            action=crate::platform::clipboard_text().map(|s|Event::Paste(s.replace("\r\n","\n").replace('\r',"\n")));
+        }
+        if let Some(event)=action {
+            ui.data_mut(|d|d.insert_temp(id.with("description_clipboard"),Some((event,range))));
+            ui.close();
+            ui.ctx().request_repaint();
+        }
+    });
+}
+
 fn description_editor(ui: &mut egui::Ui, value: &mut String, writable: bool) -> bool {
     let editor_id = ui.make_persistent_id("description_editor");
-    if ui.memory(|m| m.has_focus(editor_id)) {
-        ui.input_mut(|i| crate::text_clipboard::normalize_edit_events(&mut i.events, !writable, crate::platform::clipboard_text));
-    }
+    description_begin(ui,editor_id,writable);
     let response = if writable {
         ui.add(egui::TextEdit::multiline(value).id(editor_id).font(egui::TextStyle::Monospace)
             .desired_width(f32::INFINITY).desired_rows(5))
@@ -898,9 +946,7 @@ fn description_editor(ui: &mut egui::Ui, value: &mut String, writable: bool) -> 
         ui.add(egui::TextEdit::multiline(&mut plain).id(editor_id).font(egui::TextStyle::Monospace)
             .desired_width(f32::INFINITY).desired_rows(5))
     }.named(tr!("Description"));
-    if response.has_focus() {
-        ui.data_mut(|d| d.insert_temp(egui::Id::unique(DESCRIPTION_FOCUS), editor_id));
-    }
+    description_menu(ui,&response,writable);
     response.changed() && writable
 }
 
@@ -1013,12 +1059,13 @@ pub(crate) fn properties(app: &mut App, ui: &mut egui::Ui) {
         }
     }
     if app.bone_multi.len() == 2 {
-        section(ui, "prop_bone_pair", Section::Rule, tr!("Selected Bones"), None, |ui| bone_pair_props(app, ui));
+        section(ui, "prop_bone_pair", Section::Rule, tr!("Selected Bones"), None, |ui| { crate::bone_tool::reset_button(app, ui); bone_pair_props(app, ui); });
         return;
     }
     if app.bone_multi.len() > 2 {
         section(ui, "prop_bone_multi", Section::Rule, tr!("Selected Bones"), None, |ui| {
             ui.label(format!("{} bones selected", app.bone_multi.len()));
+            crate::bone_tool::reset_button(app, ui);
             ui.label(text(Type::Caption, tr!("Ctrl-click bones to keep exactly two for an angle spring.")));
         });
         return;
@@ -1326,10 +1373,10 @@ fn colour_effect_rows(app: &mut App, ui: &mut egui::Ui, fx: &ColorEffect, m: cra
                 let mut mv = t.mul.get(i).copied().unwrap_or(1.0) * 100.0;
                 let mut ov = t.add.get(i).copied().unwrap_or(0.0) * 255.0;
                 row(ui, label, |ui| {
-                    if ui.add(egui::DragValue::new(&mut mv).suffix(" %").speed(0.5).range(-100.0..=100.0).max_decimals(0)).named(mul_name).changed() {
+                    if ui.add(crate::numeric_drag::DragValue::new(&mut mv).suffix(" %").speed(0.5).range(-100.0..=100.0).max_decimals(0)).named(mul_name).changed() {
                         set(app, json!({format!("{key}_multiplier"): mv}));
                     }
-                    if ui.add(egui::DragValue::new(&mut ov).custom_formatter(|v, _| format!("{v:+.0}")).speed(1.0).range(-255.0..=255.0).max_decimals(0)).named(off_name).changed() {
+                    if ui.add(crate::numeric_drag::DragValue::new(&mut ov).custom_formatter(|v, _| format!("{v:+.0}")).speed(1.0).range(-255.0..=255.0).max_decimals(0)).named(off_name).changed() {
                         set(app, json!({format!("{key}_offset"): ov}));
                     }
                     if !camera {crate::puppet_ui::motion(app,ui,P::ADVANCED[i]);crate::puppet_ui::motion(app,ui,P::ADVANCED[i+4]);}
@@ -1345,13 +1392,13 @@ fn colour_effect_rows(app: &mut App, ui: &mut egui::Ui, fx: &ColorEffect, m: cra
 fn movieclip_clock_rows(app: &mut App, ui: &mut egui::Ui, playback: &anicraft_engine::doc::MovieClipTiming, frames: u32) {
     let mut input = playback.in_time;
     row(ui, tr!("In Time"), |ui| {
-        if ui.add(egui::DragValue::new(&mut input).speed(0.1).range(-1_000_000.0..=1_000_000.0).max_decimals(2)).named(tr!("MovieClip In Time")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut input).speed(0.1).range(-1_000_000.0..=1_000_000.0).max_decimals(2)).named(tr!("MovieClip In Time")).changed() {
             live(app, tr_noop!("MovieClip playback"), "element.set_movieclip_timing", json!({"in_time": input}));
         }
     });
     let mut output = playback.out_time.unwrap_or(frames as f32);
     row(ui, tr!("Out Time"), |ui| {
-        if ui.add(egui::DragValue::new(&mut output).speed(0.1).range((input + 0.01)..=1_000_000.0).max_decimals(2)).named(tr!("MovieClip Out Time")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut output).speed(0.1).range((input + 0.01)..=1_000_000.0).max_decimals(2)).named(tr!("MovieClip Out Time")).changed() {
             live(app, tr_noop!("MovieClip playback"), "element.set_movieclip_timing", json!({"out_time": output}));
         }
         if playback.out_time.is_some() && ui.small_button(tr!("Reset")).clicked() {
@@ -1360,7 +1407,7 @@ fn movieclip_clock_rows(app: &mut App, ui: &mut egui::Ui, playback: &anicraft_en
     });
     let mut speed = playback.playing_speed;
     row(ui, tr!("Playing Speed"), |ui| {
-        if ui.add(egui::DragValue::new(&mut speed).speed(0.05).range(-64.0..=64.0).max_decimals(3)).named(tr!("MovieClip Playing Speed")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut speed).speed(0.05).range(-64.0..=64.0).max_decimals(3)).named(tr!("MovieClip Playing Speed")).changed() {
             live(app, tr_noop!("MovieClip playback"), "element.set_movieclip_timing", json!({"playing_speed": speed}));
         }
         ui.label(text(Type::Caption, "×"));
@@ -1371,6 +1418,12 @@ fn movieclip_clock_rows(app: &mut App, ui: &mut egui::Ui, playback: &anicraft_en
 fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::Element, all: &[std::sync::Arc<anicraft_engine::doc::Element>]) {
     use anicraft_engine::doc::{Property as PuppetProperty, puppet::Field as PuppetField};
     let many = all.len() > 1;
+    if !many && app.s.doc.native_routing.clip_pins.contains_key(&e.id.0) && ui.button("Unpin").clicked() {
+        let layer=app.s.selected_elements().first().map(|(layer,_)|layer.0);
+        app.run("native.clip_pin",serde_json::json!({"element":e.id.0,"layer":layer,"unpin":true}));
+        return;
+    }
+    if !many { crate::bone_tool::reset_button(app, ui); }
     // Which rows differ across the selection (ADR 0053): they say "mixed", and a change sets all.
     let m = crate::mixed::of(&app.s.doc, all);
     // Members of an armature (ADR 0084): their bones place them, so only the look is edited
@@ -1409,7 +1462,13 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
     }
     {
         let d = e.transform.decompose();
-        let (mut x, mut y, mut sx, mut sy, mut rot) = (d.tx, d.ty, d.sx * 100.0, d.sy * 100.0, d.rotation.to_degrees());
+        let (mut x, mut y, mut sx, mut sy, mut rot) = (d.tx, d.ty, d.sx * 100.0, d.sy * 100.0, e.rotation_degrees());
+        let pinned=!many && app.s.doc.native_routing.clip_pins.contains_key(&e.id.0);
+        if pinned && let Some(layer)=layers.first().and_then(|id|app.s.timeline().layer(*id))
+            && let Some((_,els))=anicraft_engine::doc::evaluate_layer_elements_in(&app.s.doc,layer,app.s.frame)
+            && let Some(raw)=els.iter().find(|v|v.id==e.id){
+            rot=raw.rotation_degrees();
+        }
         if many {
             // Several elements: where their combined box is, as in Animate; a change moves them
             // all together.
@@ -1417,16 +1476,16 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
             let (ox, oy) = (b.min.x, b.min.y);
             let (mut bx, mut by) = (ox, oy);
             row(ui, tr!("Position"), |ui| {
-                let a = ui.add(egui::DragValue::new(&mut bx).prefix("X ").speed(1.0).max_decimals(1)).named(tr!("Position X"));
-                let c = ui.add(egui::DragValue::new(&mut by).prefix("Y ").speed(1.0).max_decimals(1)).named(tr!("Position Y"));
+                let a = ui.add(crate::numeric_drag::DragValue::new(&mut bx).prefix("X ").speed(1.0).max_decimals(1)).named(tr!("Position X"));
+                let c = ui.add(crate::numeric_drag::DragValue::new(&mut by).prefix("Y ").speed(1.0).max_decimals(1)).named(tr!("Position Y"));
                 if (a.changed() || c.changed()) && !b.is_empty() {
                     live_move(app, tr_noop!("Move"), "element.translate", json!({"dx": bx - ox, "dy": by - oy}));
                 }
             });
-        } else {
+        } else if !pinned {
             row(ui, tr!("Position"), |ui| {
-                let a = ui.add(egui::DragValue::new(&mut x).prefix("X ").speed(1.0).max_decimals(1)).named(tr!("Position X"));
-                let b = ui.add(egui::DragValue::new(&mut y).prefix("Y ").speed(1.0).max_decimals(1)).named(tr!("Position Y"));
+                let a = ui.add(crate::numeric_drag::DragValue::new(&mut x).prefix("X ").speed(1.0).max_decimals(1)).named(tr!("Position X"));
+                let b = ui.add(crate::numeric_drag::DragValue::new(&mut y).prefix("Y ").speed(1.0).max_decimals(1)).named(tr!("Position Y"));
                 if a.changed() || b.changed() {
                     live_move(app, tr_noop!("Move"), "element.set_transform", json!({"x": x, "y": y}));
                 }
@@ -1440,8 +1499,8 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
             let (w0, h0) = (sb.max.x - sb.min.x, sb.max.y - sb.min.y);
             let (mut w, mut h) = (w0, h0);
             row(ui, tr!("Size"), |ui| {
-                let a = ui.add(egui::DragValue::new(&mut w).prefix("W ").speed(1.0).range(SIZE_RANGE).clamp_existing_to_range(false).max_decimals(1)).named(tr!("Width"));
-                let c = ui.add(egui::DragValue::new(&mut h).prefix("H ").speed(1.0).range(SIZE_RANGE).clamp_existing_to_range(false).max_decimals(1)).named(tr!("Height"));
+                let a = ui.add(crate::numeric_drag::DragValue::new(&mut w).prefix("W ").speed(1.0).range(SIZE_RANGE).clamp_existing_to_range(false).max_decimals(1)).named(tr!("Width"));
+                let c = ui.add(crate::numeric_drag::DragValue::new(&mut h).prefix("H ").speed(1.0).range(SIZE_RANGE).clamp_existing_to_range(false).max_decimals(1)).named(tr!("Height"));
                 if (a.changed() || c.changed())
                     && let Some(m) = resize_affine([sb.min.x, sb.min.y, sb.max.x, sb.max.y], w, h)
                 {
@@ -1457,10 +1516,10 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
             // mixed mark fit beside the label at the dock's default width.
             let percent = |v: f64, _: std::ops::RangeInclusive<usize>| if (v - v.round()).abs() < 0.05 { format!("{v:.0}") } else { format!("{v:.1}") };
             let a = ui
-                .add(egui::DragValue::new(&mut sx).suffix(" %").speed(0.5).range(-10000.0..=10000.0).clamp_existing_to_range(false).max_decimals(1).custom_formatter(percent))
+                .add(crate::numeric_drag::DragValue::new(&mut sx).suffix(" %").speed(0.5).range(-10000.0..=10000.0).clamp_existing_to_range(false).max_decimals(1).custom_formatter(percent))
                 .named(tr!("Scale width"));
             let b = ui
-                .add(egui::DragValue::new(&mut sy).suffix(" %").speed(0.5).range(-10000.0..=10000.0).clamp_existing_to_range(false).max_decimals(1).custom_formatter(percent))
+                .add(crate::numeric_drag::DragValue::new(&mut sy).suffix(" %").speed(0.5).range(-10000.0..=10000.0).clamp_existing_to_range(false).max_decimals(1).custom_formatter(percent))
                 .named(tr!("Scale height"));
             // The Scale lock (#304): view state, off by default. On, editing one axis scales
             // the other so the selection keeps its width:height proportion.
@@ -1488,7 +1547,7 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
             }
         });
         row(ui, tr!("Rotation"), |ui| {
-            if ui.add(egui::DragValue::new(&mut rot).suffix("°").speed(0.5).range(-360.0..=360.0).max_decimals(1)).named(tr!("Rotation")).changed() {
+            if ui.add(crate::numeric_drag::DragValue::new(&mut rot).suffix("°").speed(0.5).max_decimals(1)).named(tr!("Rotation")).changed() && rot.is_finite() {
                 live_move(app, tr_noop!("Rotate"), "element.set_transform", json!({"rotation": rot}));
             }
             crate::puppet_ui::field(app, ui, e, PuppetField::Motion(PuppetProperty::Rotation));
@@ -1503,8 +1562,8 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
             let (mut px, mut py) = (at.x, at.y);
             row(ui, tr!("Pivot"), |ui| {
                 let tip = tr!("The transformation point (the white circle Free Transform shows): what this instance turns, scales and skews about, on the stage, here and in tweens. Drag the circle with Free Transform, or set it here");
-                let a = ui.add(egui::DragValue::new(&mut px).prefix("X ").speed(1.0).max_decimals(1)).named(tr!("Transformation point X")).on_hover_text(tip);
-                let b = ui.add(egui::DragValue::new(&mut py).prefix("Y ").speed(1.0).max_decimals(1)).named(tr!("Transformation point Y")).on_hover_text(tip);
+                let a = ui.add(crate::numeric_drag::DragValue::new(&mut px).prefix("X ").speed(1.0).max_decimals(1)).named(tr!("Transformation point X")).on_hover_text(tip);
+                let b = ui.add(crate::numeric_drag::DragValue::new(&mut py).prefix("Y ").speed(1.0).max_decimals(1)).named(tr!("Transformation point Y")).on_hover_text(tip);
                 if a.changed() || b.changed() {
                     live(app, tr_noop!("Move Transformation Point"), "modify.transformation_point", json!({"x": px, "y": py}));
                 }
@@ -1627,7 +1686,7 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                 });
                 let mut first = first_frame + 1;
                 row(ui, tr!("First frame"), |ui| {
-                    let r = ui.add(egui::DragValue::new(&mut first).range(1..=frames.max(1)).speed(0.2)).named(tr!("First frame"));
+                    let r = ui.add(crate::numeric_drag::DragValue::new(&mut first).range(1..=frames.max(1)).speed(0.2)).named(tr!("First frame"));
                     if r.changed() {
                         live(app, tr_noop!("First frame"), "element.set_loop", json!({"first_frame": first.saturating_sub(1)}));
                     }
@@ -1656,17 +1715,17 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                             let mut to = edge.out_time.unwrap_or(frames as f32);
                             let mut rate = edge.playing_speed;
                             row(ui, tr!("In Time"), |ui| {
-                                if ui.add(egui::DragValue::new(&mut from).speed(0.1).range(0.0..=(to - 0.01).max(0.0)).max_decimals(2)).changed() {
+                                if ui.add(crate::numeric_drag::DragValue::new(&mut from).speed(0.1).range(0.0..=(to - 0.01).max(0.0)).max_decimals(2)).changed() {
                                     app.run("element.set_movieclip_timing", json!({"before_first": {"in_time": from, "out_time": to, "playing_speed": rate}}));
                                 }
                             });
                             row(ui, tr!("Out Time"), |ui| {
-                                if ui.add(egui::DragValue::new(&mut to).speed(0.1).range((from + 0.01)..=frames as f32).max_decimals(2)).changed() {
+                                if ui.add(crate::numeric_drag::DragValue::new(&mut to).speed(0.1).range((from + 0.01)..=frames as f32).max_decimals(2)).changed() {
                                     app.run("element.set_movieclip_timing", json!({"before_first": {"in_time": from, "out_time": to, "playing_speed": rate}}));
                                 }
                             });
                             row(ui, tr!("Playing Speed"), |ui| {
-                                if ui.add(egui::DragValue::new(&mut rate).speed(0.05).range(-64.0..=64.0).max_decimals(3)).changed() {
+                                if ui.add(crate::numeric_drag::DragValue::new(&mut rate).speed(0.05).range(-64.0..=64.0).max_decimals(3)).changed() {
                                     app.run("element.set_movieclip_timing", json!({"before_first": {"in_time": from, "out_time": to, "playing_speed": rate}}));
                                 }
                             });
@@ -1684,17 +1743,17 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                             let mut to = edge.out_time.unwrap_or(frames as f32);
                             let mut rate = edge.playing_speed;
                             row(ui, tr!("In Time"), |ui| {
-                                if ui.add(egui::DragValue::new(&mut from).speed(0.1).range(0.0..=(to - 0.01).max(0.0)).max_decimals(2)).changed() {
+                                if ui.add(crate::numeric_drag::DragValue::new(&mut from).speed(0.1).range(0.0..=(to - 0.01).max(0.0)).max_decimals(2)).changed() {
                                     app.run("element.set_movieclip_timing", json!({"after_last": {"in_time": from, "out_time": to, "playing_speed": rate}}));
                                 }
                             });
                             row(ui, tr!("Out Time"), |ui| {
-                                if ui.add(egui::DragValue::new(&mut to).speed(0.1).range((from + 0.01)..=frames as f32).max_decimals(2)).changed() {
+                                if ui.add(crate::numeric_drag::DragValue::new(&mut to).speed(0.1).range((from + 0.01)..=frames as f32).max_decimals(2)).changed() {
                                     app.run("element.set_movieclip_timing", json!({"after_last": {"in_time": from, "out_time": to, "playing_speed": rate}}));
                                 }
                             });
                             row(ui, tr!("Playing Speed"), |ui| {
-                                if ui.add(egui::DragValue::new(&mut rate).speed(0.05).range(-64.0..=64.0).max_decimals(3)).changed() {
+                                if ui.add(crate::numeric_drag::DragValue::new(&mut rate).speed(0.05).range(-64.0..=64.0).max_decimals(3)).changed() {
                                     app.run("element.set_movieclip_timing", json!({"after_last": {"in_time": from, "out_time": to, "playing_speed": rate}}));
                                 }
                             });
@@ -1787,7 +1846,7 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
                 if crate::theme::checkbox(ui, &mut on, "").named(tr!("Stroke")).on_hover_text(tr!("Stroke on/off")).changed() {
                     app.run("element.set_stroke", json!({"on": on}));
                 }
-                if ui.add(egui::DragValue::new(&mut sw).suffix(" px").speed(0.1).range(STROKE_HAIRLINE..=200.0).clamp_existing_to_range(false).max_decimals(1)).named(tr!("Stroke width")).on_hover_text(tr!("Stroke width: drag all the way down for a hairline")).changed() {
+                if ui.add(crate::numeric_drag::DragValue::new(&mut sw).suffix(" px").speed(0.1).range(STROKE_HAIRLINE..=200.0).clamp_existing_to_range(false).max_decimals(1)).named(tr!("Stroke width")).on_hover_text(tr!("Stroke width: drag all the way down for a hairline")).changed() {
                     live(app, tr_noop!("Stroke width"), "element.set_stroke", json!({"width": sw.max(STROKE_HAIRLINE)}));
                 }
                 crate::puppet_ui::field(app,ui,e,PuppetField::StrokeWidth);
@@ -1900,7 +1959,7 @@ fn text_path_rows(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::El
     };
     let mut offset = on.offset;
     row(ui, tr!("Path"), |ui| {
-        if ui.add(egui::DragValue::new(&mut offset).prefix(format!("{} ", tr!("Offset"))).suffix(" px").speed(0.5).range(-MAX_PATH_OFFSET..=MAX_PATH_OFFSET).max_decimals(1)).named(tr!("Offset along the path")).on_hover_text(tr!("Where the text sits along the path: its alignment decides whether it starts, is centred or ends there")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut offset).prefix(format!("{} ", tr!("Offset"))).suffix(" px").speed(0.5).range(-MAX_PATH_OFFSET..=MAX_PATH_OFFSET).max_decimals(1)).named(tr!("Offset along the path")).on_hover_text(tr!("Where the text sits along the path: its alignment decides whether it starts, is centred or ends there")).changed() {
             live(app, tr_noop!("Text on Path"), "text.path", json!({"offset": offset}));
         }
     });
@@ -1985,10 +2044,10 @@ fn text_field_rows(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
     });
     let (mut w, mut h) = (t.box_width, t.box_height);
     row(ui, tr!("Box"), |ui| {
-        if ui.add(egui::DragValue::new(&mut w).prefix("W ").suffix(" px").speed(0.5).range(1.0..=100_000.0).max_decimals(1)).named(tr!("Field width")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut w).prefix("W ").suffix(" px").speed(0.5).range(1.0..=100_000.0).max_decimals(1)).named(tr!("Field width")).changed() {
             live(app, tr_noop!("Field size"), "text.field", json!({"width": w}));
         }
-        if ui.add(egui::DragValue::new(&mut h).prefix("H ").suffix(" px").speed(0.5).range(1.0..=100_000.0).max_decimals(1)).named(tr!("Field height")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut h).prefix("H ").suffix(" px").speed(0.5).range(1.0..=100_000.0).max_decimals(1)).named(tr!("Field height")).changed() {
             live(app, tr_noop!("Field size"), "text.field", json!({"height": h}));
         }
     });
@@ -2008,7 +2067,7 @@ fn text_field_rows(app: &mut App, ui: &mut egui::Ui, e: &anicraft_engine::doc::E
     if kind == TextKind::Input {
         let mut max = f.max_chars;
         row(ui, tr!("Max characters"), |ui| {
-            if ui.add(egui::DragValue::new(&mut max).speed(0.2).range(0..=anicraft_engine::doc::MAX_FIELD_CHARS as u32)).named(tr!("Max characters")).on_hover_text(tr!("Most characters a viewer may type (0: no limit)")).changed() {
+            if ui.add(crate::numeric_drag::DragValue::new(&mut max).speed(0.2).range(0..=anicraft_engine::doc::MAX_FIELD_CHARS as u32)).named(tr!("Max characters")).on_hover_text(tr!("Most characters a viewer may type (0: no limit)")).changed() {
                 live(app, tr_noop!("Max characters"), "text.field", json!({"max_chars": max}));
             }
             if max == 0 {
@@ -2371,8 +2430,8 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
                 let f = &mut entry.filter;
                 let blur_rows = |ui: &mut egui::Ui, bx: &mut f32, by: &mut f32, quality: &mut u8, changed: &mut Option<&'static str>| {
                     row(ui, tr!("Blur"), |ui| {
-                        let a = ui.add(egui::DragValue::new(bx).prefix("X ").suffix(" px").speed(0.25).range(0.0..=255.0).max_decimals(1)).named(&tr!("{filter} blur X", filter = fname));
-                        let b = ui.add(egui::DragValue::new(by).prefix("Y ").suffix(" px").speed(0.25).range(0.0..=255.0).max_decimals(1)).named(&tr!("{filter} blur Y", filter = fname));
+                        let a = ui.add(crate::numeric_drag::DragValue::new(bx).prefix("X ").suffix(" px").speed(0.25).range(0.0..=255.0).max_decimals(1)).named(&tr!("{filter} blur X", filter = fname));
+                        let b = ui.add(crate::numeric_drag::DragValue::new(by).prefix("Y ").suffix(" px").speed(0.25).range(0.0..=255.0).max_decimals(1)).named(&tr!("{filter} blur Y", filter = fname));
                         if a.changed() || b.changed() {
                             *changed = Some(tr_noop!("Filter blur"));
                         }
@@ -2515,7 +2574,7 @@ fn filter_rows(app: &mut App, ui: &mut egui::Ui, current: &[anicraft_engine::doc
 fn shadow_rows(ui: &mut egui::Ui, fname: &str, strength: &mut f32, color: &mut Rgba, changed: &mut Option<&'static str>) {
     row(ui, tr!("Strength"), |ui| {
         let mut pct = *strength * 100.0;
-        if ui.add(egui::DragValue::new(&mut pct).suffix(" %").speed(1.0).range(0.0..=1000.0).max_decimals(0)).named(&tr!("{filter} strength", filter = fname)).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut pct).suffix(" %").speed(1.0).range(0.0..=1000.0).max_decimals(0)).named(&tr!("{filter} strength", filter = fname)).changed() {
             *strength = pct / 100.0;
             *changed = Some(tr_noop!("Filter strength"));
         }
@@ -2531,7 +2590,7 @@ fn shadow_rows(ui: &mut egui::Ui, fname: &str, strength: &mut f32, color: &mut R
 fn strength_row(ui: &mut egui::Ui, fname: &str, strength: &mut f32, changed: &mut Option<&'static str>) {
     row(ui, tr!("Strength"), |ui| {
         let mut pct = *strength * 100.0;
-        if ui.add(egui::DragValue::new(&mut pct).suffix(" %").speed(1.0).range(0.0..=1000.0).max_decimals(0)).named(&tr!("{filter} strength", filter = fname)).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut pct).suffix(" %").speed(1.0).range(0.0..=1000.0).max_decimals(0)).named(&tr!("{filter} strength", filter = fname)).changed() {
             *strength = pct / 100.0;
             *changed = Some(tr_noop!("Filter strength"));
         }
@@ -2542,10 +2601,10 @@ fn strength_row(ui: &mut egui::Ui, fname: &str, strength: &mut f32, changed: &mu
 fn offset_row(ui: &mut egui::Ui, fname: &str, angle: &mut f32, distance: &mut f32, undo: &'static str, changed: &mut Option<&'static str>) {
     row(ui, tr!("Offset"), |ui| {
         let a = ui
-            .add(egui::DragValue::new(angle).prefix(format!("{} ", tr!("Angle"))).suffix("°").speed(1.0).range(0.0..=360.0).max_decimals(0))
+            .add(crate::numeric_drag::DragValue::new(angle).prefix(format!("{} ", tr!("Angle"))).suffix("°").speed(1.0).range(0.0..=360.0).max_decimals(0))
             .named(&tr!("{filter} angle", filter = fname))
             .on_hover_text(tr!("The direction the shadow falls (the light comes from the opposite side)"));
-        let b = ui.add(egui::DragValue::new(distance).prefix(format!("{} ", tr!("Distance"))).suffix(" px").speed(0.25).range(-1000.0..=1000.0).max_decimals(1)).named(&tr!("{filter} distance", filter = fname));
+        let b = ui.add(crate::numeric_drag::DragValue::new(distance).prefix(format!("{} ", tr!("Distance"))).suffix(" px").speed(0.25).range(-1000.0..=1000.0).max_decimals(1)).named(&tr!("{filter} distance", filter = fname));
         if a.changed() || b.changed() {
             *changed = Some(undo);
         }
@@ -2699,7 +2758,7 @@ fn ramp_editor(ui: &mut egui::Ui, fname: &str, stops: &mut Vec<anicraft_engine::
                 *changed = Some(tr_noop!("Colour stop"));
             }
             let mut pct = st.offset * 100.0;
-            let r = ui.add_enabled(!pinned, egui::DragValue::new(&mut pct).suffix(" %").speed(0.5).range(0.0..=100.0).max_decimals(0)).named(&tr!("{filter} stop position", filter = fname));
+            let r = ui.add_enabled(!pinned, crate::numeric_drag::DragValue::new(&mut pct).suffix(" %").speed(0.5).range(0.0..=100.0).max_decimals(0)).named(&tr!("{filter} stop position", filter = fname));
             if r.changed() {
                 let (lo, hi) = room.get(sel).copied().unwrap_or((st.offset, st.offset));
                 st.offset = (pct / 100.0).clamp(lo, hi);
@@ -2792,16 +2851,16 @@ pub fn text_more_rows(ui: &mut egui::Ui, x: &mut TextExtra) -> Option<(&'static 
         }
     });
     row(ui, tr!("Indent"), |ui| {
-        if ui.add(egui::DragValue::new(&mut x.indent).suffix(" px").speed(0.5).range(-1000.0..=1000.0).max_decimals(1)).named(tr!("First-line indent")).on_hover_text(tr!("First-line indent")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut x.indent).suffix(" px").speed(0.5).range(-1000.0..=1000.0).max_decimals(1)).named(tr!("First-line indent")).on_hover_text(tr!("First-line indent")).changed() {
             out = Some((tr_noop!("Indent"), json!({"indent": x.indent})));
         }
         mixed_chars(ui, x.layout_mixed);
     });
     row(ui, tr!("Margins"), |ui| {
-        if ui.add(egui::DragValue::new(&mut x.left_margin).prefix(format!("{} ", tr!("Left"))).suffix(" px").speed(0.5).range(0.0..=1000.0).max_decimals(1)).named(tr!("Left margin")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut x.left_margin).prefix(format!("{} ", tr!("Left"))).suffix(" px").speed(0.5).range(0.0..=1000.0).max_decimals(1)).named(tr!("Left margin")).changed() {
             out = Some((tr_noop!("Margins"), json!({"left_margin": x.left_margin})));
         }
-        if ui.add(egui::DragValue::new(&mut x.right_margin).prefix(format!("{} ", tr!("Right"))).suffix(" px").speed(0.5).range(0.0..=1000.0).max_decimals(1)).named(tr!("Right margin")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut x.right_margin).prefix(format!("{} ", tr!("Right"))).suffix(" px").speed(0.5).range(0.0..=1000.0).max_decimals(1)).named(tr!("Right margin")).changed() {
             out = Some((tr_noop!("Margins"), json!({"right_margin": x.right_margin})));
         }
     });
@@ -2833,7 +2892,7 @@ pub fn text_style_rows(app: &mut App, ui: &mut egui::Ui, st: &mut anicraft_engin
         mixed_chars(ui, mx.font);
     });
     row(ui, tr!("Size"), |ui| {
-        if ui.add(egui::DragValue::new(&mut st.size).suffix(" px").speed(0.25).range(1.0..=2000.0).max_decimals(1)).named(tr!("Font size")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut st.size).suffix(" px").speed(0.25).range(1.0..=2000.0).max_decimals(1)).named(tr!("Font size")).changed() {
             out = Some((tr_noop!("Font size"), json!({"size": st.size})));
         }
         let mut c = rgb(st.color);
@@ -2864,10 +2923,10 @@ pub fn text_style_rows(app: &mut App, ui: &mut egui::Ui, st: &mut anicraft_engin
         mixed_chars(ui, mx.align);
     });
     row(ui, tr!("Spacing"), |ui| {
-        if ui.add(egui::DragValue::new(&mut st.letter_spacing).prefix(format!("{} ", tr!("Letters"))).suffix(" px").speed(0.1).range(-1000.0..=1000.0).max_decimals(1)).named(tr!("Letter spacing")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut st.letter_spacing).prefix(format!("{} ", tr!("Letters"))).suffix(" px").speed(0.1).range(-1000.0..=1000.0).max_decimals(1)).named(tr!("Letter spacing")).changed() {
             out = Some((tr_noop!("Letter spacing"), json!({"letter_spacing": st.letter_spacing})));
         }
-        if ui.add(egui::DragValue::new(&mut st.line_spacing).prefix(format!("{} ", tr!("Lines"))).suffix(" px").speed(0.1).range(-1000.0..=1000.0).max_decimals(1)).named(tr!("Line spacing")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut st.line_spacing).prefix(format!("{} ", tr!("Lines"))).suffix(" px").speed(0.1).range(-1000.0..=1000.0).max_decimals(1)).named(tr!("Line spacing")).changed() {
             out = Some((tr_noop!("Line spacing"), json!({"line_spacing": st.line_spacing})));
         }
         mixed_chars(ui, mx.letter_spacing || mx.line_spacing);
@@ -2880,7 +2939,7 @@ pub fn text_style_rows(app: &mut App, ui: &mut egui::Ui, st: &mut anicraft_engin
                 out = Some((tr_noop!("Text width"), json!({"width": *width})));
             }
             if let Some(w) = width.as_mut()
-                && ui.add(egui::DragValue::new(w).suffix(" px").speed(1.0).range(1.0..=100_000.0).max_decimals(0)).named(tr!("Text width")).changed()
+                && ui.add(crate::numeric_drag::DragValue::new(w).suffix(" px").speed(1.0).range(1.0..=100_000.0).max_decimals(0)).named(tr!("Text width")).changed()
             {
                 out = Some((tr_noop!("Text width"), json!({"width": *w})));
             }
@@ -2896,8 +2955,8 @@ fn camera_props(app: &mut App, ui: &mut egui::Ui) {
     let Some(cam) = crate::camera_tool::camera(app) else { return };
     let (mut x, mut y) = (cam.center.x, cam.center.y);
     row(ui, tr!("Position"), |ui| {
-        let a = ui.add(egui::DragValue::new(&mut x).prefix("x ").suffix(" px").speed(1.0).max_decimals(1)).named(tr!("Camera X"));
-        let b = ui.add(egui::DragValue::new(&mut y).prefix("y ").suffix(" px").speed(1.0).max_decimals(1)).named(tr!("Camera Y"));
+        let a = ui.add(crate::numeric_drag::DragValue::new(&mut x).prefix("x ").suffix(" px").speed(1.0).max_decimals(1)).named(tr!("Camera X"));
+        let b = ui.add(crate::numeric_drag::DragValue::new(&mut y).prefix("y ").suffix(" px").speed(1.0).max_decimals(1)).named(tr!("Camera Y"));
         if a.changed() || b.changed() {
             live(app, tr_noop!("Move Camera"), "camera.set", json!({"x": x, "y": y}));
         }
@@ -2912,7 +2971,7 @@ fn camera_props(app: &mut App, ui: &mut egui::Ui) {
     });
     let mut rot = cam.rotation.to_degrees();
     row(ui, tr!("Rotation"), |ui| {
-        if ui.add(egui::DragValue::new(&mut rot).suffix("°").speed(0.5).max_decimals(1)).named(tr!("Camera rotation")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut rot).suffix("°").speed(0.5).max_decimals(1)).named(tr!("Camera rotation")).changed() {
             live(app, tr_noop!("Rotate Camera"), "camera.set", json!({"rotation": rot}));
         }
     });
@@ -2954,7 +3013,7 @@ fn warp_props(app: &mut App, ui: &mut egui::Ui, target: Option<anicraft_engine::
     let (cols, rows) = warp.grid().map_or((0, 0), |g| (g.nx, g.ny));
     row(ui, tr!("Mesh"), |ui| {
         let r = ui
-            .add(egui::DragValue::new(&mut res).range(anicraft_engine::doc::warp::MIN_RESOLUTION..=anicraft_engine::doc::warp::MAX_RESOLUTION).speed(0.1))
+            .add(crate::numeric_drag::DragValue::new(&mut res).range(anicraft_engine::doc::warp::MIN_RESOLUTION..=anicraft_engine::doc::warp::MAX_RESOLUTION).speed(0.1))
             .named(tr!("Mesh resolution"))
             .on_hover_text(tr!("Cells along the artwork's longer side: more bends more smoothly, fewer is faster"));
         if r.changed() {
@@ -2986,6 +3045,12 @@ fn warp_props(app: &mut App, ui: &mut egui::Ui, target: Option<anicraft_engine::
 fn joint_props(app: &mut App, ui: &mut egui::Ui, layer_id: anicraft_engine::doc::LayerId, joint: anicraft_engine::doc::ElementId) {
     let Some(layer) = app.s.timeline().layer(layer_id).cloned() else { return };
     let Some(arm) = layer.bone_data() else { return };
+    // Puppet declarations are available in both rest and animation editing modes.
+    if layer.is_layer_rig() {
+        use anicraft_engine::doc::puppet::{Target,Field};
+        row(ui,"Puppet",|ui|crate::puppet_ui::grouped_menu(app,ui,Target::Joint{layer:layer_id,id:joint},[Field::JointX,Field::JointY,Field::JointRotation,Field::JointColor(0),Field::JointColor(1),Field::JointColor(2),Field::JointColor(3),Field::JointConstraint,Field::JointEffector,Field::EffectorStrength,Field::PushAlong,Field::PushNormal,Field::PushScale]));
+    }
+    crate::bone_tool::reset_button(app, ui);
     // The control is offered before constraints: the most common operation
     // for a newly selected joint is to create its visual controller.
     if layer.is_layer_rig() {
@@ -3080,20 +3145,24 @@ fn joint_props(app: &mut App, ui: &mut egui::Ui, layer_id: anicraft_engine::doc:
         let mut rotation = if arm.t_pose { arm.joint_style(joint).map_or(0.0, |style| style.rest_rotation) }
             else { pose.joint_rotation(arm, joint) }.to_degrees();
         row(ui, tr!("Joint rotation"), |ui| {
-            if ui.add(egui::DragValue::new(&mut rotation).suffix("°").speed(0.5).max_decimals(2)).named(tr!("Joint rotation angle"))
+            if ui.add(crate::numeric_drag::DragValue::new(&mut rotation).suffix("°").speed(0.5).max_decimals(2)).named(tr!("Joint rotation angle"))
                 .on_hover_text(tr!("Turns every outgoing bone together; in T-pose edits the rest skeleton, otherwise keys the joint's animation channel")).changed() {
                 live(app, tr_noop!("Rotate Joint"), "bone.rotate_joint", json!({"layer":layer_id.0,"joint":joint.0,"angle":rotation}));
             }
         });
-        ui.label(text(Type::Caption, tr!("Drag the circular handle beside the selected joint to rotate. Drag the joint itself to move it. Rotation is keyed on the Bones Timeline.")));
+        ui.label(text(Type::Caption, if arm.t_pose {
+            tr!("Drag a joint to edit its rest position. Alt-drag translates the joint and its descendants; Alt-drag the root to move the entire connected skeleton. Drag the circular handle to rotate the rest branch.")
+        } else {
+            tr!("Drag the circular handle beside the selected joint to rotate. Drag the joint itself to move it. Rotation is keyed on the Bones Timeline.")
+        }));
     }
     let rest = crate::bone_tool::joint_rest(arm, joint);
     if let Some(rest) = rest {
         let (mut x, mut y) = (rest.x, rest.y);
         row(ui, tr!("Joint position"), |ui| {
             let enabled = arm.t_pose && layer.is_layer_rig();
-            let cx = ui.add_enabled(enabled, egui::DragValue::new(&mut x).prefix("X ").suffix(" px").speed(0.5)).named(tr!("Joint X"));
-            let cy = ui.add_enabled(enabled, egui::DragValue::new(&mut y).prefix("Y ").suffix(" px").speed(0.5)).named(tr!("Joint Y"));
+            let cx = ui.add_enabled(enabled, crate::numeric_drag::DragValue::new(&mut x).prefix("X ").suffix(" px").speed(0.5)).named(tr!("Joint X"));
+            let cy = ui.add_enabled(enabled, crate::numeric_drag::DragValue::new(&mut y).prefix("Y ").suffix(" px").speed(0.5)).named(tr!("Joint Y"));
             if (cx.changed() || cy.changed()) && let Some((bone, end)) = crate::bone_tool::joint_handle(arm, joint) {
                 live(app, tr_noop!("Edit Rest Joint"), "bone.set_joint_rest", json!({"bone":bone.0,"end":end,"point":[x,y]}));
             }
@@ -3116,13 +3185,13 @@ fn joint_props(app: &mut App, ui: &mut egui::Ui, layer_id: anicraft_engine::doc:
         });
         let mut radius = pushup.radius;
         row(ui, tr!("Rest size"), |ui| {
-            if ui.add_enabled(arm.t_pose, egui::DragValue::new(&mut radius).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS)).named(tr!("Joint Pushup rest size")).changed() {
+            if ui.add_enabled(arm.t_pose, crate::numeric_drag::DragValue::new(&mut radius).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS)).named(tr!("Joint Pushup rest size")).changed() {
                 live(app, tr_noop!("Joint Pushup Rest Size"), "bone.set_pushup", json!({"joint":joint.0,"layer":layer_id.0,"radius":radius}));
             }
         });
         let mut falloff = pushup.falloff();
         row(ui, tr!("Falloff radius"), |ui| {
-            if ui.add_enabled(arm.t_pose, egui::DragValue::new(&mut falloff).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS)).named(tr!("Joint Pushup falloff radius")).changed() {
+            if ui.add_enabled(arm.t_pose, crate::numeric_drag::DragValue::new(&mut falloff).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS)).named(tr!("Joint Pushup falloff radius")).changed() {
                 live(app, tr_noop!("Joint Pushup Falloff"), "bone.set_pushup", json!({"joint":joint.0,"layer":layer_id.0,"falloff_radius":falloff}));
             }
         });
@@ -3195,6 +3264,11 @@ fn angle_spring_props(app: &mut App, ui: &mut egui::Ui, layer: anicraft_engine::
 fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId) {
     let tl = app.s.timeline();
     let Some((layer, bone)) = tl.layers.iter().find_map(|l| l.bone_data().and_then(|a| a.bone(id)).map(|b| (l.clone(), b.clone()))) else { return };
+    if layer.is_layer_rig() {
+        use anicraft_engine::doc::puppet::{Target,Field};
+        row(ui,"Puppet",|ui|crate::puppet_ui::grouped_menu(app,ui,Target::Bone{layer:layer.id,id},[Field::RigAngle]));
+    }
+    crate::bone_tool::reset_button(app, ui);
     let mut name = if bone.name.is_empty() { format!("Bone_{}",id.0) } else { bone.name.clone() };
     row(ui, tr!("Bone name"), |ui| {
         if ui.text_edit_singleline(&mut name).changed() {
@@ -3204,7 +3278,7 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
     let pose = anicraft_engine::doc::armature::pose_at(&layer, app.s.frame).unwrap_or_default();
     let mut angle = bone.allow(pose.angle(id)).to_degrees();
     row(ui, tr!("Angle"), |ui| {
-        if ui.add_enabled(!layer.bone_data().is_some_and(|a| a.t_pose), egui::DragValue::new(&mut angle).suffix("°").speed(0.5).max_decimals(1)).named(tr!("Bone angle")).on_hover_text(tr!("The joint's turn from where the bone was drawn, measured from the bone it hangs from")).changed() {
+        if ui.add_enabled(!layer.bone_data().is_some_and(|a| a.t_pose), crate::numeric_drag::DragValue::new(&mut angle).suffix("°").speed(0.5).max_decimals(1)).named(tr!("Bone angle")).on_hover_text(tr!("The joint's turn from where the bone was drawn, measured from the bone it hangs from")).changed() {
             live(app, tr_noop!("Pose Bone"), "bone.pose", json!({"bone": id.0, "angle": angle}));
         }
     });
@@ -3215,22 +3289,22 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
         let mut head_inner = bone.head_inner();
         let mut tail_inner = bone.tail_inner();
         row(ui, tr!("Start outer"), |ui| {
-            if ui.add_enabled(t_pose, egui::DragValue::new(&mut head).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS)).named(tr!("Start attraction radius")).changed() {
+            if ui.add_enabled(t_pose, crate::numeric_drag::DragValue::new(&mut head).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS)).named(tr!("Start attraction radius")).changed() {
                 live(app, tr_noop!("Bone Start Attraction"), "bone.set_attraction", json!({"bone":id.0,"head":head}));
             }
         });
         row(ui, tr!("Start inner"), |ui| {
-            if ui.add_enabled(t_pose, egui::DragValue::new(&mut head_inner).suffix(" px").speed(0.5).range(1.0..=head)).named(tr!("Start full-influence radius")).changed() {
+            if ui.add_enabled(t_pose, crate::numeric_drag::DragValue::new(&mut head_inner).suffix(" px").speed(0.5).range(1.0..=head)).named(tr!("Start full-influence radius")).changed() {
                 live(app, tr_noop!("Bone Start Inner Attraction"), "bone.set_attraction", json!({"bone":id.0,"head_inner":head_inner}));
             }
         });
         row(ui, tr!("End outer"), |ui| {
-            if ui.add_enabled(t_pose, egui::DragValue::new(&mut tail).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS)).named(tr!("End attraction radius")).changed() {
+            if ui.add_enabled(t_pose, crate::numeric_drag::DragValue::new(&mut tail).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS)).named(tr!("End attraction radius")).changed() {
                 live(app, tr_noop!("Bone End Attraction"), "bone.set_attraction", json!({"bone":id.0,"tail":tail}));
             }
         });
         row(ui, tr!("End inner"), |ui| {
-            if ui.add_enabled(t_pose, egui::DragValue::new(&mut tail_inner).suffix(" px").speed(0.5).range(1.0..=tail)).named(tr!("End full-influence radius")).changed() {
+            if ui.add_enabled(t_pose, crate::numeric_drag::DragValue::new(&mut tail_inner).suffix(" px").speed(0.5).range(1.0..=tail)).named(tr!("End full-influence radius")).changed() {
                 live(app, tr_noop!("Bone End Inner Attraction"), "bone.set_attraction", json!({"bone":id.0,"tail_inner":tail_inner}));
             }
         });
@@ -3248,7 +3322,7 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
         if crate::theme::checkbox(ui, &mut constrain, tr!("Constrain rotation")).on_hover_text(tr!("Limit how far the joint turns, in every pose")).changed() {
             if constrain {
                 // Capturing the present pose must not clamp it to the old ±90° default.
-                let current = pose.angle(id).to_degrees().clamp(-360.0, 360.0);
+                let current = pose.angle(id).to_degrees();
                 app.run("bone.set_limits", json!({"bone":id.0,"constrain":true,"min":(-90.0_f32).min(current),"max":90.0_f32.max(current)}));
             } else {
                 app.run("bone.set_limits", json!({"bone":id.0,"constrain":false}));
@@ -3259,7 +3333,7 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
         let (mut min, mut max) = (l.min.to_degrees(), l.max.to_degrees());
         let mut changed_limits = false;
         row(ui, tr!("Limits"), |ui| {
-            let a = ui.add(egui::DragValue::new(&mut min).prefix("min ").suffix("°").speed(0.5).range(-360.0..=max).max_decimals(1)).named(tr!("Joint minimum angle"));
+            let a = ui.add(crate::numeric_drag::DragValue::new(&mut min).prefix("min ").suffix("°").speed(0.5).range(f32::MIN..=max).max_decimals(1)).named(tr!("Joint minimum angle"));
             changed_limits |= a.changed();
             a.context_menu(|ui| {
                 if ui.button(tr!("Use current angle as minimum")).clicked() {
@@ -3269,7 +3343,7 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
                     ui.close();
                 }
             });
-            let b = ui.add(egui::DragValue::new(&mut max).prefix("max ").suffix("°").speed(0.5).range(min..=360.0).max_decimals(1)).named(tr!("Joint maximum angle"));
+            let b = ui.add(crate::numeric_drag::DragValue::new(&mut max).prefix("max ").suffix("°").speed(0.5).range(min..=f32::MAX).max_decimals(1)).named(tr!("Joint maximum angle"));
             changed_limits |= b.changed();
             b.context_menu(|ui| {
                 if ui.button(tr!("Use current angle as maximum")).clicked() {
@@ -3306,7 +3380,7 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
         if let Some(l) = limits {
             let mut v = now;
             row(ui, if axis == "x" { tr!("Slide X") } else { tr!("Slide Y") }, |ui| {
-                let r = ui.add(egui::DragValue::new(&mut v).suffix(" px").speed(0.5).range(l.min..=l.max).max_decimals(1)).named(if axis == "x" { tr!("Joint slide X") } else { tr!("Joint slide Y") });
+                let r = ui.add(crate::numeric_drag::DragValue::new(&mut v).suffix(" px").speed(0.5).range(l.min..=l.max).max_decimals(1)).named(if axis == "x" { tr!("Joint slide X") } else { tr!("Joint slide Y") });
                 if r.on_hover_text(tr!("How far the joint has slid at the playhead, from where it was drawn")).changed() {
                     live(app, tr_noop!("Pose Bone"), "bone.pose", json!({"bone": id.0, if axis == "x" { "slide_x" } else { "slide_y" }: v}));
                 }
@@ -3314,8 +3388,8 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
             if l != free {
                 row(ui, if axis == "x" { tr!("Limits X") } else { tr!("Limits Y") }, |ui| {
                     let (mut min, mut max) = (l.min, l.max);
-                    let a = ui.add(egui::DragValue::new(&mut min).prefix("min ").suffix(" px").speed(0.5).range(-anicraft_engine::doc::armature::MAX_SLIDE..=max).max_decimals(0)).named(if axis == "x" { tr!("Joint X translation minimum") } else { tr!("Joint Y translation minimum") });
-                    let b = ui.add(egui::DragValue::new(&mut max).prefix("max ").suffix(" px").speed(0.5).range(min..=anicraft_engine::doc::armature::MAX_SLIDE).max_decimals(0)).named(if axis == "x" { tr!("Joint X translation maximum") } else { tr!("Joint Y translation maximum") });
+                    let a = ui.add(crate::numeric_drag::DragValue::new(&mut min).prefix("min ").suffix(" px").speed(0.5).range(-anicraft_engine::doc::armature::MAX_SLIDE..=max).max_decimals(0)).named(if axis == "x" { tr!("Joint X translation minimum") } else { tr!("Joint Y translation minimum") });
+                    let b = ui.add(crate::numeric_drag::DragValue::new(&mut max).prefix("max ").suffix(" px").speed(0.5).range(min..=anicraft_engine::doc::armature::MAX_SLIDE).max_decimals(0)).named(if axis == "x" { tr!("Joint X translation maximum") } else { tr!("Joint Y translation maximum") });
                     if a.changed() || b.changed() {
                         live(app, tr_noop!("Joint Translation"), "bone.set_translation", json!({"bone": id.0, "axis": axis, "min": min, "max": max}));
                     }
@@ -3334,14 +3408,14 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
     });
     let mut pushup_radius = bone.pushup.radius;
     row(ui, tr!("Pushup radius"), |ui| {
-        if ui.add(egui::DragValue::new(&mut pushup_radius).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS).max_decimals(1))
+        if ui.add(crate::numeric_drag::DragValue::new(&mut pushup_radius).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS).max_decimals(1))
             .named(tr!("Pushup circle radius")).on_hover_text(tr!("Radius of the solid Pushup circle at this joint; independent of how far its deformation fades")).changed() {
             live(app, tr_noop!("Pushup Circle Radius"), "bone.set_pushup", json!({"bone": id.0, "radius": pushup_radius}));
         }
     });
     let mut falloff = bone.pushup.falloff();
     row(ui, tr!("Pushup falloff"), |ui| {
-        if ui.add(egui::DragValue::new(&mut falloff).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS).max_decimals(1))
+        if ui.add(crate::numeric_drag::DragValue::new(&mut falloff).suffix(" px").speed(0.5).range(1.0..=anicraft_engine::doc::armature::MAX_PUSHUP_RADIUS).max_decimals(1))
             .named(tr!("Pushup falloff radius")).on_hover_text(tr!("Radius from the joint where Pushup influence fades to zero. Drag the square on the dashed circle on the stage to resize it")).changed() {
             live(app, tr_noop!("Pushup Falloff Radius"), "bone.set_pushup", json!({"bone": id.0, "falloff_radius": falloff}));
         }
@@ -3351,13 +3425,13 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
     let sp = bone.spring.unwrap_or(anicraft_engine::doc::armature::Spring { strength: 0.0, damping: 0.0 });
     let (mut strength, mut damping) = (sp.strength * 100.0, sp.damping * 100.0);
     row(ui, tr!("Spring"), |ui| {
-        let r = ui.add(egui::DragValue::new(&mut strength).speed(0.5).range(0.0..=100.0).max_decimals(0)).named(tr!("Spring strength"));
+        let r = ui.add(crate::numeric_drag::DragValue::new(&mut strength).speed(0.5).range(0.0..=100.0).max_decimals(0)).named(tr!("Spring strength"));
         if r.on_hover_text(tr!("How stiff the bone's spring is, 0 to 100: 0 is no spring; a stiffer spring swings faster and lags less")).changed() {
             live(app, tr_noop!("Bone Spring"), "bone.set_spring", json!({"bone": id.0, "strength": strength}));
         }
     });
     row(ui, tr!("Damping"), |ui| {
-        let r = ui.add(egui::DragValue::new(&mut damping).speed(0.5).range(0.0..=100.0).max_decimals(0)).named(tr!("Spring damping"));
+        let r = ui.add(crate::numeric_drag::DragValue::new(&mut damping).speed(0.5).range(0.0..=100.0).max_decimals(0)).named(tr!("Spring damping"));
         if r.on_hover_text(tr!("How quickly the spring's swing dies down, 0 to 100: 0 swings on, 100 absorbs it all")).changed() {
             live(app, tr_noop!("Bone Spring"), "bone.set_spring", json!({"bone": id.0, "damping": damping}));
         }
@@ -3415,13 +3489,13 @@ fn bind_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
                 }
             });
             row(ui, tr!("Size"), |ui| {
-                let r = ui.add(egui::DragValue::new(&mut o.radius).suffix(" px").speed(0.25).range(RADIUS_MIN..=RADIUS_MAX).max_decimals(1)).named(tr!("Weight brush size"));
+                let r = ui.add(crate::numeric_drag::DragValue::new(&mut o.radius).suffix(" px").speed(0.25).range(RADIUS_MIN..=RADIUS_MAX).max_decimals(1)).named(tr!("Weight brush size"));
                 if !keys.is_empty() {
                     r.on_hover_text(tr!("The brush's radius on the stage ({keys})", keys = keys));
                 }
             });
             row(ui, tr!("Strength"), |ui| {
-                ui.add(egui::DragValue::new(&mut o.strength).speed(0.5).range(1.0..=100.0).max_decimals(0)).named(tr!("Weight brush strength")).on_hover_text(tr!("How much one dab changes the weights at the brush's centre, 1 to 100; it fades to nothing at the rim"));
+                ui.add(crate::numeric_drag::DragValue::new(&mut o.strength).speed(0.5).range(1.0..=100.0).max_decimals(0)).named(tr!("Weight brush strength")).on_hover_text(tr!("How much one dab changes the weights at the brush's centre, 1 to 100; it fades to nothing at the rim"));
             });
         }
     }
@@ -3431,7 +3505,7 @@ fn bind_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
     let point = app.bind.point.unwrap_or(0).min(total - 1);
     let mut shown = point + 1;
     row(ui, tr!("Point"), |ui| {
-        let r = ui.add(egui::DragValue::new(&mut shown).speed(0.1).range(1..=total)).named(tr!("Focused point")).on_hover_text(tr!("The point whose weights show below (ringed on the stage). Click one with the Bind tool, or type its number"));
+        let r = ui.add(crate::numeric_drag::DragValue::new(&mut shown).speed(0.1).range(1..=total)).named(tr!("Focused point")).on_hover_text(tr!("The point whose weights show below (ringed on the stage). Click one with the Bind tool, or type its number"));
         if r.changed() {
             app.bind.point = Some(shown.saturating_sub(1).min(total - 1));
         }
@@ -3440,7 +3514,7 @@ fn bind_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
     let binding = arm.and_then(|a| a.skin_of(id)).and_then(|k| k.points.get(point)).cloned().unwrap_or_default();
     let mut w = binding.weight(id) * 100.0;
     row(ui, tr!("Weight"), |ui| {
-        let r = ui.add(egui::DragValue::new(&mut w).suffix(" %").speed(0.5).range(0.0..=100.0).max_decimals(1)).named(tr!("Bone weight at the point"));
+        let r = ui.add(crate::numeric_drag::DragValue::new(&mut w).suffix(" %").speed(0.5).range(0.0..=100.0).max_decimals(1)).named(tr!("Bone weight at the point"));
         if r.on_hover_text(tr!("How much this bone moves the point, 0 to 100 %; the point's other bones share the rest")).changed() {
             app.bind.point = Some(point);
             live(app, tr_noop!("Set Point Weight"), "bone.set_weight", json!({"bone": id.0, "points": [point], "weight": w}));
@@ -3459,14 +3533,14 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
         let st = app.s.doc.stage;
         let (mut w, mut h, mut fps) = (st.width, st.height, st.fps);
         row(ui, tr!("Size"), |ui| {
-            let a = ui.add(egui::DragValue::new(&mut w).suffix(" px").range(1..=8192)).named(tr!("Stage width"));
-            let b = ui.add(egui::DragValue::new(&mut h).suffix(" px").range(1..=8192)).named(tr!("Stage height"));
+            let a = ui.add(crate::numeric_drag::DragValue::new(&mut w).suffix(" px").range(1..=8192)).named(tr!("Stage width"));
+            let b = ui.add(crate::numeric_drag::DragValue::new(&mut h).suffix(" px").range(1..=8192)).named(tr!("Stage height"));
             if a.changed() || b.changed() {
                 live(app, tr_noop!("Stage size"), "doc.set_stage", json!({"width": w, "height": h}));
             }
         });
         row(ui, tr!("Frame rate"), |ui| {
-            if ui.add(egui::DragValue::new(&mut fps).suffix(" fps").speed(0.1).range(1.0..=120.0).max_decimals(2)).named(tr!("Frame rate")).changed() {
+            if ui.add(crate::numeric_drag::DragValue::new(&mut fps).suffix(" fps").speed(0.1).range(1.0..=120.0).max_decimals(2)).named(tr!("Frame rate")).changed() {
                 live(app, tr_noop!("Frame rate"), "doc.set_stage", json!({"fps": fps}));
             }
         });
@@ -3575,8 +3649,8 @@ fn frame_props(app: &mut App, ui: &mut egui::Ui, layer: &anicraft_engine::doc::L
                         let (mut x, mut y) = (a.x, a.y);
                         row(ui, tr!("Path start"), |ui| {
                             let hint = tr!("Where the motion starts. Changing it moves the whole path, and the object with it; the timing stays.");
-                            let rx = ui.add(egui::DragValue::new(&mut x).prefix("X ").speed(1.0).max_decimals(1)).named(tr!("Motion path start X")).on_hover_text(hint);
-                            let ry = ui.add(egui::DragValue::new(&mut y).prefix("Y ").speed(1.0).max_decimals(1)).named(tr!("Motion path start Y")).on_hover_text(hint);
+                            let rx = ui.add(crate::numeric_drag::DragValue::new(&mut x).prefix("X ").speed(1.0).max_decimals(1)).named(tr!("Motion path start X")).on_hover_text(hint);
+                            let ry = ui.add(crate::numeric_drag::DragValue::new(&mut y).prefix("Y ").speed(1.0).max_decimals(1)).named(tr!("Motion path start Y")).on_hover_text(hint);
                             if rx.changed() || ry.changed() {
                                 live(app, tr_noop!("Move Motion Path"), "motion.move_path", json!({"dx": x - a.x, "dy": y - a.y}));
                             }
@@ -3711,7 +3785,7 @@ fn volume_row(app: &mut App, ui: &mut egui::Ui, layer: &anicraft_engine::doc::La
     let (mut pct, mut muted) = (f64::from(layer.volume) * 100.0, layer.muted);
     let id = layer.id.0;
     row_prose(ui, tr!("Volume"), |ui| {
-        let r = with_type(ui, Type::Data, |ui| ui.add_enabled(!muted, egui::DragValue::new(&mut pct).range(0.0..=100.0).speed(0.5).max_decimals(0).suffix(" %")));
+        let r = with_type(ui, Type::Data, |ui| ui.add_enabled(!muted, crate::numeric_drag::DragValue::new(&mut pct).range(0.0..=100.0).speed(0.5).max_decimals(0).suffix(" %")));
         if r.named(tr!("Layer volume")).on_hover_text(tr!("The volume of this layer's sounds, and of the sounds in the symbols on it")).changed() {
             live(app, tr_noop!("Layer Volume"), "layer.set_volume", json!({"layer": id, "volume": (pct / 100.0).clamp(0.0, 1.0)}));
         }
@@ -3772,7 +3846,7 @@ fn sound_rows(app: &mut App, ui: &mut egui::Ui, current: Option<anicraft_engine:
         .set_name(tr!("Repeat or loop"));
         if !f.looping {
             let mut n = f.repeat;
-            let r = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut n).range(1..=anicraft_engine::doc::sound::MAX_REPEAT).suffix(" ×")));
+            let r = with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut n).range(1..=anicraft_engine::doc::sound::MAX_REPEAT).suffix(" ×")));
             if r.named(tr!("Times it plays")).on_hover_text(tr!("Times it plays in a row")).changed() {
                 live(app, tr_noop!("Sound repeat"), "sound.set", json!({"repeat": n}));
             }
@@ -3883,7 +3957,7 @@ fn tool_props(app: &mut App, ui: &mut egui::Ui) {
                 crate::theme::checkbox(ui, &mut st.use_stroke, "").named(tr!("Stroke")).on_hover_text(tr!("Stroke on/off"));
             }
             if !brush_line {
-                ui.add(egui::DragValue::new(&mut st.stroke_width).suffix(" px").speed(0.1).range(0.0..=100.0).max_decimals(1)).set_name(tr!("Stroke width"));
+                ui.add(crate::numeric_drag::DragValue::new(&mut st.stroke_width).suffix(" px").speed(0.1).range(0.0..=100.0).max_decimals(1)).set_name(tr!("Stroke width"));
             }
         });
     }
@@ -3918,7 +3992,7 @@ fn tool_props(app: &mut App, ui: &mut egui::Ui) {
     app.s.style = st;
     match app.tool {
         Tool::Rect => row(ui, tr!("Corners"), |ui| {
-            ui.add(egui::DragValue::new(&mut app.rect_radius).suffix(" px").range(0.0..=500.0)).set_name(tr!("Corner radius"));
+            ui.add(crate::numeric_drag::DragValue::new(&mut app.rect_radius).suffix(" px").range(0.0..=500.0)).set_name(tr!("Corner radius"));
         }),
         Tool::Star => polystar_props(app, ui),
         Tool::PaintBucket => row_prose(ui, tr!("Gap size"), |ui| {
@@ -3951,11 +4025,11 @@ fn polystar_props(app: &mut App, ui: &mut egui::Ui) {
         ui.selectable_value(&mut o.star, true, tr!("Star")).on_hover_text(tr!("Draws a star."));
     });
     row(ui, if o.star { tr!("Points") } else { tr!("Sides") }, |ui| {
-        ui.add(egui::DragValue::new(&mut o.sides).range(3..=32)).set_name(if o.star { tr!("Number of points") } else { tr!("Number of sides") });
+        ui.add(crate::numeric_drag::DragValue::new(&mut o.sides).range(3..=32)).set_name(if o.star { tr!("Number of points") } else { tr!("Number of sides") });
     });
     if o.star {
         row(ui, tr!("Point size"), |ui| {
-            ui.add(egui::DragValue::new(&mut o.point_size).range(0.0..=1.0).speed(0.01).fixed_decimals(2))
+            ui.add(crate::numeric_drag::DragValue::new(&mut o.point_size).range(0.0..=1.0).speed(0.01).fixed_decimals(2))
                 .on_hover_text(tr!("How deep the points are: near 0 they are thin spikes, at 1 the star is the polygon through its tips."))
                 .set_name(tr!("Star point size"));
         });
@@ -3974,7 +4048,7 @@ fn eraser_props(app: &mut App, ui: &mut egui::Ui) {
     });
     ui.add_enabled_ui(!o.faucet, |ui| {
         row(ui, tr!("Size"), |ui| {
-            let r = ui.add(egui::DragValue::new(&mut o.size).suffix(" px").speed(0.25).range(SIZE_MIN..=SIZE_MAX).max_decimals(1)).named(tr!("Eraser size"));
+            let r = ui.add(crate::numeric_drag::DragValue::new(&mut o.size).suffix(" px").speed(0.25).range(SIZE_MIN..=SIZE_MAX).max_decimals(1)).named(tr!("Eraser size"));
             if !keys.is_empty() {
                 r.on_hover_text(tr!("Eraser size ({keys})", keys = keys));
             }
@@ -4013,14 +4087,14 @@ fn brush_props(app: &mut App, ui: &mut egui::Ui) {
     let keys = [app.keymap.primary("view.brush_smaller"), app.keymap.primary("view.brush_larger")].into_iter().flatten().map(crate::platform::shortcut_label).collect::<Vec<_>>().join(" / ");
     let b = crate::brushtool::options_mut(app);
     row(ui, tr!("Size"), |ui| {
-        let r = ui.add(egui::DragValue::new(&mut b.size).suffix(" px").speed(0.25).range(SIZE_MIN..=SIZE_MAX).max_decimals(1)).named(tr!("Brush size"));
+        let r = ui.add(crate::numeric_drag::DragValue::new(&mut b.size).suffix(" px").speed(0.25).range(SIZE_MIN..=SIZE_MAX).max_decimals(1)).named(tr!("Brush size"));
         if !keys.is_empty() {
             r.on_hover_text(tr!("Brush size ({keys})", keys = keys));
         }
     });
     if paint_brush {
         row(ui, tr!("Smoothing"), |ui| {
-            ui.add(egui::DragValue::new(&mut b.smoothing).speed(0.5).range(0.0..=100.0).max_decimals(0)).named(tr!("Brush smoothing")).on_hover_text(tr!("How much the stroke is smoothed: 0 follows the hand closely"));
+            ui.add(crate::numeric_drag::DragValue::new(&mut b.smoothing).speed(0.5).range(0.0..=100.0).max_decimals(0)).named(tr!("Brush smoothing")).on_hover_text(tr!("How much the stroke is smoothed: 0 follows the hand closely"));
         });
         return;
     }
@@ -4030,13 +4104,13 @@ fn brush_props(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     row(ui, tr!("Angle"), |ui| {
-        ui.add(egui::DragValue::new(&mut b.angle).suffix("°").speed(1.0).range(0.0..=180.0).max_decimals(0)).named(tr!("Brush angle")).on_hover_text(tr!("Turns a flattened tip (clockwise)"));
+        ui.add(crate::numeric_drag::DragValue::new(&mut b.angle).suffix("°").speed(1.0).range(0.0..=180.0).max_decimals(0)).named(tr!("Brush angle")).on_hover_text(tr!("Turns a flattened tip (clockwise)"));
     });
     row(ui, tr!("Roundness"), |ui| {
-        ui.add(egui::DragValue::new(&mut b.roundness).suffix(" %").speed(0.5).range(5.0..=100.0).max_decimals(0)).named(tr!("Brush roundness")).on_hover_text(tr!("100 %: as wide as it is tall. Less flattens the tip, for calligraphic strokes"));
+        ui.add(crate::numeric_drag::DragValue::new(&mut b.roundness).suffix(" %").speed(0.5).range(5.0..=100.0).max_decimals(0)).named(tr!("Brush roundness")).on_hover_text(tr!("100 %: as wide as it is tall. Less flattens the tip, for calligraphic strokes"));
     });
     row(ui, tr!("Smoothing"), |ui| {
-        ui.add(egui::DragValue::new(&mut b.smoothing).speed(0.5).range(0.0..=100.0).max_decimals(0)).named(tr!("Brush smoothing")).on_hover_text(tr!("How much the stroke is smoothed: 0 follows the hand closely"));
+        ui.add(crate::numeric_drag::DragValue::new(&mut b.smoothing).speed(0.5).range(0.0..=100.0).max_decimals(0)).named(tr!("Brush smoothing")).on_hover_text(tr!("How much the stroke is smoothed: 0 follows the hand closely"));
     });
     row_prose(ui, tr!("Mode"), |ui| {
         egui::ComboBox::from_id_salt("brush_mode").width(crate::theme::fit(ui, 170.0)).selected_text(crate::i18n::t(b.mode.label())).show_ui(ui, |ui| {
@@ -4181,7 +4255,7 @@ fn line_style_rows(ui: &mut egui::Ui, which: ProfileRow, st: &anicraft_engine::d
                 let mut changed = false;
                 for (i, name, hint) in [(0usize, tr!("Dash length"), tr!("Length of each dash")), (1, tr!("Gap length"), tr!("Length of each gap"))] {
                     if let Some(x) = v.get_mut(i) {
-                        let r = ui.add(egui::DragValue::new(x).suffix(" px").speed(0.1).range(0.0..=1000.0).max_decimals(1)).named(name);
+                        let r = ui.add(crate::numeric_drag::DragValue::new(x).suffix(" px").speed(0.1).range(0.0..=1000.0).max_decimals(1)).named(name);
                         changed |= r.on_hover_text(hint).changed();
                     }
                 }
@@ -4197,7 +4271,7 @@ fn line_style_rows(ui: &mut egui::Ui, which: ProfileRow, st: &anicraft_engine::d
         Some(Dash::Dotted { spacing }) => {
             let mut sp = *spacing;
             row(ui, tr!("Spacing"), |ui| {
-                let r = ui.add(egui::DragValue::new(&mut sp).suffix(" px").speed(0.1).range(0.0..=1000.0).max_decimals(1)).named(tr!("Dot spacing"));
+                let r = ui.add(crate::numeric_drag::DragValue::new(&mut sp).suffix(" px").speed(0.1).range(0.0..=1000.0).max_decimals(1)).named(tr!("Dot spacing"));
                 if r.on_hover_text(tr!("Space between the dots")).changed() {
                     edit = Some(LineEdit { label: tr_noop!("Dot spacing"), params: json!({"dot_spacing": sp}), drag: true });
                 }
@@ -4235,7 +4309,7 @@ fn line_style_rows(ui: &mut egui::Ui, which: ProfileRow, st: &anicraft_engine::d
     if st.join == Join::Miter {
         let mut m = st.miter_limit;
         row(ui, tr!("Miter"), |ui| {
-            let r = ui.add(egui::DragValue::new(&mut m).speed(0.05).range(1.0..=100.0).max_decimals(1)).named(tr!("Miter limit"));
+            let r = ui.add(crate::numeric_drag::DragValue::new(&mut m).speed(0.05).range(1.0..=100.0).max_decimals(1)).named(tr!("Miter limit"));
             if r.on_hover_text(tr!("Corners sharper than this are bevelled: how far a point may reach, in stroke widths")).changed() {
                 edit = Some(LineEdit { label: tr_noop!("Miter limit"), params: json!({"miter": m}), drag: true });
             }

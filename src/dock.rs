@@ -32,13 +32,14 @@ pub enum Panel {
     Output,
     Swatches,
     PythonConsole,
+    PuppetUiEditor,
     /// The tools (ADR 0087): a slim bar on a side of the editor, or a panel like the others.
     Tools,
 }
 
 impl Panel {
     /// In the Window menu's order.
-    pub const ALL: [Panel; 16] = [Panel::Hydra, Panel::Actions, Panel::Align, Panel::Colour, Panel::History, Panel::LayerDepth, Panel::Library, Panel::MotionEditor, Panel::SequenceEditor, Panel::MovieExplorer, Panel::Output, Panel::Properties, Panel::Swatches, Panel::Timeline,Panel::PythonConsole, Panel::Tools];
+    pub const ALL: [Panel; 17] = [Panel::Hydra, Panel::Actions, Panel::Align, Panel::Colour, Panel::History, Panel::LayerDepth, Panel::Library, Panel::MotionEditor, Panel::SequenceEditor, Panel::MovieExplorer, Panel::Output, Panel::Properties, Panel::Swatches, Panel::Timeline,Panel::PythonConsole, Panel::PuppetUiEditor, Panel::Tools];
 
 
     /// Its machine name, in the preferences (English, never translated).
@@ -59,6 +60,7 @@ impl Panel {
             Panel::Output => "output",
             Panel::Swatches => "swatches",
             Panel::PythonConsole => "python_console",
+            Panel::PuppetUiEditor => "puppet_ui_editor",
             Panel::Tools => "tools",
         }
     }
@@ -79,6 +81,7 @@ impl Panel {
             Panel::MotionEditor => "view.panel.motion_editor",
             Panel::SequenceEditor => "view.panel.sequence_editor",
             Panel::PythonConsole => "view.panel.python_console",
+            Panel::PuppetUiEditor => "view.panel.puppet_ui_editor",
             Panel::Actions => "view.actions",
             Panel::Output => "view.panel.output",
             Panel::Swatches => "view.panel.swatches",
@@ -112,6 +115,7 @@ impl Panel {
             Panel::Output => tr_noop!("Output"),
             Panel::Swatches => tr_noop!("Swatches"),
             Panel::PythonConsole => tr_noop!("Python Console"),
+            Panel::PuppetUiEditor => tr_noop!("Puppet UI Editor"),
             Panel::Tools => tr_noop!("Tools"),
         }
     }
@@ -121,6 +125,7 @@ impl Panel {
         match self {
             Panel::Timeline | Panel::MotionEditor | Panel::SequenceEditor => [900.0, 320.0],
             Panel::PythonConsole => [1000.0, 540.0],
+            Panel::PuppetUiEditor => [1000.0, 540.0],
             Panel::Hydra => [500.0, 700.0],
             Panel::Actions => [460.0, 520.0],
             Panel::Output => [520.0, 300.0],
@@ -734,7 +739,7 @@ fn default_home(p: Panel) -> Home {
         Panel::Swatches => (Side::Right, Some(Panel::Colour)),
         Panel::Library | Panel::MovieExplorer => (Side::Right, Some(Panel::Library)),
         Panel::History => (Side::Right, None),
-        Panel::Timeline | Panel::MotionEditor | Panel::SequenceEditor | Panel::Output | Panel::PythonConsole => (Side::Bottom, Some(Panel::Timeline)),
+        Panel::Timeline | Panel::MotionEditor | Panel::SequenceEditor | Panel::Output | Panel::PythonConsole | Panel::PuppetUiEditor => (Side::Bottom, Some(Panel::Timeline)),
         Panel::Actions => (Side::Right, None),
         // Layer Depth opens as a tab beside the Library, under Properties, where it has the
         // width for its tracks.

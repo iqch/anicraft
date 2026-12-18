@@ -108,8 +108,8 @@ pub(crate) fn finish_edit(s: &mut Session, e: MotionEdit) {
             continue;
         }
         let mut d = now_dec.get(p) - was_dec.get(p);
-        if p == Property::Rotation {
-            // The turn the edit made, the short way round.
+        if p == Property::Rotation && !matches!(&after.kind, anicraft_doc::ElementKind::Symbol { .. }) {
+            // Legacy matrix-only edits carry no explicit turn count.
             d = (d + 180.0).rem_euclid(360.0) - 180.0;
         }
         if !d.is_finite() || d.abs() <= 1e-4 {
@@ -150,6 +150,11 @@ pub(crate) fn finish_edit(s: &mut Session, e: MotionEdit) {
         (true, false) => new_base.transform(),
         (false, _) => e.base.transform,
     };
+    if let anicraft_doc::ElementKind::Symbol { playback, .. } = &mut base.kind {
+        playback.rotation_degrees = if base_xf && new_base.get(Property::Rotation) != base_props.get(Property::Rotation) {
+            Some(new_base.get(Property::Rotation))
+        } else { e.base.authored_rotation() };
+    }
     base.color = match (base_color, e.offset == 0 && !tracks_color) {
         (true, true) => base.color,
         // The edit's style, from the new values (ADR 0056).

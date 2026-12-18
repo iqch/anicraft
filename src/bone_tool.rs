@@ -470,14 +470,17 @@ fn joint_rotation_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag>
     Some(Drag::JointRotate { layer, joint, pivot: pos2(center.x, center.y), last: pos2(start.x, start.y) })
 }
 
-fn tpose_joint_drag(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
+pub fn tpose_joint_drag(app: &mut App, xf: Xf, press: Pos2, subtree: bool) -> Option<Drag> {
     let (layer, joint) = hit_joint(app, xf, press)?;
     let rig = app.s.timeline().layer(layer)?.bone_data()?;
     if !app.s.timeline().layer(layer)?.is_layer_rig() || !rig.t_pose { return None; }
     let (bone, end) = joint_handle(rig, joint)?;
+    let rest = joint_rest(rig, joint)?;
+    let pressed = xf.to_stage(press);
+    let offset = egui::vec2(rest.x - pressed.x, rest.y - pressed.y);
     select_joint(app, layer, joint);
-    app.s.begin_gesture(tr_noop!("Edit Rest Joint"));
-    Some(Drag::BoneRestJoint { bone, end })
+    app.s.begin_gesture(if subtree { tr_noop!("Move Rest Branch") } else { tr_noop!("Edit Rest Joint") });
+    Some(Drag::BoneRestJoint { bone, end, subtree, offset })
 }
 
 fn legacy_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Drag {
@@ -514,7 +517,7 @@ fn legacy_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Drag {
     Drag::None
 }
 
-pub fn drag_start(app: &mut App, xf: Xf, press: Pos2) -> Drag {
+pub fn drag_start(app: &mut App, xf: Xf, press: Pos2, subtree: bool) -> Drag {
     if !modern_active(app) { return legacy_drag_start(app, xf, press); }
     // Draft handles take priority over the underlying completed rig. Moving a
     // draft joint must never rewrite the rest bind of an existing joint.
@@ -525,11 +528,12 @@ pub fn drag_start(app: &mut App, xf: Xf, press: Pos2) -> Drag {
         }
         return Drag::None;
     }
+    if subtree && let Some(d) = tpose_joint_drag(app, xf, press, true) { return d; }
     if let Some(d) = joint_rotation_drag_start(app, xf, press) { return d; }
     if let Some(d) = attraction_drag_start(app, xf, press) { return d; }
     if let Some(d) = pushup_radius_drag_start(app, xf, press) { return d; }
     if let Some(d) = falloff_drag_start(app, xf, press) { return d; }
-    if let Some(d) = tpose_joint_drag(app, xf, press) { return d; }
+    if let Some(d) = tpose_joint_drag(app, xf, press, false) { return d; }
     Drag::None
 }
 
@@ -737,7 +741,7 @@ pub fn select_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
     if let Some(d) = attraction_drag_start(app, xf, press) { return Some(d); }
     if let Some(d) = pushup_radius_drag_start(app, xf, press) { return Some(d); }
     if let Some(d) = falloff_drag_start(app, xf, press) { return Some(d); }
-    if let Some(d) = tpose_joint_drag(app, xf, press) { return Some(d); }
+    if let Some(d) = tpose_joint_drag(app, xf, press, false) { return Some(d); }
     if let Some((layer, joint)) = hit_joint(app, xf, press) {
         let rig = app.s.timeline().layer(layer).and_then(|l| l.bone_data())?;
         let modern = rig.is_layer_rig() && !rig.t_pose;
@@ -860,8 +864,8 @@ pub fn drag_to(app: &mut App, drag: &mut Drag, c: Pos2) {
         }
         Drag::Bone { cur, .. } | Drag::NativeBone { cur, .. } => *cur = c,
         Drag::BoneDraftJoint { index } => draft_move(app, *index, Vec2::new(c.x, c.y)),
-        Drag::BoneRestJoint { bone, end } => {
-            app.run("bone.set_joint_rest", json!({"bone":bone.0,"end":*end,"point":[c.x,c.y]}));
+        Drag::BoneRestJoint { bone, end, subtree, offset } => {
+            app.run("bone.set_joint_rest", json!({"bone":bone.0,"end":*end,"subtree":*subtree,"point":[c.x + offset.x,c.y + offset.y]}));
         },
         Drag::PushupFalloff { bone } => {
             if let Some((layer, joint)) = app.joint_sel {
@@ -1050,6 +1054,93 @@ pub fn upkeep(app: &mut App) {
     }
 }
 
+/// Exact authored key vs the preceding authored key (or neutral rest for the
+/// first key). Do not compare evaluated world positions: that would mark every
+/// descendant of a moved root and every transient spring/IK correction.
+fn key_changes(layer: &Layer, frame: u32) -> (std::collections::HashSet<BoneId>, std::collections::HashSet<ElementId>) {
+    let mut bones = std::collections::HashSet::new();
+    let mut joints = std::collections::HashSet::new();
+    let Some(arm) = layer.bone_data().filter(|a| !a.t_pose) else { return (bones, joints); };
+    let Some(index) = layer.keyframe_starting_at(frame) else { return (bones, joints); };
+    let neutral = armature::Pose::default();
+    let now = &layer.keyframes[index].pose;
+    let previous = index.checked_sub(1).map_or(&neutral, |i| &layer.keyframes[i].pose);
+    let changed = |a: f32, b: f32| (a-b).abs() > 1e-5;
+    for bone in &arm.bones {
+        let bend = changed(now.angle(bone.id), previous.angle(bone.id));
+        let slide = now.slide(bone.id).distance(previous.slide(bone.id)) > 1e-5;
+        let (a,n,s) = now.pushup(bone.id);
+        let (pa,pn,ps) = previous.pushup(bone.id);
+        let push = changed(a,pa) || changed(n,pn) || changed(s,ps);
+        if bend || (!bone.layer_joint && (slide || push)) { bones.insert(bone.id); }
+        if bend { joints.insert(bone.child); }
+        if slide || push { joints.insert(bone.parent); }
+        if bone.layer_joint {
+            for joint in [bone.parent,bone.child] {
+                if changed(now.joint_rotation(arm,joint), previous.joint_rotation(arm,joint)) { joints.insert(joint); }
+            }
+        }
+    }
+    (bones,joints)
+}
+
+/// A changed controller key is an authored joint edit even when the Bones
+/// row itself has no key at this frame. Only compare local keyed transforms.
+fn changed_effector_keys(app: &App) -> std::collections::HashSet<ElementId> {
+    let mut changed = std::collections::HashSet::new();
+    let tl = app.s.timeline();
+    let clips: std::collections::HashSet<_> = tl.layers.iter().filter_map(|l| l.bone_data().filter(|a| !a.t_pose))
+        .flat_map(|arm| arm.joint_effectors.iter().map(|item| item.clip)).collect();
+    if clips.is_empty() { return changed; }
+    for layer in &tl.layers {
+        let Some(i) = layer.keyframe_starting_at(app.s.frame) else { continue; };
+        let Some(prev) = i.checked_sub(1).and_then(|j| layer.keyframes.get(j)) else { continue; };
+        for item in layer.keyframes[i].elements.iter().filter(|e| clips.contains(&e.id)) {
+            if prev.elements.iter().find(|e| e.id == item.id).is_some_and(|old| {
+                old.transform.m.iter().zip(item.transform.m.iter()).any(|(a,b)| (a-b).abs() > 1e-5)
+            }) { changed.insert(item.id); }
+        }
+    }
+    changed
+}
+
+/// One common action for Properties and the Stage context menu. Only an
+/// actual key is editable; never silently rewrite the preceding held key.
+fn reset_target(app: &App) -> Option<(serde_json::Value, bool)> {
+    if app.s.puppet_child_target().is_some() { return None; }
+    let tl = app.s.timeline();
+    let ready = |layer: &Layer| !layer.locked && !tl.locked_by_folder(layer.id)
+        && layer.keyframe_starting_at(app.s.frame).is_some();
+    if let Some((lid,joint)) = app.joint_sel {
+        let layer = tl.layer(lid)?;
+        let arm = layer.bone_data().filter(|a| a.is_layer_rig() && a.contains(joint))?;
+        return Some((json!({"layer":lid.0,"joint":joint.0}), ready(layer) && !arm.t_pose));
+    }
+    if let Some(id) = app.bone_sel {
+        let layer = tl.layers.iter().find(|l| l.bone_data().is_some_and(|a| a.bone(id).is_some()))?;
+        let arm = layer.bone_data()?;
+        let ids = if app.bone_multi.is_empty() { vec![id.0] } else { app.bone_multi.iter().map(|b| b.0).collect() };
+        return Some((json!({"layer":layer.id.0,"bones":ids}), ready(layer) && !arm.t_pose));
+    }
+    let mut selected = app.s.selection.iter();
+    let (lid,clip) = selected.next()?;
+    if selected.next().is_some() { return None; }
+    let mut owners = tl.layers.iter().filter_map(|l| l.bone_data()).filter(|a| a.joint_effectors.iter().any(|e| e.clip == clip));
+    let owner = owners.next()?;
+    let unique = owners.next().is_none() && owner.joint_effectors.iter().filter(|e| e.clip == clip).count() == 1;
+    Some((json!({"layer":lid.0,"clip":clip.0}), ready(tl.layer(lid)?) && !owner.t_pose && unique))
+}
+
+pub fn reset_button(app: &mut App, ui: &mut egui::Ui) -> bool {
+    let Some((params, enabled)) = reset_target(app) else { return false; };
+    if ui.add_enabled(enabled, egui::Button::new(tr!("Reset to T-pose")))
+        .on_hover_text(tr!("Reset selected pose channels at this key only. Rest geometry, other keys and constraints are unchanged.")).clicked() {
+        app.run("bone.reset_pose", params);
+        return true;
+    }
+    false
+}
+
 /// The bones of every visible armature, and the bone being drawn.
 pub fn draw(app: &App, painter: &egui::Painter, xf: Xf) {
     draw_tpose_onion(app, painter, xf);
@@ -1059,6 +1150,15 @@ pub fn draw(app: &App, painter: &egui::Painter, xf: Xf) {
     // One evaluated skeleton for the whole paint pass. In particular, do not
     // resolve clip effectors/IK again for springs and joint selection rings.
     let visible = shown(app);
+    let effector_changes = changed_effector_keys(app);
+    let changes: std::collections::HashMap<_,_> = visible.iter().filter_map(|s| {
+        let layer = app.s.timeline().layer(s.layer)?;
+        let (bones,mut joints) = key_changes(layer,app.s.frame);
+        if let Some(arm) = layer.bone_data().filter(|a| !a.t_pose) {
+            joints.extend(arm.joint_effectors.iter().filter(|e| effector_changes.contains(&e.clip)).map(|e| e.joint));
+        }
+        Some((s.layer,(bones,joints)))
+    }).collect();
     for s in visible.iter().filter(|s| s.opacity > 0.001) {
         for b in &s.bones {
             let picked = app.bone_sel == Some(b.id) || app.bone_multi.contains(&b.id);
@@ -1074,7 +1174,8 @@ pub fn draw(app: &App, painter: &egui::Painter, xf: Xf) {
             if !tool || s.locked { head_color = head_color.gamma_multiply(0.5); tail_color = tail_color.gamma_multiply(0.5); }
             head_color = bone_guide_color(head_color, s.opacity, picked);
             tail_color = bone_guide_color(tail_color, s.opacity, picked);
-            wedge_gradient(painter, xf.to_screen(b.head), xf.to_screen(b.tail), head_color, tail_color, picked, s.width);
+            let keyed = changes.get(&s.layer).is_some_and(|(bones,_)| bones.contains(&b.id));
+            wedge_gradient(painter, xf.to_screen(b.head), xf.to_screen(b.tail), head_color, tail_color, picked, s.width * if keyed { 1.5 } else { 1.0 });
             if picked && !modern && matches!(app.tool, Tool::Bone | Tool::Select) {
                 pushup_rings(painter, xf, b, head_color);
             }
@@ -1109,7 +1210,13 @@ pub fn draw(app: &App, painter: &egui::Painter, xf: Xf) {
         for b in &s.bones {
             let Some(model) = arm.bone(b.id) else { continue };
             for (node, point) in [(model.parent, b.head), (model.child, b.tail)] {
-                if app.joint_sel == Some((s.layer, node)) && marked.insert(node) {
+                if !marked.insert(node) { continue; }
+                if changes.get(&s.layer).is_some_and(|(_,joints)| joints.contains(&node)) {
+                    let color = if arm.is_layer_rig() { arm.joint_color(node).map(to_color32).unwrap_or(s.color) }
+                        else { model.color.map(to_color32).unwrap_or(s.color) };
+                    painter.circle_stroke(xf.to_screen(point), JOINT + 1.5, Stroke::new(2.0, bone_guide_color(color,s.opacity,false)));
+                }
+                if app.joint_sel == Some((s.layer, node)) {
                     let color = if arm.is_layer_rig() { arm.joint_color(node).map(to_color32).unwrap_or(s.color) }
                         else { model.color.map(to_color32).unwrap_or(s.color) };
                     // Selection is conveyed by weight and thickness, never by a hue change.
@@ -1616,6 +1723,32 @@ mod tests {
     }
 
     #[test]
+    fn key_indication_marks_local_edits_not_held_or_inherited_motion() {
+        let mut app = app();
+        let host = app.s.layer;
+        let made = app.run("bone.layer_chain",json!({"layer":host.0,"joints":[[30,30],[80,30],[110,60]]})).unwrap();
+        let lid = LayerId(made["layer"].as_u64().unwrap());
+        let arm = app.s.timeline().layer(lid).unwrap().bone_data().unwrap().clone();
+        let first = arm.bones[0].id;
+        let second = arm.bones[1].id;
+        let root = arm.bones[0].parent;
+        let elbow = arm.bones[0].child;
+        app.run("bone.pose",json!({"bone":first.0,"angle":25.0})).unwrap();
+        let (bones,joints) = key_changes(app.s.timeline().layer(lid).unwrap(),0);
+        assert_eq!(bones,std::collections::HashSet::from([first]));
+        assert_eq!(joints,std::collections::HashSet::from([elbow]));
+        app.run("timeline.insert_keyframe",json!({"layer":lid.0,"frame":8})).unwrap();
+        app.s.frame = 8;
+        app.run("bone.rotate_joint",json!({"layer":lid.0,"joint":root.0,"angle":20.0})).unwrap();
+        let row = app.s.timeline().layer(lid).unwrap();
+        let (bones,joints) = key_changes(row,8);
+        assert!(bones.is_empty() && joints == std::collections::HashSet::from([root]));
+        assert!(!bones.contains(&second));
+        let (bones,joints) = key_changes(row,4);
+        assert!(bones.is_empty() && joints.is_empty());
+    }
+
+    #[test]
     fn shared_bone_tool_switches_authoring_without_converting_existing_rigs() {
         use crate::prefs::BoneSystem;
         let mut app = app();
@@ -1624,7 +1757,7 @@ mod tests {
         prefs.bone_system = BoneSystem::Legacy;
         app.set_prefs(&ctx, prefs);
         // The same Stage entry points now start and commit a legacy shape bone.
-        let mut drag = drag_start(&mut app, XF, pos2(70.0, 45.0));
+        let mut drag = drag_start(&mut app, XF, pos2(70.0, 45.0), false);
         drag_to(&mut app, &mut drag, pos2(76.0, 68.0));
         let Drag::Bone { from, parent, head, cur } = drag else { panic!("legacy shape drag"); };
         drag_end(&mut app, XF, from, parent, head, cur);
@@ -1803,7 +1936,7 @@ mod tests {
         let circle = armature::pushup_circles(arm, &[], &anicraft_engine::doc::Pose::default()).into_iter().find(|c| c.head.distance(bone.head) < 0.1).unwrap();
         let handle = XF.to_screen(falloff_grip(&circle));
         assert_eq!(falloff_hit(&app, XF, handle), Some(selected));
-        let mut drag = drag_start(&mut app, XF, handle);
+        let mut drag = drag_start(&mut app, XF, handle, false);
         assert!(matches!(drag, Drag::PushupFalloff { .. }));
         drag_to(&mut app, &mut drag, pos2(bone.head.x, bone.head.y + 100.0));
         app.s.end_gesture();
@@ -1812,6 +1945,25 @@ mod tests {
         let child = timeline.bone_sublayer(host).unwrap();
         assert_eq!(child.bone_data().unwrap().joint_pushup(root).falloff_radius, Some(100.0));
         assert_eq!(child.keyframes[0].pose.pushup(selected), (0.0, 0.0, 1.0));
+    }
+
+    #[test]
+    fn rest_branch_drag_keeps_pointer_offset_and_moves_the_root_tree() {
+        let mut app = app();
+        let host = app.s.layer;
+        let made = app.run("bone.layer_chain", json!({"layer":host.0,"joints":[[30,30],[80,30],[100,50]]})).unwrap();
+        let layer = LayerId(made["layer"].as_u64().unwrap());
+        app.run("bone.t_pose", json!({"layer":layer.0,"enabled":true})).unwrap();
+        app.tool = Tool::Select;
+        let mut drag = tpose_joint_drag(&mut app, XF, pos2(32.0,31.0), true).expect("rest root drag");
+        assert!(matches!(drag, Drag::BoneRestJoint { subtree: true, .. }));
+        drag_to(&mut app, &mut drag, pos2(52.0,41.0));
+        app.s.end_gesture();
+        let rig = app.s.timeline().layer(layer).unwrap().bone_data().unwrap();
+        assert_eq!(rig.bones[0].head, Vec2::new(50.0,40.0));
+        assert_eq!(rig.bones[0].tail, Vec2::new(100.0,40.0));
+        assert_eq!(rig.bones[1].head, rig.bones[0].tail);
+        assert_eq!(rig.bones[1].tail, Vec2::new(120.0,60.0));
     }
 
     #[test]

@@ -393,7 +393,7 @@ fn check(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, key: &str, mut on: 
 fn scale_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, scale: f32) {
     let mut pct = (scale * 100.0).round();
     form_row(ui, FORM_LABEL_DIALOG, tr!("Scale"), |ui| {
-        let r = ui.add(egui::DragValue::new(&mut pct).range(1.0..=800.0).suffix(" %").speed(1.0)).named(tr!("Scale"));
+        let r = ui.add(crate::numeric_drag::DragValue::new(&mut pct).range(1.0..=800.0).suffix(" %").speed(1.0)).named(tr!("Scale"));
         if r.changed() {
             set(app, f, "scale", json!(pct / 100.0), true);
         }
@@ -412,7 +412,7 @@ fn plays_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, plays: u32) {
         if !forever {
             let mut n = plays.max(1);
             ui.label(text(Type::Label, tr!("Plays")));
-            if ui.add(egui::DragValue::new(&mut n).range(1..=anicraft_engine::doc::publish::MAX_PLAYS).speed(0.1)).named(tr!("Plays")).changed() {
+            if ui.add(crate::numeric_drag::DragValue::new(&mut n).range(1..=anicraft_engine::doc::publish::MAX_PLAYS).speed(0.1)).named(tr!("Plays")).changed() {
                 set(app, f, "loop", json!(n), true);
             }
         }
@@ -437,11 +437,11 @@ fn range_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, r: FrameRange) 
         }
         let mut from = r.from.unwrap_or(0) + 1;
         let mut to = r.to.unwrap_or(total.saturating_sub(1)) + 1;
-        if ui.add(egui::DragValue::new(&mut from).range(1..=to.max(1)).speed(0.2)).named(tr!("First frame")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut from).range(1..=to.max(1)).speed(0.2)).named(tr!("First frame")).changed() {
             set(app, f, "from", json!(from - 1), true);
         }
         ui.label(text(Type::Label, tr!("to")));
-        if ui.add(egui::DragValue::new(&mut to).range(from..=total.max(from)).speed(0.2)).named(tr!("Last frame")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut to).range(from..=total.max(from)).speed(0.2)).named(tr!("Last frame")).changed() {
             set(app, f, "to", json!(to - 1), true);
         }
     });
@@ -451,7 +451,7 @@ fn frame_row(app: &mut App, ui: &mut egui::Ui, f: PublishFormat, frame: u32) {
     let total = app.s.doc.frame_count();
     let mut shown = frame.min(total.saturating_sub(1)) + 1;
     form_row(ui, FORM_LABEL_DIALOG, tr!("Frame"), |ui| {
-        if ui.add(egui::DragValue::new(&mut shown).range(1..=total.max(1)).speed(0.2)).named(tr!("Frame to publish")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut shown).range(1..=total.max(1)).speed(0.2)).named(tr!("Frame to publish")).changed() {
             set(app, f, "frame", json!(shown - 1), true);
         }
         if ui.button(tr!("Playhead")).on_hover_text(tr!("The frame the playhead is on")).clicked() {
@@ -507,12 +507,12 @@ fn options(app: &mut App, ui: &mut egui::Ui, f: PublishFormat) {
             scale_row(app, ui, f, sh.scale);
             let (mut cols, mut pad) = (sh.columns, sh.padding);
             form_row(ui, FORM_LABEL_DIALOG, tr!("Columns"), |ui| {
-                let r = ui.add(egui::DragValue::new(&mut cols).range(0..=1000).speed(0.1).custom_formatter(|v, _| if v == 0.0 { tr!("Auto").to_string() } else { format!("{v}") })).named(tr!("Columns"));
+                let r = ui.add(crate::numeric_drag::DragValue::new(&mut cols).range(0..=1000).speed(0.1).custom_formatter(|v, _| if v == 0.0 { tr!("Auto").to_string() } else { format!("{v}") })).named(tr!("Columns"));
                 if r.changed() {
                     set(app, f, "columns", json!(cols), true);
                 }
                 ui.label(text(Type::Label, tr!("Padding")));
-                if ui.add(egui::DragValue::new(&mut pad).range(0..=256).suffix(" px").speed(0.2)).named(tr!("Padding")).changed() {
+                if ui.add(crate::numeric_drag::DragValue::new(&mut pad).range(0..=256).suffix(" px").speed(0.2)).named(tr!("Padding")).changed() {
                     set(app, f, "padding", json!(pad), true);
                 }
             });

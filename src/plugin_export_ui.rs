@@ -206,9 +206,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
             }
             form_row(ui, FORM_LABEL_DOCK + 40.0, tr!("Frames"), |ui| {
                 let (mut a, mut b) = (e.from + 1, e.to + 1);
-                ui.add(egui::DragValue::new(&mut a).range(1..=frames)).named(tr!("First frame"));
+                ui.add(crate::numeric_drag::DragValue::new(&mut a).range(1..=frames)).named(tr!("First frame"));
                 ui.label(text(Type::Label, tr!("to")));
-                ui.add(egui::DragValue::new(&mut b).range(1..=frames)).named(tr!("Last frame"));
+                ui.add(crate::numeric_drag::DragValue::new(&mut b).range(1..=frames)).named(tr!("Last frame"));
                 e.from = a.saturating_sub(1);
                 e.to = b.saturating_sub(1).max(e.from);
                 if ui.small_button(tr!("All")).on_hover_text(tr!("Every frame of the movie")).clicked() {

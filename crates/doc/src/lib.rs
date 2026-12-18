@@ -16,6 +16,7 @@ pub mod native_attachment_controls;
 pub mod native_attachments;
 pub mod puppet;
 pub mod native_routing;
+pub mod native_pin;
 pub mod geometry_context;
 mod native_render;
 mod native_bake;
@@ -83,7 +84,7 @@ pub use nine_slice::symbol_box;
 pub use rich_text::{BaselineShift, CharStyle, MAX_TEXT_RUNS, MAX_URL, ParagraphStyle, StyleSummary, TextFill, TextRun, safe_url};
 pub use armature::{Armature, Bone, BoneId, JointAngle, Limits, Pose};
 pub use layer_rig::LayerRig;
-pub use eval::{DisplayItem, DisplayList, Group, MAX_EVAL_ELEMENTS, MAX_SYMBOL_DEPTH, evaluate, evaluate_guided, evaluate_layer_elements, evaluate_layer_elements_in, evaluate_shown, evaluate_player, evaluate_scene, evaluate_scene_camera, evaluate_scene_fractional, evaluate_scene_camera_fractional, evaluate_timeline, evaluate_timeline_at, evaluate_puppet_children, guide_walk, instance_start, layer_rig_pose};
+pub use eval::{DisplayItem, DisplayList, Group, MAX_EVAL_ELEMENTS, MAX_SYMBOL_DEPTH, evaluate, evaluate_guided, evaluate_layer_elements, evaluate_layer_elements_in, evaluate_shown, evaluate_player, evaluate_scene, evaluate_scene_camera, evaluate_scene_fractional, evaluate_scene_camera_fractional, evaluate_timeline, evaluate_timeline_at, evaluate_timeline_layer, evaluate_puppet_children, evaluate_puppet_controllers, evaluate_placed_puppet, guide_walk, instance_start, layer_rig_pose};
 pub use actions::{Action, ButtonEvent, EventHandler, FrameScript, Language, PluginScript, SourceScript};
 
 use anicraft_geom::{Affine, FillRule, Path, Rect, Vec2};
@@ -641,6 +642,9 @@ impl ClipTimeRange {
 /// absent, the artwork is transparent. Legacy instances use [0, source duration) in a loop.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MovieClipTiming {
+    /// Signed, unwrapped degrees of this symbol key, including Pin trim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rotation_degrees: Option<f32>,
     #[serde(default)]
     pub in_time: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -661,7 +665,7 @@ pub struct MovieClipTiming {
 
 impl Default for MovieClipTiming {
     fn default() -> Self {
-        Self { in_time: 0.0, out_time: None, playing_speed: 1.0, before_first: None, after_last: None, puppet_phase: None, puppet_values: Vec::new() }
+        Self { rotation_degrees: None, in_time: 0.0, out_time: None, playing_speed: 1.0, before_first: None, after_last: None, puppet_phase: None, puppet_values: Vec::new() }
     }
 }
 
@@ -669,7 +673,7 @@ impl MovieClipTiming {
     pub fn is_default(&self) -> bool { *self == Self::default() }
 
     pub fn valid(&self) -> bool {
-        self.in_time.is_finite() && self.in_time.abs() <= 1_000_000.0
+        self.rotation_degrees.is_none_or(f32::is_finite) && self.in_time.is_finite() && self.in_time.abs() <= 1_000_000.0
             && self.out_time.is_none_or(|t| t.is_finite() && t.abs() <= 1_000_000.0 && t > self.in_time)
             && self.playing_speed.is_finite() && self.playing_speed.abs() <= 64.0
             && self.before_first.as_ref().is_none_or(ClipTimeRange::valid)
@@ -1263,6 +1267,23 @@ pub struct Element {
 }
 
 impl Element {
+    pub fn authored_rotation(&self) -> Option<f32> {
+        match &self.kind {
+            ElementKind::Symbol { playback, .. } => playback.rotation_degrees.filter(|v| v.is_finite()),
+            _ => None,
+        }
+    }
+
+    pub fn rotation_degrees(&self) -> f32 {
+        self.authored_rotation().unwrap_or_else(|| self.transform.decompose().rotation.to_degrees())
+    }
+
+    pub fn record_rotation(&mut self, degrees: f32) {
+        if let ElementKind::Symbol { playback, .. } = &mut self.kind {
+            playback.rotation_degrees = degrees.is_finite().then_some(degrees);
+        }
+    }
+
     /// The transformation point the artist set (ADR 0111), in the element's own space: only a
     /// symbol instance keeps one. `None` when it was never moved, or isn't finite.
     pub fn pivot(&self) -> Option<Vec2> {
@@ -1969,6 +1990,35 @@ impl PartialEq for Timeline {
 }
 
 impl Timeline {
+    /// Instance evaluation must not inherit the source's authoring T-pose.
+    /// Share all unaffected layers and keys; never modify the definition.
+    pub(crate) fn posed_instance(&self) -> std::borrow::Cow<'_, Self> {
+        if !self.layers.iter().any(|l| l.bone_data().is_some_and(|a| a.t_pose)) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut timeline = self.clone();
+        for layer in &mut timeline.layers {
+            if let Some(arm) = layer.bone_data().filter(|a| a.t_pose) {
+                let mut arm = arm.clone();
+                arm.t_pose = false;
+                Arc::make_mut(layer).set_bone_data(arm);
+            }
+        }
+        std::borrow::Cow::Owned(timeline)
+    }
+
+    /// A bound joint effector is an editor controller even after it moves
+    /// out of the dedicated Effectors layer.
+    pub fn is_joint_effector(&self, id: ElementId) -> bool {
+        self.layers.iter().any(|layer| layer.bone_data().is_some_and(|arm| arm.joint_effectors.iter().any(|e| e.clip == id)))
+    }
+
+    /// A service locator is not rendered or played even on a regular art layer.
+    /// Ordinary visible clips used as IK targets retain their previous behavior.
+    pub fn is_editor_effector(&self, id: ElementId) -> bool {
+        self.layers.iter().any(|layer| layer.bone_data().is_some_and(|arm| arm.joint_effectors.iter().any(|e| e.clip == id && e.editor_only)))
+    }
+
     /// Number of frames (at least 1).
     pub fn frame_count(&self) -> u32 {
         self.layers.iter().map(|l| l.end_frame()).max().unwrap_or(1).max(1)

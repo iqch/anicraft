@@ -2072,7 +2072,7 @@ fn frame_view_button(app: &mut App, ui: &mut egui::Ui) {
             ui.label(tr!("Scene duration (frames; 0 = auto)"));
             let current = app.s.doc.scenes.get(app.s.scene).map_or(0, |s| s.duration_frames);
             let mut duration = current;
-            if ui.add(egui::DragValue::new(&mut duration).range(0..=anicraft_engine::MAX_FRAME)).named(tr!("Scene duration")).changed() {
+            if ui.add(crate::numeric_drag::DragValue::new(&mut duration).range(0..=anicraft_engine::MAX_FRAME)).named(tr!("Scene duration")).changed() {
                 if let Err(error) = app.s.execute("scene.set_duration", &serde_json::json!({"frames": duration})) {
                     app.status_err(error.to_string());
                 }
@@ -2307,7 +2307,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
             // A playhead on an empty cell past the last frame (a click there, #567) is shown as
             // it is: clamping it into the range would count as an edit and pull the playhead back,
             // dropping the cell's selection.
-            ui.add(egui::DragValue::new(&mut go).range(1..=app.s.frame_count().max(1)).clamp_existing_to_range(false).speed(0.25))
+            ui.add(crate::numeric_drag::DragValue::new(&mut go).range(1..=app.s.frame_count().max(1)).clamp_existing_to_range(false).speed(0.25))
         })
         .inner
         .named(tr!("Current frame"))
@@ -2323,7 +2323,7 @@ fn header(app: &mut App, ui: &mut egui::Ui) {
     let field = with_type(ui, Type::Data, |ui| {
         ui.spacing_mut().button_padding.x = FIELD_PAD;
         ui.spacing_mut().interact_size.x = 0.0;
-        ui.add(egui::DragValue::new(&mut rate).custom_formatter(|v, _| fps_label(v as f32)).custom_parser(parse_fps).speed(0.1).range(1.0..=120.0))
+        ui.add(crate::numeric_drag::DragValue::new(&mut rate).custom_formatter(|v, _| fps_label(v as f32)).custom_parser(parse_fps).speed(0.1).range(1.0..=120.0))
     })
         .named(tr!("Frame rate"))
         .on_hover_text(tr!("Frame rate: click to type frames per second, or drag"));

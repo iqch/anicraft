@@ -622,6 +622,7 @@ fn walk(doc: &Document, st: &PlayerState, tl: &Timeline, frame: u32, parent: usi
         // Instances inside a group belong to the group's timeline (ADR 0073).
         let els = crate::expand_groups(&els).into_owned();
         for el in els.iter() {
+            if tl.is_editor_effector(el.id) { continue; }
             if out.len() >= MAX_NODES || !work.spend(1) {
                 return;
             }

@@ -288,14 +288,63 @@ pub fn evaluate_timeline_at(doc: &Document, tl: &Timeline, frame: u32, xf: Affin
     out
 }
 
+fn external_drivers(doc:&Document,tl:&Timeline,frame:u32,parent:ElementId,xf:Affine,view:Affine,
+    outer:Option<crate::puppet::Scope<'_>>,scope:Option<crate::puppet::Scope<'_>>)->Vec<(ElementId,Affine)> {
+    let mut result=Vec::new();
+    let Some(scope)=scope else{return result};
+    let Some(inv)=xf.inverse() else{return result};
+    for (_,_,clip) in scope.drivers(){
+        if clip.0==0 || clip==parent || result.iter().any(|(id,_)|*id==clip){continue;}
+        if let Some(world)=clip_effector_transform(doc,tl,frame,clip,outer){
+            result.push((clip,inv.mul(&view).mul(&world)));
+        }
+    }
+    result
+}
+
+/// Evaluate placed child geometry for stage picking in the same host frame as the display list.
+pub fn evaluate_placed_puppet(doc:&Document,tl:&Timeline,host_frame:u32,parent:&Element,controllers:bool)->DisplayList{
+    let mut out=DisplayList::default();
+    let ElementKind::Symbol{symbol,playback,..}=&parent.kind else{return out};
+    let Some(sym)=doc.symbol(*symbol).filter(|s|crate::puppet::ready(s)) else{return out};
+    let Some(frame)=playback.puppet_phase else{return out};
+    let Some(key)=crate::puppet::phase(&sym.timeline,frame) else{return out};
+    let scope=crate::puppet::Scope::new(sym,playback,frame);
+    let external=external_drivers(doc,tl,host_frame,parent.id,parent.transform,Affine::IDENTITY,None,scope);
+    let work=Work::new(MAX_EVAL_ELEMENTS);
+    let mut cx=Ctx::top(parent.transform,&work);
+    cx.depth=1;
+    cx.puppet=scope.map(|s|s.with_external(&external));
+    eval_timeline_inner(doc,&sym.timeline,frame,&cx,&mut out,None,None,controllers.then_some(key.puppet_selectable.as_slice()));
+    out.left_out|=work.ran_out();
+    out
+}
+
 /// Puppet child picking uses the same phase-local overrides as rendering, retaining direct child IDs.
 pub fn evaluate_puppet_children(doc:&Document,sym:&crate::Symbol,timing:&crate::MovieClipTiming,xf:Affine)->DisplayList {
     let mut out=DisplayList::default();let Some(frame)=timing.puppet_phase else{return out};
     if !crate::puppet::ready(sym){return out;}
     let work=Work::new(MAX_EVAL_ELEMENTS);
-    let mut cx=Ctx::top(xf,&work);cx.depth=1;cx.stage=false;cx.puppet=crate::puppet::Scope::new(sym,timing,frame);
+    let mut cx=Ctx::top(xf,&work);cx.depth=1;cx.stage=true;cx.puppet=crate::puppet::Scope::new(sym,timing,frame);
     eval_timeline(doc,&sym.timeline,frame,&cx,&mut out,None,None);
     out.left_out|=work.ran_out();out
+}
+
+/// Evaluate only the opted-in controller layers of a placed Puppet for editor overlays.
+/// Unlike a full child pick list, this does not rasterize the character's Native NURBS artwork.
+pub fn evaluate_puppet_controllers(doc: &Document, sym: &crate::Symbol, timing: &crate::MovieClipTiming, xf: Affine) -> DisplayList {
+    let mut out = DisplayList::default();
+    let Some(frame) = timing.puppet_phase else { return out };
+    if !crate::puppet::ready(sym) { return out }
+    let Some(key) = crate::puppet::phase(&sym.timeline, frame) else { return out };
+    if key.puppet_selectable.is_empty() { return out }
+    let work = Work::new(MAX_EVAL_ELEMENTS);
+    let mut cx = Ctx::top(xf, &work);
+    cx.depth = 1;
+    cx.puppet = crate::puppet::Scope::new(sym, timing, frame);
+    eval_timeline_inner(doc, &sym.timeline, frame, &cx, &mut out, None, None, Some(&key.puppet_selectable));
+    out.left_out |= work.ran_out();
+    out
 }
 
 /// Scene `scene` at its own `frame` as the movie shows it: through the scene's camera, each
@@ -388,6 +437,15 @@ pub fn evaluate_layer_elements(layer: &Layer, frame: u32) -> Option<(u32, Cow<'_
 /// Document-aware evaluation resolves sparse Puppet values against their source phase.
 pub fn evaluate_layer_elements_in<'a>(doc: &Document, layer: &'a Layer, frame: u32) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
     evaluate_guided_impl(layer, frame, None, Some(doc))
+}
+
+/// Sample an authored layer in its own coordinate system, with the same guide,
+/// document-aware interpolation and data binding as the display evaluator.
+pub fn evaluate_timeline_layer<'a>(doc: &Document, tl: &'a Timeline, layer: LayerId, frame: u32) -> Option<(u32, Cow<'a, [Arc<Element>]>)> {
+    let l = tl.layer(layer)?;
+    let walk = l.parent.and_then(|p| tl.layer(p)).filter(|g| g.kind == LayerKind::Guide).and_then(|g| guide_walk(g, frame));
+    let (start, elements) = evaluate_shown_in(doc, l, frame, walk.as_ref(), doc.stage.fps)?;
+    Some((start, doc.bound_elements(elements, frame)))
 }
 
 /// [`evaluate_layer_elements`] with a motion guide: tweened elements travel along `guide` (in
@@ -784,7 +842,7 @@ fn interpolate(a: &Element, b: &Element, pr: Progress, morph: bool, hints: &[(an
 }
 fn interpolate_in(a: &Element, b: &Element, pr: Progress, morph: bool, hints: &[(anicraft_geom::Vec2, anicraft_geom::Vec2)], guide: Option<(&PathWalk, bool)>, doc: Option<&Document>) -> Option<Element> {
     let t = pr.main;
-    let kind = match (&a.kind, &b.kind) {
+    let mut kind = match (&a.kind, &b.kind) {
         (ElementKind::Shape(sa), ElementKind::Shape(sb)) => {
             // Warped on both keyframes (ADR 0079): the pins tween and bend the outline as drawn.
             let warp = match (sa.live_warp(), sb.live_warp()) {
@@ -859,6 +917,13 @@ fn interpolate_in(a: &Element, b: &Element, pr: Progress, morph: bool, hints: &[
         let (r, s) = (da.lerp(&db, pr.rotation), da.lerp(&db, pr.scale));
         (d.rotation, d.skew, d.sx, d.sy) = (r.rotation, r.skew, s.sx, s.sy);
     }
+    if let ElementKind::Symbol { playback, .. } = &mut kind {
+        let start = f64::from(a.rotation_degrees());
+        let end = f64::from(b.rotation_degrees());
+        let degrees = (start + (end - start) * f64::from(pr.rotation)) as f32;
+        playback.rotation_degrees = Some(degrees);
+        d.rotation = (degrees % 360.0).to_radians();
+    }
     // Keep area (ADR 0115): each scale axis goes geometrically from its key to the next, so
     // the area (sx · sy; skew and rotation don't change it) of two keys that share it stays on
     // every frame, and eases smoothly from one to the other when they don't.
@@ -926,11 +991,13 @@ struct Ctx<'a> {
     /// through it, in place of the scale in `xf`. Not passed on to nested symbols.
     slice: Option<Slicing>,
     puppet: Option<crate::puppet::Scope<'a>>,
+    // Prepared placed Puppet even when it has no instance overrides yet.
+    puppet_instance: bool,
 }
 
 impl<'a> Ctx<'a> {
     fn top(xf: Affine, work: &'a Work) -> Ctx<'a> {
-        Ctx { work, xf, color: ColorTransform::IDENTITY, depth: 0, root: None, outline: None, stage: true, clip: None, masks: None, guide: false, group: None, camera: None, slice: None, puppet: None }
+        Ctx { work, xf, color: ColorTransform::IDENTITY, depth: 0, root: None, outline: None, stage: true, clip: None, masks: None, guide: false, group: None, camera: None, slice: None, puppet: None, puppet_instance: false }
     }
 
     /// A main timeline seen through `camera`: its tint colours everything.
@@ -1050,16 +1117,24 @@ fn follow(g: &PathWalk, orient: bool, from: &Affine, to: &Affine, t: f32, tw: Af
 }
 
 fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &mut DisplayList, play: Option<&Play<'_>>, subframe: Option<f32>) {
+    eval_timeline_inner(doc, tl, frame, cx, out, play, subframe, None);
+}
+
+fn eval_timeline_inner(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &mut DisplayList, play: Option<&Play<'_>>, subframe: Option<f32>, controllers: Option<&[crate::puppet::Target]>) {
     if cx.depth > MAX_SYMBOL_DEPTH {
         return;
     }
     // A symbol definition can own native objects directly, without synthetic timeline layers.
     // This pointer identity is stable while a library Symbol is Arc-shared in the Document.
-    let symbol_owner = if doc.native_objects.is_empty() && doc.resolved_native_objects.is_empty() { None } else {
+    let symbol_owner = if controllers.is_some() || (doc.native_objects.is_empty() && doc.resolved_native_objects.is_empty()) { None } else {
         doc.library.iter().chain(doc.resolved_symbols.iter()).find(|sym| std::ptr::eq(&sym.timeline, tl)).map(|sym| NativeOwner::Symbol(sym.id))
     };
+    // Resolve the symbol owner before creating the temporary posed timeline:
+    // native symbol artwork uses the original definition's pointer identity.
+    let instance_timeline = (cx.depth > 0 || !cx.stage).then(|| tl.posed_instance());
+    let tl = instance_timeline.as_deref().unwrap_or(tl);
     if let Some(owner) = symbol_owner {
-        emit_native(doc, owner, NativePlacement::BelowTimeline, cx, LayerId(0), tl, frame, subframe, out, None);
+        emit_native(doc, owner, NativePlacement::BelowTimeline, cx, LayerId(0), tl, frame, subframe, out, None, None);
     }
     // One clip per visible mask layer, nested in the enclosing clip. Inside mask artwork every
     // layer is artwork, so masks there do not mask again. A hidden mask layer masks nothing.
@@ -1080,8 +1155,10 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
     let sorted = (cx.depth == 0 && tl.layers.iter().any(|l| l.has_depth())).then(|| tl.draw_order(frame));
     // Each layer's space (ADR 0113): a layer with a parent layer is placed by that layer's
     // lead object at this frame. (Only worked out when some layer has a parent.)
-    let rig = tl.has_rig().then(|| tl.rig_spaces(frame, doc.stage.fps));
+    let rig = tl.has_rig().then(|| tl.rig_spaces_scoped(frame, doc.stage.fps, cx.puppet));
     let n = tl.layers.len();
+    let effectors: std::collections::HashSet<_> = tl.layers.iter().filter_map(|l| l.bone_data())
+        .flat_map(|arm| arm.joint_effectors.iter().filter(|e|e.editor_only).map(|e| e.clip)).collect();
     for k in 0..n {
         let index = sorted.as_ref().map_or(n - 1 - k, |o| o.get(k).copied().unwrap_or(n));
         let Some(layer) = tl.layers.get(index) else { continue };
@@ -1092,11 +1169,17 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
         }
         // Guide artwork is listed (marked, for editing) but never drawn; inside mask artwork
         // it plays no part at all.
-        // Authoring-only controller artwork is never evaluated for the movie,
-        // export, or inside a nested output symbol. On the editor stage it is
-        // guide-marked so the final rasterizer, masks, FX and shutter ignore it.
-        if layer.editor_only && !cx.stage { continue; }
+        // Authoring-only controller artwork is never evaluated for the movie or export.
+        // On the editor stage it is guide-marked so the final rasterizer, masks,
+        // FX and shutter ignore it. Placed Puppet controls use a separate editor list.
         let is_guide = layer.kind == LayerKind::Guide || layer.editor_only;
+        if layer.editor_only && (!cx.stage || cx.root.is_some()) { continue; }
+        // A placed Puppet's direct locators are drawn separately when that instance is selected.
+        // Keep the ordinary movie list free of its editor controls, even on the Stage.
+        if is_guide && cx.puppet_instance && cx.root.is_some() { continue; }
+        if let Some(targets) = controllers {
+            if !targets.iter().any(|t| matches!(t, crate::puppet::Target::Element { layer: id, id: el } if *id == layer.id && (is_guide || effectors.contains(el)))) { continue; }
+        }
         // The camera layer holds the camera, not artwork (ADR 0027).
         if !layer.visible || matches!(layer.kind, LayerKind::Folder | LayerKind::Camera) || (is_guide && cx.masks.is_some()) || (has_folders && tl.hidden_by_folder(index)) {
             continue;
@@ -1126,6 +1209,7 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
             },
             None => cx.xf,
         };
+        let host_view = layer_xf;
         let layer_xf = match rig.as_ref().and_then(|r| r.get(index)) {
             Some(space) => layer_xf.mul(space),
             None => layer_xf,
@@ -1155,25 +1239,33 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
             });
         }
         let native_clock = layer.display_clock(frame).unwrap_or(frame);
-        let has_native = doc.native_objects_iter().any(|obj| obj.owner == NativeOwner::Layer(layer.id) && native_in_keyframe(layer, obj.id, obj.keyed, native_clock));
+        let has_native = controllers.is_none() && doc.native_objects_iter().any(|obj| obj.owner == NativeOwner::Layer(layer.id) && native_in_keyframe(layer, obj.id, obj.keyed, native_clock));
         if shown.is_none() && !has_native { continue; }
         let (kf_start, elements) = shown.unwrap_or_else(|| (frame, Cow::Borrowed(&[])));
         // Data bindings (ADR 0118): a table's column in place of a bound instance's property.
         let mut elements = doc.bound_elements(elements, frame);
-        if let Some(scope) = cx.puppet && crate::puppet::visible_layer(tl,layer.id) { scope.apply_elements(layer.id, elements.to_mut()); }
+        if let Some(scope) = cx.puppet && crate::puppet::element_layer(tl,layer.id) { scope.apply_elements(layer.id, elements.to_mut()); }
+        if let Some(scope)=cx.puppet && scope.drivers().next().is_some() {
+            elements.to_mut().retain(|el| !scope.hidden(tl,el.id));
+        }
+        if let Some(targets) = controllers {
+            elements.to_mut().retain(|el| (is_guide || effectors.contains(&el.id)) && targets.contains(&crate::puppet::Target::Element { layer: layer.id, id: el.id }));
+        } else if !effectors.is_empty() && (!cx.stage || cx.root.is_some()) {
+            elements.to_mut().retain(|el| !effectors.contains(&el.id));
+        }
         // Layer-wide armature lives on a dedicated child layer and affects ALL host
         // artwork in the canonical DisplayList used by stage, player and exports.
-        if let Some(bones) = tl.bone_sublayer(layer.id) {
-            if let Some(arm) = bones.bone_data() {
-                // Shared with the Stage bone overlay and hit testing: the
-                // evaluated skeleton must use the same clip-effector targets
-                // as the artwork it deforms, not only the keyed/sprung pose.
-                let pose = layer_rig_pose(doc, tl, bones, layer.id, frame);
-                let mut posed = elements.into_owned();
-                if let Some(rig) = &bones.layer_rig { rig.apply(&mut posed, &pose); }
-                else { crate::armature::apply(arm, &mut posed, &pose); }
-                elements = Cow::Owned(posed);
-            }
+        // Evaluate a host's skeleton once, in THIS timeline's local space.
+        // Native and ordinary geometry consume the very same pose; the outer
+        // instance identity is only for picking, never for skin membership.
+        let layer_pose = tl.bone_sublayer(layer.id).and_then(|bones| {
+            scoped_skeleton(doc,tl,bones,layer.id,frame,cx.puppet)
+        });
+        if let Some((arm, pose)) = &layer_pose {
+            crate::armature::apply_layer_rig(arm, elements.to_mut(), pose);
+        }
+        if !doc.native_routing.clip_pins.is_empty() {
+            crate::native_pin::apply_scoped(doc,tl,layer.id,frame,elements.to_mut(),cx.puppet,cx.root.map(|(_,id)|id.0));
         }
         // Sample artwork at the boundary. Hold also freezes nested symbol time there;
         // Continue keeps the scene clock, including a backwards-running pre-span loop.
@@ -1181,12 +1273,12 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
         // Carry the fractional offset with the layer's display clock into nested symbols.
         // Hold freezes its clock, whereas Continue retains the fractional scene clock.
         let sample_time = subframe.filter(|_| clock == frame).map(|t| clock as f32 + (t - frame as f32));
-        let lc = LayerCtx { layer, frame: clock, sample_time, kf_start, clip, masks, guide, outline: layer_outline, xf: layer_xf };
+        let lc = LayerCtx { timeline:tl, host_frame:frame, host_view, layer, frame: clock, sample_time, kf_start, clip, masks, guide, outline: layer_outline, xf: layer_xf };
         // A layer below full opacity (its own, or a folder's it is in; ADR 0111) fades as one:
         // its artwork composites in a group, and the group blends at the layer's opacity, so
         // its overlapping parts don't show through each other. Mask artwork ignores opacity,
         // and guide artwork is never in the movie; an empty frame needs no group.
-        let fade = if masks.is_none() && !guide && (!elements.is_empty() || has_native) { tl.layer_opacity(index) } else { 1.0 };
+        let fade = if masks.is_none() && (!guide || (cx.stage && (layer.editor_only || controllers.is_some()))) && (!elements.is_empty() || has_native) { tl.layer_opacity(index) } else { 1.0 };
         let faded;
         let cx = if fade < 1.0 - 1e-4 {
             let gid = out.groups.len() as u32;
@@ -1201,10 +1293,12 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
         // ordinary symbols and USD/Hydra clip instances occupy a unified
         // ordering above them, rather than drawing all NURBS last.
         for el in elements.iter().filter(|el| matches!(el.kind, ElementKind::Shape(_))) {
+            let editor = layer.editor_only || effectors.contains(&el.id) || controllers.is_some();
+            let lc = LayerCtx { guide: lc.guide || editor, clip: if editor { None } else { lc.clip }, ..lc };
             eval_element(doc, cx, &lc, el, out, play);
         }
         let non_shapes: Vec<_> = elements.iter().filter(|el| !matches!(el.kind, ElementKind::Shape(_))).collect();
-        let native_objects: Vec<_> = doc.native_objects_iter().filter(|obj| obj.owner == NativeOwner::Layer(layer.id) && native_in_keyframe(layer, obj.id, obj.keyed, native_clock)).collect();
+        let native_objects: Vec<_> = doc.native_objects_iter().filter(|obj| controllers.is_none() && obj.owner == NativeOwner::Layer(layer.id) && native_in_keyframe(layer, obj.id, obj.keyed, native_clock)).collect();
         for slot in 0..=non_shapes.len() {
             for obj in &native_objects {
                 let position = obj.stack_position.map(|n| n as usize).unwrap_or_else(|| {
@@ -1216,16 +1310,18 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
                     }
                 }).min(non_shapes.len());
                 if position == slot {
-                    emit_native(doc, NativeOwner::Layer(layer.id), obj.placement, &native_cx, layer.id, tl, frame, subframe, out, Some(obj.id));
+                    emit_native(doc, NativeOwner::Layer(layer.id), obj.placement, &native_cx, layer.id, tl, frame, subframe, out, Some(obj.id), layer_pose.as_ref().map(|(arm, pose)| (arm.as_ref(), pose)));
                 }
             }
             if let Some(el) = non_shapes.get(slot) {
+                let editor = layer.editor_only || effectors.contains(&el.id) || controllers.is_some();
+                let lc = LayerCtx { guide: lc.guide || editor, clip: if editor { None } else { lc.clip }, ..lc };
                 eval_element(doc, cx, &lc, el, out, play);
             }
         }
     }
     if let Some(owner) = symbol_owner {
-        emit_native(doc, owner, NativePlacement::AboveTimeline, cx, LayerId(0), tl, frame, subframe, out, None);
+        emit_native(doc, owner, NativePlacement::AboveTimeline, cx, LayerId(0), tl, frame, subframe, out, None, None);
     }
 }
 
@@ -1234,19 +1330,19 @@ fn eval_timeline(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, out: &
 /// is used, not the movable transform pivot. No display-list recursion or
 /// rig feedback is allowed while reading a target: even a clip on the artwork
 /// layer acts as an independently animated controller.
-fn clip_effector_transform(doc: &Document, tl: &Timeline, frame: u32, clip: ElementId) -> Option<Affine> {
-    let spaces = tl.has_rig().then(|| tl.rig_spaces(frame, doc.stage.fps));
+fn clip_effector_transform(doc: &Document, tl: &Timeline, frame: u32, clip: ElementId, scope: Option<crate::puppet::Scope<'_>>) -> Option<Affine> {
+    let spaces = tl.has_rig().then(|| tl.rig_spaces_scoped(frame, doc.stage.fps, scope));
     for (index, layer) in tl.layers.iter().enumerate() {
         // A bound controller is an animation input, not a rendered layer.
         // A conventional Off exposure after its last keyframe must not make
         // the joint suddenly fall back to the un-driven pose: keep the final
         // authored transform until the link is explicitly changed/removed.
-        let shown = evaluate_layer_elements(layer, frame).map(|(_, raw)| (frame, raw)).or_else(|| {
+        let shown = evaluate_timeline_layer(doc, tl, layer.id, frame).or_else(|| {
             let last = layer.end_frame().checked_sub(1)?;
-            (frame >= layer.end_frame()).then(|| evaluate_layer_elements(layer, last).map(|(_, raw)| (last, raw))).flatten()
+            (frame >= layer.end_frame()).then(|| evaluate_timeline_layer(doc, tl, layer.id, last)).flatten()
         });
-        let Some((sampled_frame, raw)) = shown else { continue; };
-        let elements = doc.bound_elements(raw, sampled_frame);
+        let Some((_, mut elements)) = shown else { continue; };
+        if let Some(scope) = scope && crate::puppet::element_layer(tl, layer.id) { scope.apply_elements(layer.id, elements.to_mut()); }
         if let Some(el) = elements.iter().find(|el| el.id == clip && matches!(el.kind, ElementKind::Symbol { .. })) {
             let layer_space = spaces.as_ref().and_then(|spaces| spaces.get(index)).copied().unwrap_or(Affine::IDENTITY);
             let transform = layer_space.mul(&el.transform);
@@ -1262,30 +1358,61 @@ fn clip_effector_transform(doc: &Document, tl: &Timeline, frame: u32, clip: Elem
 /// are evaluated from the requested scene frame, whereas the bone keyframes
 /// and springs use the Bones sublayer's own display clock.
 pub fn layer_rig_pose(doc: &Document, tl: &Timeline, bones: &Layer, host: LayerId, frame: u32) -> crate::armature::Pose {
-    let sampled = bones.displayed_frame(frame).unwrap_or(frame);
-    let base = crate::spring::sprung_pose(bones, sampled, doc.stage.fps)
-        .unwrap_or_else(|| crate::armature::pose_at(bones, sampled).unwrap_or_default());
-    match bones.bone_data().filter(|arm| !arm.joint_effectors.is_empty()) {
-        Some(arm) => scene_effectored_pose(doc, tl, arm, &base, host, frame),
-        None => base,
-    }
+    scoped_skeleton(doc,tl,bones,host,frame,None).map(|(_,pose)|pose).unwrap_or_default()
+}
+
+pub(crate) fn scoped_skeleton<'a>(doc:&Document,tl:&Timeline,bones:&'a Layer,host:LayerId,frame:u32,scope:Option<crate::puppet::Scope<'_>>)
+    -> Option<(Cow<'a,crate::armature::Armature>,crate::armature::Pose)> {
+    let source=bones.bone_data()?;
+    let arm=scope.and_then(|s|s.instance_arm(bones,source)).map(Cow::Owned).unwrap_or(Cow::Borrowed(source));
+    let sampled=bones.displayed_frame(frame).unwrap_or(frame);
+    let mut base=crate::spring::sprung_pose(bones,sampled,doc.stage.fps)
+        .unwrap_or_else(||crate::armature::pose_at(bones,sampled).unwrap_or_default());
+    if let Some(scope)=scope {scope.apply_rig(bones.id,&arm,&mut base);}
+    let pose=scene_effectored_pose_scoped(doc,tl,&arm,&base,host,frame,scope.map(|s|(s,bones.id)));
+    Some((arm,pose))
 }
 
 /// Evaluate clip-driven joints after the keyed/sprung pose, without modifying
 /// animation keys. Hard pin has priority; a Free/Sticky joint uses the existing
 /// bounded IK solver with its effector target. Multiple targets are applied in
 /// stable order and revisited twice for basic multi-effector convergence.
+#[cfg(test)]
 pub(crate) fn scene_effectored_pose(doc: &Document, tl: &Timeline, arm: &crate::armature::Armature, pose: &crate::armature::Pose, host: LayerId, frame: u32) -> crate::armature::Pose {
+    scene_effectored_pose_scoped(doc, tl, arm, pose, host, frame, None)
+}
+
+fn scene_effectored_pose_scoped(doc: &Document, tl: &Timeline, arm: &crate::armature::Armature, pose: &crate::armature::Pose, host: LayerId, frame: u32, context: Option<(crate::puppet::Scope<'_>,LayerId)>) -> crate::armature::Pose {
     if arm.t_pose || arm.joint_effectors.is_empty() { return pose.clone(); }
-    let host_to_stage = tl.rig_space(host, frame, doc.stage.fps);
+    let scope=context.map(|(s,_)|s);
+    let host_to_stage = tl.rig_space_scoped(host, frame, doc.stage.fps, scope);
     let Some(stage_to_host) = host_to_stage.inverse() else { return pose.clone(); };
     let mut targets = Vec::new();
     for item in arm.joint_effectors.iter().take(16) {
         if !arm.contains(item.joint) { continue; }
-        let Some(world) = clip_effector_transform(doc, tl, frame, item.clip) else { continue; };
+        let replacement=context.and_then(|(s,layer)|s.drivers().find(|(l,j,_)|*l==layer && *j==item.joint).map(|(_,_,id)|(s,id)));
+        let mut follow_rotation=true;
+        let world=if let Some((s,id))=replacement {
+            let Some((_,external))=s.external.iter().find(|(clip,_)|*clip==id) else{continue};
+            let mut xf=*external;
+            // An existing locator retains its own animated axes and orientation offset.
+            if item.clip!=id {
+                let (x,y,r)=s.driver_axes(item.clip);
+                follow_rotation=r;
+                if (!x || !y || !r) && let Some(base)=clip_effector_transform(doc,tl,frame,item.clip,scope){
+                    if !x {xf.m[4]=base.m[4];}
+                    if !y {xf.m[5]=base.m[5];}
+                    if !r {xf.m[..4].copy_from_slice(&base.m[..4]);follow_rotation=true;}
+                }
+            }
+            xf
+        }else{
+            let Some(xf)=clip_effector_transform(doc,tl,frame,item.clip,scope) else{continue};
+            xf
+        };
         let relative = stage_to_host.mul(&world);
         let local = relative.apply(Vec2::ZERO);
-        let orientation = item.rotation_offset.and_then(|offset| {
+        let orientation = item.rotation_offset.filter(|_|follow_rotation).and_then(|offset| {
             let angle = relative.decompose().rotation + offset;
             angle.is_finite().then_some(angle)
         });
@@ -1346,7 +1473,7 @@ fn native_in_keyframe(layer: &Layer, native: u64, keyed: bool, frame: u32) -> bo
 /// Emit independent native raster tiles through the *same* DisplayList consumed by Stage,
 /// the CPU renderer and frame export. Each tile inherits the native object's layer/clip,
 /// mask, transform, color and symbol-instance identity. The renderer owns no authored data.
-fn emit_native(doc: &Document, owner: NativeOwner, placement: NativePlacement, cx: &Ctx<'_>, layer: LayerId, tl: &Timeline, frame: u32, subframe: Option<f32>, out: &mut DisplayList, native_filter: Option<u64>) {
+fn emit_native(doc: &Document, owner: NativeOwner, placement: NativePlacement, cx: &Ctx<'_>, layer: LayerId, tl: &Timeline, frame: u32, subframe: Option<f32>, out: &mut DisplayList, native_filter: Option<u64>, layer_pose: Option<(&crate::armature::Armature, &crate::armature::Pose)>) {
     for obj in doc.native_objects_iter().filter(|obj| obj.owner == owner && obj.placement == placement && native_filter.is_none_or(|id| obj.id == id)) {
         if let NativeOwner::Layer(layer_id) = owner {
             if let Some(layer) = tl.layer(layer_id) {
@@ -1356,10 +1483,21 @@ fn emit_native(doc: &Document, owner: NativeOwner, placement: NativePlacement, c
         if !cx.work.spend(1) { return; }
         let sampled = (|| {
             let instance = cx.root.map(|(_, id)| id.0);
-            let (mut sampled, mut file) = obj.sampled(subframe.unwrap_or(frame as f32) + 1.0, instance)?;
-            if let Some(scope) = cx.puppet && (matches!(owner, NativeOwner::Symbol(_)) || crate::puppet::visible_layer(tl,layer)) { scope.apply_native(&mut sampled, &mut file); }
+            let clock = match owner {
+                NativeOwner::Layer(id) => tl.layer(id).and_then(|layer| layer.display_clock(frame)).unwrap_or(frame),
+                NativeOwner::Symbol(_) => frame,
+            };
+            let time = subframe.filter(|_| clock == frame).unwrap_or(clock as f32);
+            let (sampled, mut file) = if let Some(scope) = cx.puppet && (matches!(owner, NativeOwner::Symbol(_)) || crate::puppet::visible_layer(tl,layer)) {
+                scope.sample_native(obj,time+1.0,instance)?
+            } else {obj.sampled(time+1.0,instance)?};
             if !sampled.visible || sampled.opacity == 0.0 { return Ok((sampled, Vec::new())); }
-            crate::native_motion::apply_bone_anchors(&mut file, obj, doc, tl, frame)?;
+            if let Some((arm, pose)) = layer_pose {
+                crate::native_motion::apply_layer_skeleton(&mut file, &sampled, arm, pose)?;
+            } else {
+                crate::native_motion::apply_legacy_bone_anchors(&mut file, &sampled, tl, frame)?;
+            }
+            doc.hide_transient_debris(obj.id,&mut file);
             let previews = if matches!(sampled.representation, crate::NativeRepresentation::Region { .. }) {
                 // Inherited transforms can enlarge a Region even when its own
                 // matrix is unchanged. Evaluate at the resulting pixel density.
@@ -1419,6 +1557,9 @@ pub(crate) fn graphic_frame(mode: crate::LoopMode, frame: u32, start: u32, first
 /// The layer an element is drawn on, as [`eval_element`] needs it.
 #[derive(Clone, Copy)]
 struct LayerCtx<'a> {
+    timeline: &'a Timeline,
+    host_frame: u32,
+    host_view: Affine,
     layer: &'a Layer,
     frame: u32,
     /// Fractional display clock, only while rendering temporal shutter samples.
@@ -1439,7 +1580,7 @@ fn eval_element(doc: &Document, cx: &Ctx<'_>, lc: &LayerCtx<'_>, el: &Element, o
     if !cx.work.visit(el) {
         return;
     }
-    let LayerCtx { layer, frame, sample_time, kf_start, clip, masks, guide, outline: layer_outline, xf: layer_xf } = *lc;
+    let LayerCtx { layer, frame, sample_time, kf_start, clip, masks, guide, outline: layer_outline, xf: layer_xf, .. } = *lc;
     // In the player, a symbol instance has its own path, and maybe properties a script set.
     let child = match (&el.kind, play) {
         (ElementKind::Symbol { .. }, Some(p)) => Some(p.child(el.id)),
@@ -1558,7 +1699,7 @@ fn eval_element(doc: &Document, cx: &Ctx<'_>, lc: &LayerCtx<'_>, el: &Element, o
             } else {
                 (color, cx.group)
             };
-            let inner = Ctx { color, depth: cx.depth + 1, root: Some((root_layer, root_el)), group, slice: None, camera: None, puppet: None, ..*cx };
+            let inner = Ctx { color, depth: cx.depth + 1, root: Some((root_layer, root_el)), group, slice: None, camera: None, puppet: None, puppet_instance: false, ..*cx };
             let lc = LayerCtx { xf, ..*lc };
             for m in members.layers.iter().rev().filter(|l| l.visible && l.kind != LayerKind::Guide).filter_map(|l| l.keyframe_at(0)).flat_map(|k| k.elements.iter()) {
                 eval_element(doc, &inner, &lc, m, out, play);
@@ -1621,7 +1762,11 @@ fn eval_element(doc: &Document, cx: &Ctx<'_>, lc: &LayerCtx<'_>, el: &Element, o
             };
             // A symbol with 9-slice guides, scaled: its shapes are sliced (ADR 0055).
             let slice = crate::nine_slice::slicing(doc, sym, &el.transform).map(|s| Slicing { post: layer_xf.mul(&s.post), ..s });
-            let inner = Ctx { work: cx.work, xf, color, depth: cx.depth + 1, root: Some((root_layer, root_el)), outline: layer_outline, stage: cx.stage, clip, masks, guide, group, camera: None, slice, puppet: crate::puppet::Scope::new(sym, playback, local) };
+            // Sample the containing timeline at its own clock, before switching to the phase.
+            let puppet=crate::puppet::Scope::new(sym,playback,local);
+            let external=external_drivers(doc,lc.timeline,lc.host_frame,el.id,xf,lc.host_view,cx.puppet,puppet);
+            let puppet=puppet.map(|scope|scope.with_external(&external));
+            let inner = Ctx { work: cx.work, xf, color, depth: cx.depth + 1, root: Some((root_layer, root_el)), outline: layer_outline, stage: cx.stage, clip, masks, guide, group, camera: None, slice, puppet, puppet_instance: playback.puppet_phase == Some(local) && crate::puppet::ready(sym) };
             // A symbol is not a still image: its own tween phase must follow the
             // shutter sample. The integer local frame keeps looping/instance-start
             // semantics; only its fractional remainder is carried into the child.

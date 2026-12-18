@@ -85,3 +85,7 @@ See [embedded compositor verification](composecraft-context.md#integration--veri
 ## Upstream discussion versus release acceptance
 
 There is sufficient evidence to start an engineering discussion now. This is not a request to accept every change or a claim of production certification. The maintainers' chosen target revision, contribution boundaries, dependency/licensing policy, compatibility requirements and review process should guide preparation of an actual contribution. Before releasing a concrete new binary, record its source and dependency lock, complete appropriate workspace and targeted tests, and repeat affected integration checks. Do not reuse historical test counts as evidence for untested code. Do not publish or push without explicit authorization.
+
+## AC-R276 documentation review (2026-12-18)
+
+Current source inventory: supplied AC-R261 plus AC-R262–R275. Documentation only; no Cargo build, tests, GUI acceptance, performance measurements or upstream HEAD comparison performed. Earlier acceptance records remain historical. See [current handoff](developer-handoff-r276.md).

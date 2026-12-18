@@ -46,16 +46,13 @@ pub(crate) fn console_has_keyboard(ctx: &egui::Context) -> bool {
     let editor = editor_id(ctx, tab);
     let output = field_id(ctx, "output");
     let path = field_id(ctx, "path");
-    ctx.memory(|m| m.has_focus(editor) || m.has_focus(output) || m.has_focus(path))
+    let preview = editor.with("preview");
+    ctx.memory(|m| m.has_focus(editor) || m.has_focus(preview) || m.has_focus(output) || m.has_focus(path))
 }
 
+use crate::text_clipboard::prepare_text_keys;
+#[cfg(test)]
 use crate::text_clipboard::normalize_edit_events;
-
-fn prepare_text_keys(ui: &Ui, id: Id, read_only: bool) {
-    if ui.memory(|m| m.has_focus(id)) {
-        ui.input_mut(|i| normalize_edit_events(&mut i.events, read_only, crate::platform::clipboard_text));
-    }
-}
 
 fn char_byte(text: &str, index: usize) -> usize {
     text.char_indices().nth(index).map_or(text.len(), |(at, _)| at)
@@ -73,14 +70,6 @@ fn selection(ui: &Ui, id: Id, text: &str) -> (usize, usize) {
 
 fn selected_or_all(text: &str, range: (usize, usize)) -> &str {
     if range.0 == range.1 { text } else { &text[char_byte(text, range.0)..char_byte(text, range.1)] }
-}
-
-fn set_cursor(ui: &Ui, id: Id, at: usize) {
-    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
-        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(at))));
-        state.store(ui.ctx(), id);
-    }
-    ui.memory_mut(|m| m.request_focus(id));
 }
 
 fn set_all(ui: &Ui, id: Id, n: usize) {
@@ -373,67 +362,222 @@ fn clear_output() {
     });
 }
 
+#[path = "python_console_edit.rs"]
+mod edit;
+
 #[derive(Clone, Copy)]
-enum EditorAction { Load, Save, Run, Copy, Cut, Paste, SelectAll }
+enum EditorAction { Load, Save, Run, Copy, Cut, Paste, SelectAll, Comment, Inline, Expand }
 
 fn editor(ui: &mut Ui, source: &mut String, tab: u64, action: Option<EditorAction>) -> (Option<String>, bool) {
-    let id = editor_id(ui.ctx(), tab);
+    use egui::{Event, Key};
+    let base = editor_id(ui.ctx(), tab);
+    let fold_key = base.with("folds");
+    let mut folds = ui.data(|d| d.get_temp::<edit::Folds>(fold_key)).unwrap_or_default();
+    let mut view = edit::View::new(source, &folds);
+    let folded_id = base.with("preview");
+    let mut id = if view.folded() { folded_id } else { base };
+    let pending = base.with("menu_action");
+    let mut command = action.or_else(|| ui.data_mut(|d| d.remove_temp::<Option<EditorAction>>(pending).flatten()));
+    let focused = ui.memory(|m| m.has_focus(id));
     prepare_text_keys(ui, id, false);
-    let before = selection(ui, id, source);
-    let keyboard_run = ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
-    let run = matches!(action, Some(EditorAction::Run)) || (action.is_none() && keyboard_run);
-    let mut new_cursor = None;
-    let mut select_all = false;
-    match action {
-        Some(EditorAction::Copy) => {
-            ui.ctx().copy_text(selected_or_all(source, before).to_owned());
-            ui.memory_mut(|m| m.request_focus(id));
-        }
-        Some(EditorAction::Cut) if before.0 != before.1 => {
-            ui.ctx().copy_text(selected_or_all(source, before).to_owned());
-            new_cursor = Some(replace_selection(source, before, ""));
-        }
-        Some(EditorAction::Paste) => {
-            if let Some(text) = crate::platform::clipboard_text() {
-                let text = text.replace("\r\n", "\n").replace('\r', "\n");
-                new_cursor = Some(replace_selection(source, before, &text));
+    let menu_range = base.with("menu_range");
+    let current = view.range(selection(ui, id, &view.text));
+    let before = if command.is_some() && action.is_none() {
+        ui.data(|d| d.get_temp::<(usize,usize)>(menu_range)).unwrap_or(current)
+    } else { current };
+    let marker = base.with("inline_comment");
+    let inline_at = ui.data(|d| d.get_temp::<usize>(marker));
+    let mut paste = None;
+    let mut typing = false;
+    if focused {
+        ui.input_mut(|input| {
+            input.events.retain(|event| {
+                match event {
+                    Event::Copy => command = Some(EditorAction::Copy),
+                    Event::Cut => command = Some(EditorAction::Cut),
+                    Event::Paste(text) => { paste = Some(text.clone()); command = Some(EditorAction::Paste); }
+                    Event::Key { key, physical_key, modifiers, pressed: true, .. }
+                        if (modifiers.command || modifiers.ctrl) && !modifiers.alt &&
+                           (*key == Key::Slash || *physical_key == Some(Key::Slash)) => {
+                            command = Some(EditorAction::Comment);
+                        }
+                    Event::Key { key: Key::Enter, modifiers, pressed: true, .. }
+                        if modifiers.command || modifiers.ctrl => command = Some(EditorAction::Run),
+                    Event::Text(t) if matches!(command, Some(EditorAction::Comment)) && t == "/" => {}
+                    Event::Key { key: Key::Backspace | Key::Delete | Key::Enter | Key::Tab | Key::Z | Key::Y, pressed: true, .. }
+                    | Event::Text(_) | Event::Ime(_) => { typing = true; return true; }
+                    _ => return true,
+                }
+                false
+            });
+        });
+    }
+    let run = matches!(command, Some(EditorAction::Run)).then(|| selected_or_all(source, before).to_owned());
+    let mut changed = false;
+    let original_lines = if view.folded() { source.bytes().filter(|&c| c == b'\n').count() } else { 0 };
+    let mut next = None;
+    if command.is_some() { ui.memory_mut(|m| m.request_focus(id)); }
+    let expand = matches!(command, Some(EditorAction::Expand));
+    let mut toggle = None;
+    let mut range = before;
+    match command {
+        Some(EditorAction::Copy | EditorAction::Cut) => {
+            if before.0 != before.1 || matches!(command, Some(EditorAction::Copy)) {
+                ui.ctx().copy_text(selected_or_all(source, before).to_owned());
+                if matches!(command, Some(EditorAction::Cut)) {
+                    let at = replace_selection(source, before, "");
+                    next = Some((at, at));
+                }
             }
         }
-        Some(EditorAction::SelectAll) => select_all = true,
+        Some(EditorAction::Paste) => {
+            if let Some(text) = paste.or_else(crate::platform::clipboard_text).filter(|s| !s.is_empty()) {
+                let text = text.replace("\r\n", "\n").replace('\r', "\n");
+                let at = replace_selection(source, before, &text);
+                next = Some((at, at));
+            }
+        }
+        Some(EditorAction::Comment | EditorAction::Inline) => {
+            let inline = matches!(command, Some(EditorAction::Inline)) ||
+                (before.0 == before.1 && inline_at == Some(before.0) && source[char_byte(source, before.0)..].starts_with('#'));
+            let inserting = inline && !source[char_byte(source, before.0)..].starts_with('#');
+            next = Some(edit::comment(source, before, inline));
+            ui.data_mut(|d| {
+                d.remove::<usize>(marker);
+                if inserting { d.insert_temp(marker, before.0); }
+            });
+        }
+        Some(EditorAction::SelectAll) => set_all(ui, id, view.text.chars().count()),
         _ => {}
     }
-    let run_source = run.then(|| selected_or_all(source, before).to_owned());
-    // The scroll area is bounded by its pane; long scripts cannot push the splitter.
+    // Only the complete source may ever be mutable or enter the undo history.
+    // Use a separate read-only TextEdit for a collapsed view.
+    let editing = next.is_some() || typing;
+    let restore = view.folded() && editing && !expand;
+    let line_at = |at| view.lines[view.lines.partition_point(|l| view.full(l.at) <= at).saturating_sub(1)].number;
+    let (start_line, end_line) = if restore { (line_at(before.0), line_at(before.1)) } else { (0, 0) };
+    if view.folded() && (editing || expand) {
+        id = base;
+        edit::select(ui, id, before.0, before.1);
+        if expand { folds.0.clear(); }
+        if next.is_none() { view = edit::View::new(source, &edit::Folds::default()); }
+    }
+    if let Some((a,b)) = next {
+        edit::select(ui, id, a, b);
+        changed = true;
+        view = edit::View::new(source, &edit::Folds::default());
+    }
     let area = ui.available_rect_before_wrap();
+    let font = edit::font(ui, area);
     let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap: f32| {
-        let job = python_job(buf.as_str(), wrap, T.dark);
+        let mut job = python_job(buf.as_str(), wrap, T.dark);
+        for section in &mut job.sections { section.format.font_id.size = font.size; }
         ui.fonts_mut(|f| f.layout_job(job))
     };
-    // The stationary frame belongs to the viewport, not the scrolling text widget.
     ui.painter().rect_filled(area, 2.0, T.field);
+    let mut caret = None;
     let response: Response = ui.scope(|ui| {
         ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
         egui::ScrollArea::vertical().id_salt(("python_editor_scroll", tab)).auto_shrink([false, false])
             .max_height(area.height().max(1.0)).show(ui, |ui| {
-                let width = ui.available_width().max(1.0);
-                ui.add(egui::TextEdit::multiline(source).id(id).code_editor().font(editor_font())
-                    .frame(egui::Frame::NONE).margin(egui::Margin::same(4)).desired_width(width).desired_rows(12)
-                    .min_size(vec2(width, (area.height() - 8.0).max(0.0)))
-                    .layouter(&mut layouter).hint_text(tr!("Python script"))).named(tr!("Python script"))
+                let gutter = 23.0 + font.size * 0.65 * view.lines.last().map_or(2, |l| (l.number+1).to_string().len().max(2)) as f32;
+                let left = ui.cursor().left();
+                let width = (ui.available_width() - gutter).max(1.0);
+                let mut preview = view.text.as_str();
+                let field = if view.folded() { egui::TextEdit::multiline(&mut preview) } else { egui::TextEdit::multiline(&mut *source) };
+                let output = ui.horizontal_top(|ui| {
+                    ui.add_space(gutter);
+                    field.id(id).code_editor().font(font.clone())
+                        .frame(egui::Frame::NONE).margin(egui::Margin::same(4)).desired_width(width)
+                        .desired_rows(12).min_size(vec2(width, (area.height()-8.0).max(0.0)))
+                        .layouter(&mut layouter).hint_text(tr!("Python script")).show(ui)
+                }).inner;
+                let height = ui.fonts_mut(|f| f.row_height(&font));
+                let pos = |i| output.galley.pos_from_cursor(egui::text::CCursor::new(i)).translate(output.galley_pos.to_vec2());
+                if output.response.has_focus() && let Some(r) = output.cursor_range {
+                    let rect = output.galley.pos_from_cursor(r.primary).translate(output.galley_pos.to_vec2());
+                    caret = Some((rect, height, ui.clip_rect()));
+                }
+                if !output.response.changed() {
+                    let clip = ui.clip_rect();
+                    let first = view.lines.partition_point(|line| pos(line.at).bottom() < clip.top() - height);
+                    for line in &view.lines[first..] {
+                        let y = pos(line.at).top() + height * 0.5;
+                        if y > clip.bottom()+height { break; }
+                        let x = left + gutter - 18.0;
+                        ui.painter().text(pos2(x-2.0, y), egui::Align2::RIGHT_CENTER, (line.number+1).to_string(),
+                            FontId::monospace(font.size * 0.9), T.text_dim);
+                        if !line.block { continue; }
+                        let button = Rect::from_center_size(pos2(x+9.0, y), vec2(17.0, height));
+                        let hit = ui.interact(button, base.with(("fold", line.number)), egui::Sense::click());
+                        ui.painter().text(button.center(), egui::Align2::CENTER_CENTER, if line.closed { "+" } else { "−" },
+                            FontId::monospace(font.size), if hit.hovered() { T.accent } else { T.text });
+                        if hit.clicked() { toggle = Some(line.number); }
+                        if line.closed {
+                            let end = pos(line.end);
+                            let w = font.size * 1.9;
+                            let rect = Rect::from_min_size(pos2((end.left()+6.0).min(output.response.rect.right()-w-2.0), end.top()), vec2(w,height));
+                            ui.painter().rect_filled(rect, 3.0, T.field);
+                            ui.painter().rect_stroke(rect, 3.0, Stroke::new(1.0, T.accent), egui::StrokeKind::Inside);
+                            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "…", FontId::proportional(font.size), T.text);
+                            if ui.interact(rect, base.with(("expand",line.number)), egui::Sense::click()).clicked() { toggle = Some(line.number); }
+                        }
+                    }
+                }
+                <Response as Clone>::clone(&output.response).named(tr!("Python script"))
             }).inner
     }).inner;
+    if response.secondary_clicked() {
+        ui.data_mut(|d| d.insert_temp(menu_range, before));
+    }
+    response.context_menu(|ui| {
+        for (name, act) in [
+            ("Cut    Ctrl+X", EditorAction::Cut), ("Copy    Ctrl+C", EditorAction::Copy),
+            ("Paste    Ctrl+V", EditorAction::Paste), ("Select all    Ctrl+A", EditorAction::SelectAll),
+            ("Toggle line comment    Ctrl+/", EditorAction::Comment),
+            ("Toggle comment at cursor", EditorAction::Inline), ("Expand all", EditorAction::Expand),
+        ] {
+            if ui.button(name).clicked() {
+                ui.data_mut(|d| d.insert_temp(pending, Some(act)));
+                ui.close();
+                ui.ctx().request_repaint();
+            }
+        }
+    });
     ui.painter().rect_stroke(area, 2.0, Stroke::new(1.0, if response.has_focus() { T.accent } else { T.separator }), egui::StrokeKind::Inside);
-    let mut changed = response.changed();
-    if let Some(at) = new_cursor { set_cursor(ui, id, at); changed = true; }
-    if select_all { set_all(ui, id, source.chars().count()); }
-    (run_source, changed)
+    if let Some((rect, height, clip)) = caret {
+        let color = if T.dark { Color32::WHITE } else { Color32::BLACK };
+        let painter = ui.painter().with_clip_rect(area.intersect(clip));
+        painter.line_segment([rect.left_top(), pos2(rect.left(), rect.top() + rect.height().max(height))], Stroke::new(2.0, color));
+    }
+    if restore || toggle.is_some() {
+        if restore {
+            range = selection(ui, base, source);
+            let count = source.bytes().filter(|&c| c == b'\n').count();
+            let shift = count as isize - original_lines as isize;
+            folds.0.retain_mut(|n| {
+                if *n > end_line { *n = n.saturating_add_signed(shift); true } else { *n < start_line }
+            });
+        }
+        if let Some(n) = toggle {
+            if folds.0.contains(&n) { folds.0.retain(|&v| v != n); } else { folds.0.push(n); }
+        }
+        let new = edit::View::new(source, &folds);
+        let target = if new.folded() { folded_id } else { base };
+        edit::select(ui, target, new.visible(range.0), new.visible(range.1));
+        ui.ctx().request_repaint();
+    }
+    ui.data_mut(|d| d.insert_temp(fold_key, folds));
+    (run, changed || response.changed())
 }
 
 fn output(ui: &mut Ui) {
     let id = field_id(ui.ctx(), "output");
     prepare_text_keys(ui, id, true);
     let rows = snapshot();
-    let job = transcript_job(&rows);
+    let font_size = edit::font(ui, ui.available_rect_before_wrap()).size;
+    let mut job = transcript_job(&rows);
+    for section in &mut job.sections { section.format.font_id.size = font_size; }
     let range = selection(ui, id, &job.text);
     let mut clear = ui.memory(|m| m.has_focus(id)) && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::L));
     let mut all = false;
@@ -466,7 +610,7 @@ fn output(ui: &mut Ui) {
         egui::ScrollArea::vertical().id_salt("python_output_scroll").auto_shrink([false, false]).stick_to_bottom(true)
             .max_height(area.height().max(1.0)).show(ui, |ui| {
                 let width = ui.available_width().max(1.0);
-                ui.add(egui::TextEdit::multiline(&mut plain).id(id).font(FontId::monospace(FONT)).desired_width(width)
+                ui.add(egui::TextEdit::multiline(&mut plain).id(id).font(FontId::monospace(font_size)).desired_width(width)
                     .frame(egui::Frame::NONE).margin(egui::Margin::same(4)).desired_rows(1)
                     .min_size(vec2(width, (area.height() - 8.0).max(0.0))).layouter(&mut layouter)).named(tr!("Python output"));
             });
@@ -479,7 +623,7 @@ fn output(ui: &mut Ui) {
 fn switch_tab(ui: &Ui, r: &mut Runtime, id: u64) {
     if r.data.active != id {
         let old = editor_id(ui.ctx(), r.data.active);
-        ui.memory_mut(|m| m.surrender_focus(old));
+        ui.memory_mut(|m| { m.surrender_focus(old); m.surrender_focus(old.with("preview")); });
         r.data.active = id;
         r.dirty = true;
     }
@@ -547,7 +691,8 @@ fn editor_toolbar(ui: &mut Ui, r: &mut Runtime) -> Option<EditorAction> {
 }
 fn close_tab(ui: &Ui, r: &mut Runtime, id: u64) {
     r.data.close(id);
-    ui.memory_mut(|m| m.surrender_focus(editor_id(ui.ctx(), id)));
+    let field = editor_id(ui.ctx(), id);
+    ui.memory_mut(|m| { m.surrender_focus(field); m.surrender_focus(field.with("preview")); });
     r.dirty = true;
     r.flush(true);
 }

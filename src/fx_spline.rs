@@ -1,7 +1,7 @@
 //! Shared FX profile editor. Normal FX curves use clamped NURBS; Colored NURBS
 //! tune profiles use the shape-preserving monotone cubic of Craft NURBS.
 use anicraft_engine::doc::fx_curve::{FxCurve, MAX_FX_CURVE_POINTS};
-use egui::{self, Color32, DragValue, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
+use egui::{self, Color32, Id, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
@@ -118,9 +118,9 @@ fn canvas(ui: &mut egui::Ui, key: Id, curve: &mut FxCurve, mode: SplineInterpola
         let lo = if edge { curve.points[selected][0] } else { curve.points[selected - 1][0] + 0.0001 };
         let hi = if edge { curve.points[selected][0] } else { curve.points[selected + 1][0] - 0.0001 };
         ui.label("X");
-        changed |= ui.add_enabled(!edge, DragValue::new(&mut curve.points[selected][0]).speed(0.002).range(lo..=hi.max(lo)).fixed_decimals(3)).changed();
+        changed |= ui.add_enabled(!edge, crate::numeric_drag::DragValue::new(&mut curve.points[selected][0]).speed(0.002).range(lo..=hi.max(lo)).fixed_decimals(3)).changed();
         ui.label("Y");
-        changed |= ui.add_enabled(!edge || !lock_ends, DragValue::new(&mut curve.points[selected][1]).speed(0.005).range(0.0..=1.0).fixed_decimals(3)).changed();
+        changed |= ui.add_enabled(!edge || !lock_ends, crate::numeric_drag::DragValue::new(&mut curve.points[selected][1]).speed(0.005).range(0.0..=1.0).fixed_decimals(3)).changed();
         if ui.add_enabled(curve.points.len() < MAX_FX_CURVE_POINTS, egui::Button::new("+")).on_hover_text(match mode {
             SplineInterpolation::ClampedNurbs => tr!("Insert control vertex without altering the curve"),
             SplineInterpolation::MonotoneCubic => tr!("Insert a sampled profile point (adjacent tangents may change)"),

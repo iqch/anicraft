@@ -190,7 +190,7 @@ pub fn panel_icon(p: Panel) -> Icon {
         Panel::Actions => Icon::PanelActions,
         Panel::Output => Icon::PanelOutput,
         Panel::Tools => Icon::Select,
-        Panel::PythonConsole => Icon::PanelOutput,
+        Panel::PythonConsole | Panel::PuppetUiEditor => Icon::PanelOutput,
     }
 }
 
@@ -1129,6 +1129,7 @@ pub fn panel_body(app: &mut App, ui: &mut egui::Ui, p: Panel) {
                 pad(12, 8).show(ui, |ui| crate::layer_depth::panel(app, ui))
             });
         }
+        Panel::PuppetUiEditor => crate::puppet_ui::layout_editor_panel(app, ui),
         Panel::PythonConsole => {
             #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
             crate::python::console(app, ui);

@@ -891,7 +891,7 @@ fn fields(ui: &mut egui::Ui, a: &mut Action, cx: &Choices<'_>) -> Option<bool> {
                     FrameRef::Number(n) => {
                         let max = resolved.map_or(anicraft_engine::MAX_FRAME, |(tl, _)| tl.frame_count());
                         let mut shown = *n + 1;
-                        if with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut shown).range(1..=max.max(1)).speed(0.2))).named(tr!("Frame number")).changed() {
+                        if with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut shown).range(1..=max.max(1)).speed(0.2))).named(tr!("Frame number")).changed() {
                             *n = shown.saturating_sub(1);
                             changed = Some(true);
                         }
@@ -966,7 +966,7 @@ fn fields(ui: &mut egui::Ui, a: &mut Action, cx: &Choices<'_>) -> Option<bool> {
                     }
                     Property::Alpha => {
                         let mut pct = *value * 100.0;
-                        if with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut pct).range(0.0..=100.0).suffix(" %").speed(0.5).max_decimals(0))).named(tr!("Alpha")).changed() {
+                        if with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut pct).range(0.0..=100.0).suffix(" %").speed(0.5).max_decimals(0))).named(tr!("Alpha")).changed() {
                             *value = pct / 100.0;
                             changed = Some(true);
                         }
@@ -978,7 +978,7 @@ fn fields(ui: &mut egui::Ui, a: &mut Action, cx: &Choices<'_>) -> Option<bool> {
                             Property::X | Property::Y => " px",
                             _ => " ×",
                         };
-                        if with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(value).range(lo..=hi).suffix(suffix).speed(0.5).max_decimals(2))).named(crate::i18n::t(p.label())).changed() {
+                        if with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(value).range(lo..=hi).suffix(suffix).speed(0.5).max_decimals(2))).named(crate::i18n::t(p.label())).changed() {
                             changed = Some(true);
                         }
                     }

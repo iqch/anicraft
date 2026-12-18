@@ -352,8 +352,8 @@ pub fn props(app: &mut App, ui: &mut egui::Ui, row: impl Fn(&mut egui::Ui, &str,
         });
     }
     row(ui, tr!("Taper"), &mut |ui| {
-        ui.add(egui::DragValue::new(&mut o.taper_start).suffix(" %").speed(0.5).range(0.0..=50.0).max_decimals(0)).named(tr!("Taper at the start")).on_hover_text(tr!("How much of the stroke swells from a point at its start"));
-        ui.add(egui::DragValue::new(&mut o.taper_end).suffix(" %").speed(0.5).range(0.0..=50.0).max_decimals(0)).named(tr!("Taper at the end")).on_hover_text(tr!("How much of the stroke thins to a point at its end"));
+        ui.add(crate::numeric_drag::DragValue::new(&mut o.taper_start).suffix(" %").speed(0.5).range(0.0..=50.0).max_decimals(0)).named(tr!("Taper at the start")).on_hover_text(tr!("How much of the stroke swells from a point at its start"));
+        ui.add(crate::numeric_drag::DragValue::new(&mut o.taper_end).suffix(" %").speed(0.5).range(0.0..=50.0).max_decimals(0)).named(tr!("Taper at the end")).on_hover_text(tr!("How much of the stroke thins to a point at its end"));
     });
     if !as_stroke {
         row(ui, tr!("Spacing"), &mut |ui| {
@@ -363,19 +363,19 @@ pub fn props(app: &mut App, ui: &mut egui::Ui, row: impl Fn(&mut egui::Ui, &str,
             }
             // A field of its own while off, so its range never turns a continuous stroke into dabs.
             let mut gap = if dabs { o.spacing } else { 150.0 };
-            if ui.add_enabled(dabs, egui::DragValue::new(&mut gap).suffix(" %").speed(1.0).range(5.0..=1000.0).max_decimals(0)).named(tr!("Dab spacing")).on_hover_text(tr!("The distance between dabs, as a part of the size")).changed() && dabs {
+            if ui.add_enabled(dabs, crate::numeric_drag::DragValue::new(&mut gap).suffix(" %").speed(1.0).range(5.0..=1000.0).max_decimals(0)).named(tr!("Dab spacing")).on_hover_text(tr!("The distance between dabs, as a part of the size")).changed() && dabs {
                 o.spacing = gap;
             }
         });
         row(ui, tr!("Rough edge"), &mut |ui| {
-            ui.add(egui::DragValue::new(&mut o.jitter).suffix(" %").speed(0.5).range(0.0..=50.0).max_decimals(0)).named(tr!("Rough edge")).on_hover_text(tr!("Wears the edge in by up to this part of the size, like chalk. The same every time"));
+            ui.add(crate::numeric_drag::DragValue::new(&mut o.jitter).suffix(" %").speed(0.5).range(0.0..=50.0).max_decimals(0)).named(tr!("Rough edge")).on_hover_text(tr!("Wears the edge in by up to this part of the size, like chalk. The same every time"));
         });
         // Textured brushes (ADR 0093): still vector paint.
         row(ui, tr!("Texture"), &mut |ui| {
-            ui.add(egui::DragValue::new(&mut o.texture).suffix(" %").speed(0.5).range(0.0..=100.0).max_decimals(0)).named(tr!("Texture")).on_hover_text(tr!("A paper grain shows through the paint, like charcoal on rough paper. The grain stays put on the stage, so strokes over each other share it"));
+            ui.add(crate::numeric_drag::DragValue::new(&mut o.texture).suffix(" %").speed(0.5).range(0.0..=100.0).max_decimals(0)).named(tr!("Texture")).on_hover_text(tr!("A paper grain shows through the paint, like charcoal on rough paper. The grain stays put on the stage, so strokes over each other share it"));
         });
         row(ui, tr!("Scatter"), &mut |ui| {
-            ui.add(egui::DragValue::new(&mut o.scatter).suffix(" %").speed(1.0).range(0.0..=200.0).max_decimals(0)).named(tr!("Scatter")).on_hover_text(tr!("Throws dabs either side of the stroke, up to this part of the size away, and varies their size: spatter and stipple"));
+            ui.add(crate::numeric_drag::DragValue::new(&mut o.scatter).suffix(" %").speed(1.0).range(0.0..=200.0).max_decimals(0)).named(tr!("Scatter")).on_hover_text(tr!("Throws dabs either side of the stroke, up to this part of the size away, and varies their size: spatter and stipple"));
         });
     }
 }

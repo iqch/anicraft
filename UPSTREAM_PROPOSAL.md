@@ -1,11 +1,11 @@
 # AniCraft: production workflow extensions and upstream collaboration proposal
 
-**Final discussion package · 2026-12-16 · AC-R241 (source candidate with animated NURBS attachments, phased Debris and editor polish)**
+**Final discussion package · 2026-12-18 · AC-R279 (documentation for AC-R275 runtime source)**
 **Upstream:** [storytold/anicraft](https://github.com/storytold/anicraft) · **Fork:** [iqch/anicraft](https://github.com/iqch/anicraft)
 
 This proposal describes the production-oriented work in our fork and invites an architectural discussion with the maintainers. It is not a request to merge the entire fork, replace upstream's workflow, or accept every external dependency. We would like to determine which ideas fit AniCraft, which interfaces would be useful to upstream, and how to separate any contributions into reviewable changes.
 
-Start with the [issue text](docs/iqch/upstream-issue.md), [developer handoff](docs/iqch/developer-handoff-r240.md) and [engineering index](docs/iqch/README.md). The current source inventory is based on the supplied AC-R234 tree plus the issued AC-R235–R241 deltas; R240 updates documentation only, R241 refines appearance, selection and Properties. The older [R211 handoff](docs/iqch/developer-handoff-r211.md) and [verification records](docs/iqch/verification.md) remain historical evidence. No current upstream HEAD or passing AC-R219–R241 build is asserted.
+Start with the [issue text](docs/iqch/upstream-issue.md), [developer handoff](docs/iqch/developer-handoff-r240.md) and [engineering index](docs/iqch/README.md). The current source inventory is based on the supplied AC-R261 tree plus the issued AC-R262–R275 deltas; R240 updates documentation only, R241 refines appearance, selection and Properties; R244–R248 extend scene copies, Puppet controller editing and rig workflow. The older [R211 handoff](docs/iqch/developer-handoff-r211.md) and [verification records](docs/iqch/verification.md) remain historical evidence. No current upstream HEAD or passing AC-R219–R275 build is asserted.
 
 ## 1. Production motivation
 
@@ -14,7 +14,11 @@ Our goal is to extend AniCraft into a connected 2D production workflow without d
 ## 2. Scene organization, timing and references
 
 - **External references:** namespaced external symbol libraries and scene documents, reusable linked instances, source inspection and reload, missing-link handling. The Reference Editor has per-source unload/delete/reload, immediately creates and selects a new reference, imports scenes by default and keeps its window bounded. See [references](docs/iqch/external-references.md) and [Reference Editor](docs/iqch/references-editor.md).
-- **Phase-local Puppet controls (R224–R226):** a prepared local MovieClip defines named phases and phase-specific externally editable numeric properties. Placed instances select a named phase and override declared values without modifying the Library definition. Initial direct-artwork implementation; R226 adds Motion Tween keys, compound property editors and direct child selection; recursive exposure and full property coverage remain pending. [Contract and acceptance](docs/iqch/puppet-controls.md).
+- **Phase-local Puppet controls (R224–R226):** a prepared local MovieClip defines named phases and phase-specific externally editable numeric properties. Placed instances select a named phase and override declared values without modifying the Library definition. Initial direct-artwork implementation; R226 adds Motion Tween keys, compound property editors and direct child selection; recursive exposure remains pending; native and LayerRig channels were added in later revisions. [Contract and acceptance](docs/iqch/puppet-controls.md).
+- **Copy Scene to MovieClip (R244):** Modify > Scene > Copy Scene to MovieClip creates an editable local Library symbol from the scene timeline, leaving the original untouched. Native NURBS and authored keys are copied; internal FX routing, bone anchors, effectors and data bindings are remapped. Nested Library assets and external inputs remain shared. Ordinary scenes without a camera are supported. Command: `scene.copy_to_movieclip` (`scene?`, `name?`).
+- **NURBS editing and Pin (R250)**. Multi-select attachment CVs, transform the set, hide transient Debris from output and constrain a MovieClip to a curve or an ordered pair/triple of CVs. AniCraft stores the constraints and flags locally in v17. No change to the Craft NURBS file format. [Workflow](README.md#ac-r250--nurbs-multi-edit-and-movieclip-pins).
+- **LayerRig evaluation (R249):** a modern Bones sublayer owns every drawable on its host layer, in the currently evaluated timeline, including MovieClips. The single host pose drives ordinary and native artwork; legacy anchor assignments cannot gate modern NURBS deformation. The source regression covers actual pixel/geometry changes, not just joint references. Runtime acceptance and the reported document repro remain pending.
+- **Puppet service-layer controllers (R245):** direct MovieClips on visible editor-only and Guide layers can expose numeric controls and opt in to per-phase selection. Selected Puppet instances show editor-only locators; exposed transforms drive layer parenting and clip-effector IK for ordinary artwork and Native NURBS. Locators remain outside the movie display list. [Workflow and limits](docs/iqch/puppet-controls.md#r245--service-layer-controllers).
 - **Linked Scene MovieClip:** a linked scene can be placed as one host-owned clip with full source-Stage transform bounds. Source layers, native curves and supported FX are rendered into a transient native-resolution source image. Picking a painted part selects the local clip rather than an element in the source. In Time, Out Time and Playing Speed are per-instance, including linked and armature MovieClips; source symbols remain transient/read-only. Puppet retains its authored fixed phase. See [R205](docs/progress/2026-12-09-ac-r205-linked-movieclip-selection-and-hydra-layout.md) and [R218](docs/progress/2026-12-10-ac-r218-movieclip-playing-speed.md).
 - **Extended Scene:** a local or externally referenced scene can be a base whose individual source layers are inherited into the derived Timeline. Inherited layers remain read-only and ordered; local artwork layers may be inserted between them. Visibility, motion blur, all FX and individual existing effects may be overridden locally. Persist overlays and overrides, not copies of the resolved base. This is distinct from placing a whole-scene MovieClip; the extended document may require format v10. Recursive foreign references, source time offsets and GPU FX parity need further validation. See [Scene Extension](docs/iqch/scene-extension.md).
 - **Layer timing:** independent scene duration and before/after authored-range modes Off, Hold and Continue support exposure without manufacturing artwork on empty layers. See [timing](docs/iqch/layer-boundaries-and-scene-duration.md).
@@ -37,7 +41,7 @@ Binding-only shape-preserving refinement adds derived CVs without rewriting auth
 
 ## 4. Modern LayerRig and character deformation
 
-A dedicated Bones child layer owns a shared named joint/bone hierarchy for its parent artwork. T-pose edits establish rest geometry and binding; animation uses the same Timeline. Joints may be free, hard pinned or softly sticky. IK favors continuity; joints have a keyed rotation channel shared by outgoing bones. Bone constraints, named joints and clip-driven position/rotation effectors support complex posing. The generated Locator MovieClip lives on an editor-only Effectors child layer and must not enter rendered pixels, FX, motion blur, sound or scripts.
+A dedicated Bones child layer owns a shared named joint/bone hierarchy for its parent artwork. T-pose edits establish rest geometry and binding; animation uses the same Timeline. Alt-drag a rest joint translates its descendant branch, including the entire connected skeleton when grabbing its root (R246); ordinary drag edits only the joint. The automation command `bone.set_joint_rest` accepts `subtree: true`. Authored artwork and stored animation keys remain unchanged. R247 adds exact-key skeletal change indicators and Reset to T-pose for selected bone channels, joint channels and bound effector targets through Properties, the Stage context menu and `bone.reset_pose`. Reset only the current authored key, not the rest bind or other keys; solver constraints and other active controllers still apply. Joints may be free, hard pinned or softly sticky. IK favors continuity; joints have a keyed rotation channel shared by outgoing bones. Bone constraints, named joints and clip-driven position/rotation effectors support complex posing. The generated Locator MovieClip lives on an editor-only Effectors child layer and must not enter rendered pixels, FX, motion blur, sound or scripts.
 
 Geodesic binding uses endpoint capture zones and interior distances; the alternative harmonic implementation uses a bounded 2D grid solve, including ribbon domains for open curves. Normalized weights, derived NURBS refinement, joint-local Pushup and post-skin Delta Mush support smoother deformation. This is not a complete physical rod/volume solver or triangular FEM implementation. Legacy rigs remain a supported, independently selectable authoring workflow; migration between systems is not automatic. A dedicated Motion Editor joint-rotation lane is not claimed.
 
@@ -64,7 +68,7 @@ The companion compositor repositories also contain a newer hybrid deferred-coord
 ## 7. Pipeline integration and automation
 
 - **VectorCraft exchange:** update/copy/raw transfer of supported vector/raster content, stable symbol refresh, top-level group as one symbol. [Exchange](docs/iqch/vectorcraft-exchange.md).
-- **Python:** optional embedded CPython, script startup paths and userSetup, multi-tab dockable editor/output, custom menu registration, PySide6 and asyncio integration, and addressed object API for documents/scenes/references/layers/keyframes/artwork, MB and FX. Python uses the native Engine validation/history rather than a second document model. [Embedding](docs/iqch/python-embedding.md), [Object API](docs/iqch/python-object-api.md).
+- **Python:** optional embedded CPython, script startup paths and userSetup, multi-tab dockable editor/output, custom menu registration, PySide6 and asyncio integration, and addressed object API for documents/scenes/references/layers/keyframes/artwork, MB and FX. `anicraft.ui.selection` exposes selected authored artwork as Python objects. Python uses the native Engine validation/history rather than a second document model. [Embedding](docs/iqch/python-embedding.md), [Object API](docs/iqch/python-object-api.md).
 - **MCP / agent API:** structured reads and addressed edits, shared validation and revision checks; live GUI and headless document sessions have distinct transport/lifecycle. Direct GUI MCP is the current integration direction, not the historical CLI bridge. [Agent API](docs/iqch/agent-object-api.md), [Control protocol](docs/control-protocol.md).
 
 ## 8. Explicitly experimental or design-only
@@ -77,7 +81,7 @@ Phase-local Puppet numeric overrides were introduced in R224 and extended in R22
 
 Upstream's Rust-only and dependency preferences, optional Python/Qt, license/attribution and SDK distribution constraints are explicit review topics. New serialized references, Extended Scene and native object channels need version/round-trip and downgrade rules. Keep unsupported integrations feature-isolated and preserve ordinary vector editing, native builds without Python and the existing web build where possible.
 
-Historical merged Windows baseline and R74 Python 156/156 in-app checks are recorded in [verification](docs/iqch/verification.md), not repeated here. The latest supplied compositor R83 log passes workspace check, 26 OFX, 52 runtime and 113 core tests and 71/72 engine tests; R84 addresses the remaining Solid format error in source only. No full AC-R219–R241, CC-R155 or CORE-R84 acceptance run is available. A regression test present in source is not evidence it passed. See the [R240 acceptance matrix](docs/iqch/developer-handoff-r240.md).
+Historical merged Windows baseline and R74 Python 156/156 in-app checks are recorded in [verification](docs/iqch/verification.md), not repeated here. The latest supplied compositor R83 log passes workspace check, 26 OFX, 52 runtime and 113 core tests and 71/72 engine tests; R84 addresses the remaining Solid format error in source only. No full AC-R219–R275, CC-R155 or CORE-R84 acceptance run is available. A regression test present in source is not evidence it passed. See the [R240 acceptance matrix](docs/iqch/developer-handoff-r240.md).
 
 ## 10. Discussion and contribution approach
 
@@ -116,3 +120,59 @@ AC-R228 Puppet layout uses the existing animated parameter store. Matching-phase
 **AC-R240 — documentation synchronization:** consolidates R235–R239 without changing the runtime or dependencies. Shared-library Corner correction is a separate candidate and requires a verified host pin.
 
 **AC-R241 — Native NURBS editor polish:** live draft appearance and opacity, committed-curve appearance after completion without leaving Build, main-contour selection frames, and compact scrollable Properties rows. [Workflow](docs/iqch/native-nurbs-attachments.md#r241-appearance-and-compact-properties). No new dependency or portable document format. Tests added in source; Windows/GUI acceptance pending.
+
+
+**AC-R248 — Rigged scene copies, F8 and layer transfer.** Copy authored scene content independently, remap the skeleton and controller/Native IDs as a consistent graph, and create Native objects on a real timeline layer when editing symbols. Selectable service controllers are editor-rendered with their instance appearance and actual phase placement. F8 includes Native selection; the layer transfer command preserves stable object identity and authored animation, refusing overlaps or nonlinear splits that cannot be represented losslessly in the current shared-span tween model. Format v16 records editor-only status when a service controller is relocated. Static/source verification only; Windows build and GUI acceptance pending.
+
+
+## R270 — Named addresses
+
+Readable addresses prefer authored element and curve names, with #ID for unnamed objects. Dots, percent signs and hash signs in names are percent-escaped. Duplicate addresses are ambiguous; use the stable ID or legacy numeric address. LayerRig bone and joint channels are supported from R271; see the following section.
+
+
+### AC-R271: LayerRig Puppet channels
+
+In Puppet authoring mode, select a bone or joint outside T-pose and use its Properties Puppet P menu. Bone Angle and joint X, Y, Rotation, Pushup along, Pushup normal and Pushup scale are exposed through the existing channel API and JSON address resolver. Positions are in rig-local pixels, angles in degrees, scale is a multiplier. Joint positions use IK and obey pins and constraints; clip effectors run afterwards. Named addresses use the authored rig layer and bone/joint name, with numeric fallback and stable serialized IDs. Rest Pushup radius/falloff and legacy armatures are not exposed by this revision.
+
+## Current workflow additions (AC-R251–R275)
+
+- **Editing and animation:** Move to Layer also works in symbol editing; stage clipboard operations preserve authored artwork. Pinned clip rotation is additive to the pin frame. Rotation tracks retain authored turns rather than shortest-arc matrix interpolation; old matrix-only keys cannot recover lost turns. Native document v18 records the newer angle representation.
+- **Native NURBS:** Debris Cutout removes overlap from both closed fills; open base curves retain their previous behavior. Published attachment channels include domain, position, scale, Debris phase/normal offset, CV offsets/weights and supported color components. Single attachment rename remaps authored references; externally stored pasted IDs may need refreshing. Ctrl-check selects exclusively across both lists; attachment actions share one row.
+- **LayerRig:** batch CV position updates through Craft NURBS CN.016 API (publish CN.017 or later), cached rest geometry and Delta Mush, reusable smoothing buffers, inactive Pushup filtering, corner preservation and adaptive boundary sampling. No measured speedup is claimed.
+- **Puppet:** stable IDs and readable named addresses are accepted in Python and JSON; numeric aliases remain valid. Bone angle, joint X/Y/rotation, animated Pushup along/normal/scale, joint RGBA, constraint, effector and strength are publishable. Instance-local pose overrides precede clip effectors and skinning. Named host MovieClips can replace internal effectors; None disables, Revert restores. Default groups follow layer order, collapse by default and omit numeric suffixes for named clips; shape/curve headings retain layer context. Custom layouts keep their authored order.
+- **Python and UI authoring:** selection handles, live Puppet channels, clipboard shortcuts and context menus, line comments, line numbers, indentation-based folding and Ctrl+wheel console font sizing. Description fields share clipboard handling. Edit UI beside Phase edits only the controls array in a non-modal window with channel insertion, tag reference, validation and dirty-target prompts.
+
+See the [current engineering handoff](docs/iqch/developer-handoff-r276.md) for API examples, restrictions and verification boundaries. AC-R279 adds shared numeric drag fields: Ctrl ×4, Alt ×0.25, and safe viewport cursor wrapping for a primary monitor at desktop origin. AC-R279 also adds clickable Puppet UI tags and direct channel insertion. No new build or runtime acceptance is asserted.
+
+AC-R280 corrects the Puppet UI editor cursor index conversion for egui 0.37. No runtime acceptance run.
+
+AC-R281: T-pose is an authoring state of the directly edited timeline. Placed symbols and nested instances evaluate keyed poses, springs, effectors and skinning independently of the stored source T-pose. Movie evaluation ignores the authoring state.
+
+AC-R282: Bone and Joint Puppet publication menus are available in both T-pose and animation editing modes. Published defaults use the posed instance, not rest editing state.
+
+AC-R283: Windows numeric drags restore the cursor to the original press position on primary-button release, even after edge wrapping. Focus loss cancels restoration.
+
+AC-R284: Numeric drag uses continuous logical pointer coordinates and matching relative motion; monitor-edge teleport is excluded from both. Cursor restoration and modifiers remain unchanged. Runtime verification pending.
+
+### AC-R285 — Puppet clip selector and attachment addresses
+
+Named Pasted/Debris addresses use the attachment name; previous readable addresses and serialized IDs remain accepted. JSON `type: "clip"` selects a named host MovieClip for an exposed Effector channel. `opt` accepts a string or array; `effector` takes precedence over `local` (default) and includes None/Revert where applicable. Local displays layer.clip paths.
+
+### AC-R288 — Custom Puppet groups
+
+Custom JSON controls support `{"type":"group","name":"Head","controls":[...]}`. Groups are collapsed by default, preserve authored order and can contain nested groups (maximum 16 levels). Tabs remain top-level only. Groups do not change channel addresses or permissions. Hidden groups hide their descendants; property validators remain registered independently of visibility. Python buttons retain existing approval rules. Group boundaries break no-wrap rows. The UI editor offers `group` and `controls` (default `[]`) and validates nested entries.
+
+### AC-R287 — Puppet attachment groups
+
+All controls groups published attachment channels by Pasted / Debris and then by attachment name (ID fallback), with both levels collapsed by default. Component controls and CV labels remain intact; custom JSON layouts and channel addresses are unchanged.
+
+### AC-R286 — Puppet attachment paths and unknown widgets
+
+Attachment channel addresses use `layer.curve.debris.name.property` or `layer.curve.pasted.name.property`, with numeric fallback for unnamed attachments and `.CV N.` for control points. Earlier scalar JSON addresses remain accepted. Unknown or missing widget types display the literal `#` body as red italic text instead of rejecting the layout. Known widget types retain validation.
+
+
+Puppet UI Editor is a dockable workspace panel (Window > Puppet UI Editor), opened by Edit UI beside Phase. It can be tabbed beside Timeline/Python Console, floated or hidden; hiding retains the draft for the current session. Switching authored phases retains the Save/Discard/Cancel prompt.
+
+### Python host idle scheduling (AC-R290)
+
+The host stops periodic repaint requests when no Python tasks, callbacks or Qt application remain. Asyncio uses ready work and timer deadlines with a 50 ms pending-task I/O fallback; Qt retains 33 ms visible / 100 ms hidden servicing. New host work requests a repaint. No performance measurements yet.

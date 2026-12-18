@@ -186,6 +186,8 @@ impl Session {
     /// that follows a parent layer (ADR 0113) they are placed as the stage shows them.
     pub fn elements_on(&self, layer: LayerId) -> Vec<Arc<Element>> {
         let els = self.timeline().layer(layer).and_then(|l| evaluate_layer_elements_in(&self.doc, l, self.frame)).map(|(_, e)| e.into_owned()).unwrap_or_default();
+        let mut els=els;
+        if !self.doc.native_routing.clip_pins.is_empty() { anicraft_doc::native_pin::apply(&self.doc,self.timeline(),layer,self.frame,&mut els); }
         self.shown_on(layer, els)
     }
 

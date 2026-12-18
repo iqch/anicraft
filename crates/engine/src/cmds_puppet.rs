@@ -90,7 +90,10 @@ fn set_values(s:&mut Session,p:&Value)->Result<Value>{
         let c=control(row)?;
         let value=match row.get("value"){
             Some(Value::Null)=>None,
-            Some(v)=>{let n=v.as_f64().ok_or_else(||param("Puppet value must be numeric"))? as f32;if !c.field.accepts(n){return Err(param("Puppet value is outside its range"));}Some(n)},
+            Some(v)=>{let raw=v.as_f64().ok_or_else(||param("Puppet value must be numeric"))?;
+                let n=raw as f32;
+                if matches!(c.field,Field::JointConstraint|Field::JointEffector) && f64::from(n)!=raw{return Err(param("Invalid Puppet choice"));}
+                if !c.field.accepts(n){return Err(param("Puppet value is outside its range"));}Some(n)},
             None=>return Err(param("Expected value or null")),
         };
         if edits.iter().any(|(old,_)|*old==c){return Err(param("Duplicate Puppet control"));}
@@ -113,6 +116,10 @@ pub(crate) fn write_values(s:&mut Session,edits:&[(Control,Option<f32>)])->Resul
     for (c,value) in edits{
         if !key.puppet_controls.contains(c)||value.is_some_and(|v|!c.field.accepts(v)){return Err(state("Property is not exposed or value is invalid"));}
         let (_,default)=puppet::source_value(&s.doc,sym,phase,*c).ok_or_else(||state("Property unavailable"))?;
+        if c.field==Field::JointEffector && let Some(v)=*value && v>0.0
+            && !puppet::effector_choices(&s.doc,s.timeline(),s.frame,id).iter().any(|(clip,_)|clip.0==v as u64){
+            return Err(param("Choose a named MovieClip on the containing timeline"));
+        }
         validated.push((*c,*value,default));
     }
     // Motion tween keys live in its ordinary span, not on the source clip or on an isolated
@@ -226,36 +233,100 @@ fn set_ease(s:&mut Session,p:&Value)->Result<Value>{edit_tracks(s,p,false)}
 /// remains the parent so all changes are recorded against its host timeline and undo stack.
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct ChildSelection {pub parent_layer:LayerId,pub parent:anicraft_doc::ElementId,pub symbol:SymbolId,pub phase:u32,pub target:Target}
+fn controller_target(sym: &anicraft_doc::Symbol, layer: LayerId, id: anicraft_doc::ElementId) -> bool {
+    sym.timeline.is_editor_effector(id) || sym.timeline.layer(layer).is_some_and(|l| l.editor_only || l.kind == anicraft_doc::LayerKind::Guide)
+}
+
+fn selectable_target(doc: &anicraft_doc::Document, sym: &anicraft_doc::Symbol, frame: u32, key: &anicraft_doc::Keyframe, target: Target) -> bool {
+    let Target::Element { layer, .. } = target else { return false };
+    sym.scale_grid.is_none() && sym.timeline.layer(layer).is_some_and(|l| l.kind != anicraft_doc::LayerKind::Armature)
+        && sym.timeline.bone_sublayer(layer).is_none() && key.puppet_selectable.contains(&target)
+        && key.puppet_controls.iter().any(|c| c.target == target && puppet::source_value(doc,sym,frame,*c).is_some())
+        && puppet::child_movieclip(doc,sym,frame,target).is_some()
+}
+
 impl Session {
+    /// Read the actual drawn placement, not the un-guided or unbound properties
+    /// from the inspector. The same timeline-local sample is used for picking
+    /// and the overlay (layer parenting applied once).
+    fn puppet_parent_on(&self, layer: LayerId, id: anicraft_doc::ElementId) -> Option<Arc<anicraft_doc::Element>> {
+        let (_, elements) = anicraft_doc::evaluate_timeline_layer(&self.doc, self.timeline(), layer, self.frame)?;
+        self.shown_on(layer, elements.into_owned()).into_iter().find(|el| el.id == id)
+    }
     fn child_context(&self,sel:ChildSelection)->Option<(Arc<anicraft_doc::Element>,Arc<anicraft_doc::Element>)>{
         let selected=self.selected_elements();let [(lid,parent)]=selected.as_slice() else{return None};
         if *lid!=sel.parent_layer||parent.id!=sel.parent||!self.selectable(*lid){return None;}
+        let parent=self.puppet_parent_on(*lid,parent.id)?;
         let ElementKind::Symbol{symbol,playback,..}=&parent.kind else{return None};
         if *symbol!=sel.symbol||playback.puppet_phase!=Some(sel.phase){return None;}
         let sym=self.doc.library.iter().find(|s|s.id==*symbol&&puppet::ready(s))?;
         let key=puppet::phase(&sym.timeline,sel.phase)?;
-        let Target::Element{layer,..}=sel.target else{return None};
-        if sym.timeline.layer(layer)?.kind==anicraft_doc::LayerKind::Armature||sym.timeline.bone_sublayer(layer).is_some()||sym.scale_grid.is_some(){return None;}
-        if !key.puppet_selectable.contains(&sel.target)||!key.puppet_controls.iter().any(|c|c.target==sel.target&&puppet::source_value(&self.doc,sym,sel.phase,*c).is_some()){return None;}
+        if !selectable_target(&self.doc,sym,sel.phase,key,sel.target){return None;}
         let child=puppet::evaluated_child(&self.doc,sym,playback,sel.phase,sel.target)?;
         Some((parent.clone(),child))
     }
     pub fn puppet_child_target(&self)->Option<Target>{let sel=self.puppet_child?;self.child_context(sel)?;Some(sel.target)}
     pub fn clear_puppet_child(&mut self){self.puppet_child=None;}
+    /// Guide artwork belonging to explicitly selectable direct controllers of the selected Puppet.
+    /// Separate from the movie DisplayList, so locators cannot affect render bounds or exports.
+    pub fn puppet_controller_guides(&self) -> Vec<anicraft_doc::DisplayItem> {
+        self.puppet_controller_display().items
+    }
+
+    /// Preserve group opacity, filters and the actual instance artwork for editor rendering.
+    pub fn puppet_controller_display(&self) -> anicraft_doc::DisplayList {
+        let selected = self.selected_elements();
+        let [(layer, parent)] = selected.as_slice() else { return Default::default() };
+        if !self.selectable(*layer) { return Default::default() }
+        let Some(parent) = self.puppet_parent_on(*layer,parent.id) else { return Default::default() };
+        let ElementKind::Symbol { symbol, playback, .. } = &parent.kind else { return Default::default() };
+        let Some(frame) = playback.puppet_phase else { return Default::default() };
+        let Some(sym) = self.doc.library.iter().find(|s| s.id == *symbol && puppet::ready(s)) else { return Default::default() };
+        let Some(key) = puppet::phase(&sym.timeline, frame) else { return Default::default() };
+        if sym.scale_grid.is_some() || !key.puppet_selectable.iter().any(|target| matches!(target, Target::Element {layer,id} if controller_target(sym,*layer,*id))) { return Default::default() }
+        let mut dl = anicraft_doc::evaluate_placed_puppet(&self.doc,self.timeline(),self.frame,&parent,true);
+        dl.items.retain(|it| it.guide && controller_target(sym, it.layer, it.element) && selectable_target(&self.doc, sym, frame, key, Target::Element {layer:it.layer,id:it.element}));
+        // The selected parent's colour effect is part of the same instance chain.
+        let parent_color = parent.color.transform();
+        for item in &mut dl.items { item.color = parent_color.concat(&item.color); }
+        dl
+    }
+
+    /// A selected Puppet's controller may lie outside its rendered artwork. Try it before ordinary picking.
+    pub fn pick_selected_puppet_controller(&mut self, point: anicraft_geom::Vec2, slop: f32) -> bool {
+        let selected = self.selected_elements();
+        let [(layer, parent)] = selected.as_slice() else { return false };
+        let dl = self.puppet_controller_display();
+        let Some(i) = crate::pick_index(&dl, point, slop, |_,it| it.masks.is_none()) else { return false };
+        let item = &dl.items[i];
+        let ElementKind::Symbol { symbol, playback, .. } = &parent.kind else { return false };
+        let Some(phase) = playback.puppet_phase else { return false };
+        let target = Target::Element { layer: item.layer, id: item.element };
+        self.puppet_child = Some(ChildSelection { parent_layer: *layer, parent: parent.id, symbol: *symbol, phase, target });
+        self.layer = *layer;
+        true
+    }
+
     pub fn pick_puppet_child(&mut self,layer:LayerId,id:anicraft_doc::ElementId,point:anicraft_geom::Vec2,slop:f32)->bool{
         self.puppet_child=None;
         if !self.selectable(layer){return false;}
-        let Some(parent)=self.elements_on(layer).into_iter().find(|e|e.id==id)else{return false};
+        let Some(parent)=self.puppet_parent_on(layer,id)else{return false};
         let ElementKind::Symbol{symbol,playback,..}=&parent.kind else{return false};
         let Some(frame)=playback.puppet_phase else{return false};
         let Some(sym)=self.doc.library.iter().find(|s|s.id==*symbol&&puppet::ready(s))else{return false};
         let Some(key)=puppet::phase(&sym.timeline,frame)else{return false};
         if key.puppet_selectable.is_empty(){return false;}
-        let dl=anicraft_doc::evaluate_puppet_children(&self.doc,sym,playback,parent.transform);
-        let Some(i)=crate::pick_index(&dl,point,slop,|_,it|!it.guide&&it.masks.is_none())else{return false};
-        let it=&dl.items[i];let target=Target::Element{layer:it.layer,id:it.element};
-        if sym.timeline.layer(it.layer).is_none_or(|l|l.kind==anicraft_doc::LayerKind::Armature)||sym.timeline.bone_sublayer(it.layer).is_some()||sym.scale_grid.is_some(){return false;}
-        if !key.puppet_selectable.contains(&target)||!key.puppet_controls.iter().any(|c|c.target==target&&puppet::source_value(&self.doc,sym,frame,*c).is_some())||puppet::child_movieclip(&self.doc,sym,frame,target).is_none(){return false;}
+        // Service locators have priority over overlapping artwork, but only if this phase opted in.
+        let guides = anicraft_doc::evaluate_placed_puppet(&self.doc,self.timeline(),self.frame,&parent,true);
+        let controller = crate::pick_index(&guides,point,slop,|_,it|it.guide&&it.masks.is_none()&&controller_target(sym,it.layer,it.element)&&selectable_target(&self.doc,sym,frame,key,Target::Element{layer:it.layer,id:it.element}));
+        let target = if let Some(i) = controller {
+            let it=&guides.items[i]; Target::Element{layer:it.layer,id:it.element}
+        } else {
+            let dl=anicraft_doc::evaluate_placed_puppet(&self.doc,self.timeline(),self.frame,&parent,false);
+            let Some(i)=crate::pick_index(&dl,point,slop,|_,it|!it.guide&&it.masks.is_none())else{return false};
+            let it=&dl.items[i]; Target::Element{layer:it.layer,id:it.element}
+        };
+        if !selectable_target(&self.doc,sym,frame,key,target){return false;}
         let sel=ChildSelection{parent_layer:layer,parent:id,symbol:*symbol,phase:frame,target};
         self.selection=crate::Selection::only(layer,[id]);self.layer=layer;self.puppet_child=Some(sel);true
     }
@@ -263,10 +334,14 @@ impl Session {
         let sel=self.puppet_child?;let (parent,child)=self.child_context(sel)?;
         let ElementKind::Symbol{symbol,playback,..}=&parent.kind else{return None};let sym=self.doc.symbol(*symbol)?;
         let Target::Element{layer,id}=sel.target else{return None};
-        let xf=parent.transform.mul(&sym.timeline.rig_space(layer,sel.phase,self.doc.stage.fps)).mul(&child.transform);let inv=xf.inverse()?;
-        let dl=anicraft_doc::evaluate_puppet_children(&self.doc,sym,playback,parent.transform);
+        let xf=parent.transform.mul(&puppet::child_layer_space(&self.doc,sym,playback,sel.phase,layer)).mul(&child.transform);let inv=xf.inverse()?;
+        let dl=if controller_target(sym,layer,id) {
+            anicraft_doc::evaluate_placed_puppet(&self.doc,self.timeline(),self.frame,&parent,true)
+        } else {
+            anicraft_doc::evaluate_placed_puppet(&self.doc,self.timeline(),self.frame,&parent,false)
+        };
         let mut bounds=anicraft_geom::Rect::EMPTY;
-        for it in dl.items.iter().filter(|it|it.layer==layer&&it.element==id&&!it.guide&&it.masks.is_none()){
+        for it in dl.items.iter().filter(|it|it.layer==layer&&it.element==id&&(!it.guide||controller_target(sym,layer,id))&&it.masks.is_none()){
             let pad=it.stroke.as_ref().map_or(0.0,anicraft_doc::Stroke::reach);
             bounds=bounds.union(&it.path.bounds().inflate(pad).transformed(&inv.mul(&it.transform)));
         }
@@ -300,7 +375,8 @@ impl Session {
         let sym=self.doc.symbol(sel.symbol).ok_or_else(||state("Puppet definition missing"))?;
         let key=puppet::phase(&sym.timeline,sel.phase).ok_or_else(||state("Puppet phase missing"))?;
         let Target::Element{layer,..}=sel.target else{return Err(state("Not a MovieClip child"));};
-        let space=parent.transform.mul(&sym.timeline.rig_space(layer,sel.phase,self.doc.stage.fps));
+        let ElementKind::Symbol { playback, .. } = &parent.kind else { return Err(state("Not a Puppet instance")) };
+        let space=parent.transform.mul(&puppet::child_layer_space(&self.doc,sym,playback,sel.phase,layer));
         let inv=space.inverse().ok_or_else(||state("Puppet instance transform is singular"))?;
         let mut delta=delta;
         if origin!=crate::TransformOrigin::Selection {
@@ -464,6 +540,65 @@ mod tests {
         assert!((read(&classic)-50.0).abs()<0.001);
 
     }
+    #[test]
+    fn puppet_service_movieclips_can_be_exposed_picked_and_moved_without_rendering() {
+        for (kind, editor_only) in [(anicraft_doc::LayerKind::Normal, true), (anicraft_doc::LayerKind::Guide, false)] {
+            use anicraft_geom::{Path, Vec2};
+            let mut doc = Document::default();
+            let locator_symbol = SymbolId(doc.alloc_id());
+            let character_symbol = SymbolId(doc.alloc_id());
+            let locator_art = LayerId(doc.alloc_id());
+            let controller_layer = LayerId(doc.alloc_id());
+            let phase_layer = LayerId(doc.alloc_id());
+            let character_art = LayerId(doc.alloc_id());
+            let child_id = ElementId(doc.alloc_id());
+            let parent_id = ElementId(doc.alloc_id());
+            let locator_shape = ElementId(doc.alloc_id());
+            let body_shape = ElementId(doc.alloc_id());
+            let shape = |id, x| Arc::new(Element { id, name: "Paint".into(), transform: Affine::translate(x, 0.0), color: ColorEffect::default(), kind: ElementKind::Shape(anicraft_doc::Shape::filled(Path::rect(0.0, 0.0, 10.0, 10.0), anicraft_doc::Paint::Solid(anicraft_doc::Rgba::BLACK))) });
+            let instance = |id, symbol, x, playback| Arc::new(Element { id, name: "Clip".into(), transform: Affine::translate(x, 0.0), color: ColorEffect::default(), kind: ElementKind::Symbol { symbol, loop_mode: Default::default(), first_frame: 0, playback, blend: Default::default(), filters: Vec::new(), events: Vec::new(), pivot: None } });
+            let definition = |id, name: &str, layers| Arc::new(Symbol { id, name: name.into(), description: String::new(), kind: SymbolKind::MovieClip, linkage: None, scale_grid: None, scale_grid_kept: None, timeline: Timeline { layers }, usd: None });
+            let mut marker = Layer::new(locator_art, "Marker");
+            marker.keyframe_mut(0).unwrap().elements.push(shape(locator_shape, 0.0));
+            doc.library.push(definition(locator_symbol, "Locator", vec![Arc::new(marker)]));
+            let mut controllers = Layer::new(controller_layer, "Root movement");
+            controllers.kind = kind;
+            controllers.editor_only = editor_only;
+            let mut child = instance(child_id, locator_symbol, 60.0, Default::default());
+            Arc::make_mut(&mut child).color=ColorEffect::Tint {color:anicraft_doc::Rgba::hex(0x33ff00),amount:1.0};
+            controllers.keyframe_mut(0).unwrap().elements.push(child);
+            let mut phases = Layer::new(phase_layer, "Phases");
+            phases.puppet_labels = true;
+            phases.keyframe_mut(0).unwrap().label = "BASE".into();
+            let mut art = Layer::new(character_art, "Character");
+            art.keyframe_mut(0).unwrap().elements.push(shape(body_shape, 200.0));
+            doc.library.push(definition(character_symbol, "Character", vec![Arc::new(phases), Arc::new(controllers), Arc::new(art)]));
+            let host = Arc::make_mut(&mut doc.timeline_mut(0).layers[0]);
+            host.keyframe_mut(0).unwrap().elements.push(instance(parent_id, character_symbol, 250.0, anicraft_doc::MovieClipTiming { puppet_phase: Some(0), ..Default::default() }));
+            let mut s = Session::new(doc);
+            let target = Target::Element { layer: controller_layer, id: child_id };
+            let control = Control { target, field: Field::Motion(Property::X) };
+            s.execute("symbol.edit", &json!({"symbol": character_symbol.0})).unwrap();
+            s.execute("puppet.expose", &json!({"control":control,"enabled":true})).unwrap();
+            s.execute("puppet.set_selectable", &json!({"target":target,"enabled":true})).unwrap();
+            s.execute("symbol.exit", &json!({})).unwrap();
+            let layer = s.doc.timeline(0).layers[0].id;
+            s.selection = crate::Selection::only(layer, [parent_id]);
+            s.layer = layer;
+            assert!(s.puppet_controller_guides().iter().any(|it| it.layer == controller_layer && it.element == child_id && it.guide && it.color.apply(anicraft_doc::Rgba::BLACK)==anicraft_doc::Rgba::hex(0x33ff00) && (it.transform.translation().x-310.0).abs()<0.001));
+            assert!(s.display_list().items.iter().all(|it| !it.guide));
+            assert!(s.hit_test(Vec2::new(315.0, 5.0), 0.1).is_none(), "locator is outside the ordinary artwork");
+            assert!(s.pick_selected_puppet_controller(Vec2::new(315.0, 5.0), 0.1));
+            assert_eq!(s.puppet_child_target(), Some(target));
+            assert!(s.puppet_child_frame().is_some());
+            s.execute("element.translate", &json!({"dx":40.0,"dy":0.0})).unwrap();
+            assert!(s.puppet_controller_guides().iter().any(|it| (it.transform.translation().x - 350.0).abs() < 0.001));
+            assert_eq!(puppet::source_value(&s.doc, s.doc.symbol(character_symbol).unwrap(), 0, control).unwrap().1, 60.0);
+            let output = anicraft_doc::evaluate(&s.doc, 0);
+            assert!(output.items.iter().all(|it| !it.guide && it.transform.translation().x >= 449.0), "controller leaked into movie evaluation");
+        }
+    }
+
     #[test]
     fn phase_inspection_allows_different_named_children() {
         let mut doc = Document::default();

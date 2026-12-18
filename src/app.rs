@@ -338,8 +338,8 @@ pub enum Drag {
     NativeBone { native: u64, curve: u64, parent: Option<anicraft_engine::doc::BoneId>, head: egui::Pos2, cur: egui::Pos2 },
     /// Drag an uncommitted joint only. Rest/bind artwork is unchanged until finish.
     BoneDraftJoint { index: usize },
-    /// Move a shared rest joint; only available in skeleton T-pose.
-    BoneRestJoint { bone: anicraft_engine::doc::BoneId, end: bool },
+    /// Move a shared rest joint (Alt: its subtree); only in skeleton T-pose.
+    BoneRestJoint { bone: anicraft_engine::doc::BoneId, end: bool, subtree: bool, offset: egui::Vec2 },
     /// Resize the influence ring around the selected Pushup joint; geometry bind
     /// remains untouched. The drag is recorded as one undoable operation.
     PushupFalloff { bone: anicraft_engine::doc::BoneId },
@@ -537,6 +537,7 @@ pub struct App {
     /// Uncommitted click-to-create NURBS; it is never inserted in the document until Enter/Escape.
     pub native_draft: crate::native_tool::Draft,
     /// Multi-selection of curves in native editing mode, independent of the active CV.
+    pub native_points: Vec<anicraft_engine::doc::native_pin::Source>,
     pub native_edit_set: Vec<(u64, u64)>,
     pub native_color_popup: Option<(u64, u64, usize, egui::Pos2)>,
     /// Appearance inherited by the next curve authored in this session.
@@ -823,6 +824,8 @@ pub struct App {
     /// another application has replaced our last copy.
     copied: bool,
     owned_clipboard_text: Option<String>,
+    artwork_latest: bool,
+    local_artwork_only: bool,
     /// Paste looks at the system clipboard for a picture from another app (#263). Off in
     /// screenshot runs and tests, which must not depend on what this computer last copied.
     system_clipboard: bool,
@@ -956,7 +959,7 @@ pub const VIEW_SHORTCUTS: &[(&str, &str)] = &[
 ];
 
 /// View actions without a default key: they can be given one in the shortcut editor.
-pub const VIEW_UNBOUND: &[&str] = &["view.panel.align", "view.panel.layer_depth", "view.panel.motion_editor", "view.panel.sequence_editor", "view.panel.python_console"];
+pub const VIEW_UNBOUND: &[&str] = &["view.panel.align", "view.panel.layer_depth", "view.panel.motion_editor", "view.panel.sequence_editor", "view.panel.python_console", "view.panel.puppet_ui_editor"];
 
 impl App {
     /// Show the last update's result once the native window begins drawing.
@@ -1029,6 +1032,7 @@ impl App {
             native_pick: None,
             native_selected: Vec::new(),
             native_draft: Default::default(),
+            native_points: Vec::new(),
             native_edit_set: Vec::new(),
             native_color_popup: None,
             native_last_style: None,
@@ -1184,6 +1188,8 @@ impl App {
             glyph_check: true,
             copied: false,
             owned_clipboard_text: None,
+            artwork_latest: false,
+            local_artwork_only: false,
             system_clipboard: !shot_mode && !platform::WEB,
             swallowed_paste: platform::SwallowedPaste::default(),
             last_revision: 0,
@@ -1317,13 +1323,15 @@ impl App {
         }
         match result {
             Ok(v) => {
-                if id.starts_with("native.") || id.starts_with("bone.") || matches!(id, "file.import" | "file.import_to_library" | "edit.paste" | "edit.duplicate" | "edit.cut" | "edit.delete") {
+                if id.starts_with("native.") || id.starts_with("bone.") || matches!(id, "scene.copy_to_movieclip" | "modify.convert_to_symbol" | "element.move_to_layer" | "file.import" | "file.import_to_library" | "edit.paste" | "edit.duplicate" | "edit.cut" | "edit.delete") {
                     crate::bone_tool::invalidate_binding_preview();
                 }
                 if matches!(id, "edit.copy" | "edit.cut" | "timeline.copy_frames" | "timeline.cut_frames" | "frames.copy" | "frames.cut") {
                     let frames = matches!(id, "timeline.copy_frames" | "timeline.cut_frames");
                     self.owned_clipboard_text = self.s.system_clipboard_text(frames);
                     self.copied = self.owned_clipboard_text.is_some();
+                    self.artwork_latest = !frames;
+                    self.local_artwork_only = !frames && !self.copied;
                     if self.owned_clipboard_text.is_none() {
                         self.status_err(tr!("Could not publish copied artwork to the system clipboard."));
                     }
@@ -1339,7 +1347,8 @@ impl App {
                         });
                     }
                 }
-                if id == "edit.cut" { crate::native_tool::clear_selection(self); }
+                if id == "edit.cut" || id == "modify.convert_to_symbol" { crate::native_tool::clear_selection(self); }
+                if id == "modify.convert_to_symbol" && matches!(self.tool, Tool::NativeNurbs | Tool::NativeNurbsEdit) { self.tool=Tool::Select; }
                 #[cfg(not(target_arch = "wasm32"))]
                 if id == "usd.create" || (id == "file.import" && v.get("hydra") == Some(&Value::Bool(true))) {
                     self.show_panel(crate::dock::Panel::Hydra);
@@ -4119,11 +4128,13 @@ impl App {
         // A frame copy made by another AniCraft process must be imported before
         // routing the shared Edit > Paste shortcut to Paste Frames.
         if id == "edit.paste" && self.timeline_focus && self.system_clipboard
-            && let Some(text) = platform::clipboard_text()
+            && !self.copied && !self.local_artwork_only
+            && let Some(text) = Self::read_clipboard_text()
             && self.owned_clipboard_text.as_deref() != Some(text.as_str())
             && Session::is_system_clipboard_text(&text)
-            && self.s.import_system_clipboard_text(&text) == Some("frames")
+            && let Some(kind) = self.s.import_system_clipboard_text(&text)
         {
+            self.artwork_latest = kind == "artwork";
             self.owned_clipboard_text = Some(text);
         }
         // Ctrl+X/C/V act on frames when the timeline was used last and has frames to act on
@@ -4131,7 +4142,7 @@ impl App {
         let id: &'static str = match id {
             "edit.cut" if self.timeline_focus && self.frame_sel.is_some() => "timeline.cut_frames",
             "edit.copy" if self.timeline_focus && self.frame_sel.is_some() => "timeline.copy_frames",
-            "edit.paste" if self.timeline_focus && !self.s.frame_clipboard.is_empty() => "timeline.paste_frames",
+            "edit.paste" if self.timeline_focus && !self.artwork_latest && !self.s.frame_clipboard.is_empty() => "timeline.paste_frames",
             other => other,
         };
         // Native geometry belongs to the same visual stack as symbol/Hydra
@@ -4281,12 +4292,14 @@ impl App {
             return;
         }
         if id == "timeline.paste_frames" && self.system_clipboard {
-            if let Some(text) = platform::clipboard_text()
+            if let Some(text) = Self::read_clipboard_text()
                 && self.owned_clipboard_text.as_deref() != Some(text.as_str())
             {
                 if Session::is_system_clipboard_text(&text)
                     && self.s.import_system_clipboard_text(&text) == Some("frames")
                 {
+                    self.artwork_latest = false;
+                    self.local_artwork_only = false;
                     self.owned_clipboard_text = Some(text);
                 } else {
                     self.status_err(tr!("The clipboard does not contain AniCraft frames."));
@@ -4452,18 +4465,26 @@ impl App {
         }
     }
 
-    /// The stage point at the centre of the visible canvas.
-    /// The OS clipboard is authoritative when it differs from the most recent
-    /// AniCraft copy. Import another AniCraft instance's JSON; accept external
-    /// images; never paste stale internal artwork over newly copied plain text.
+    fn read_clipboard_text() -> Option<String> {
+        let text = platform::clipboard_text()?;
+        // Windows clipboard providers can expand the header newline to CRLF.
+        if let Some(data) = text.strip_prefix("AniCraft clipboard v1\r\n") {
+            return Some(format!("AniCraft clipboard v1\n{data}"));
+        }
+        Some(text)
+    }
+
+    /// On the Stage plain text leaves the last artwork available. Text fields handle their own paste.
     /// Returns `true` only when the paste was handled or refused here.
     fn paste_from_system(&mut self) -> bool {
         if !self.system_clipboard { return false; }
-        let system = platform::clipboard_text();
+        if std::mem::take(&mut self.local_artwork_only) || (self.copied && self.artwork_latest) { return false; }
+        let system = Self::read_clipboard_text();
         if let Some(text) = system.as_deref() {
             if self.owned_clipboard_text.as_deref() == Some(text) { return false; }
             if Session::is_system_clipboard_text(text) {
                 if self.s.import_system_clipboard_text(text) == Some("artwork") {
+                    self.artwork_latest = true;
                     self.owned_clipboard_text = Some(text.to_owned());
                     return false;
                 }
@@ -4476,6 +4497,7 @@ impl App {
             return true;
         }
         if system.is_some() {
+            if self.artwork_latest && !self.s.clipboard.is_empty() { return false; }
             self.status_err(tr!("The clipboard contains text, not artwork. Use the Text tool to paste it."));
             return true;
         }
@@ -4919,7 +4941,7 @@ impl App {
             if self.tool == Tool::NativeNurbs && t != Tool::NativeNurbs { crate::native_tool::finish_draft(self); }
             self.tool = t;
             if t == Tool::NativeNurbsEdit { crate::native_tool::activate_edit(self); }
-            else { self.native_edit_set.clear(); }
+            else { self.native_edit_set.clear(); self.native_points.clear(); }
         }
         if frame_step != 0 {
             self.playing = false;
@@ -5244,6 +5266,7 @@ impl eframe::App for App {
     /// Screenshots only: a click where `shot_click` says, pressed and released over two frames
     /// before they begin, as a person's would be, then a scroll to the end of what it opened.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        crate::numeric_drag::raw_input(ctx, raw);
         let Some(at) = self.shot_click.get() else { return };
         // Press, release, then scroll what opened to its end (a menu's last items).
         self.shot_step += 1;
@@ -5449,7 +5472,7 @@ impl App {
             crate::python::console_autosave(&ctx);
             crate::freeze_diag::mark(crate::freeze_diag::Phase::PythonBegin);
             crate::python::trace("frame.before_python_tick");
-            if crate::python::tick(self) { ctx.request_repaint_after(std::time::Duration::from_millis(16)); }
+            crate::python::tick(self, &ctx);
             crate::python::trace("frame.after_python_tick");
             crate::freeze_diag::mark(crate::freeze_diag::Phase::PythonDone);
         }
@@ -5591,6 +5614,17 @@ impl App {
         if std::mem::take(&mut self.copied) && !platform::WEB
             && let Some(text) = &self.owned_clipboard_text
         {
+            #[cfg(target_os = "windows")]
+            if self.system_clipboard {
+                // A busy Windows clipboard must never strand a successful Cut.
+                if arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text.clone())).is_err() {
+                    self.local_artwork_only = self.artwork_latest;
+                    ctx.copy_text(text.clone());
+                }
+            } else {
+                ctx.copy_text(text.clone());
+            }
+            #[cfg(not(target_os = "windows"))]
             ctx.copy_text(text.clone());
         }
 

@@ -21,6 +21,7 @@
 // First, so its `tr!` macros are in scope in every module after it.
 #[macro_use]
 mod i18n;
+mod numeric_drag;
 mod a11y;
 mod actions_panel;
 mod aids_dialog;

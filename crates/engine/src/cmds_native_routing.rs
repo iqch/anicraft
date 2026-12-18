@@ -106,6 +106,28 @@ mod tests {
     }
 
     #[test]
+    fn scene_movieclip_routes_use_copied_geometry_and_layers() {
+        let (mut s, layer, fx) = session();
+        let source = s.execute("native.create_curve", &json!({"layer":layer,"x0":0.0,"y0":0.0,"x1":75.0,"y1":25.0})).unwrap()["native"].as_u64().unwrap();
+        s.execute("native.route.add", &json!({"source":source,"destination_layer":layer,"destination_fx":fx,"mode":"colored_geometry"})).unwrap();
+        let original = s.doc.native_routing.routes[0].clone();
+        let scene = s.doc.scenes[0].clone();
+        let clip = s.execute("scene.copy_to_movieclip", &json!({})).unwrap()["symbol"].as_u64().unwrap();
+        let copied_layer = s.doc.symbol(anicraft_doc::SymbolId(clip)).unwrap().timeline.layers[0].id;
+        assert_eq!(s.doc.scenes[0], scene);
+        assert_eq!(s.doc.native_routing.routes[0], original);
+        let copied = &s.doc.native_routing.routes[1];
+        assert_ne!(copied.id, original.id);
+        assert_ne!(copied.source, source);
+        assert_eq!(copied.destination_layer, copied_layer);
+        assert_eq!(copied.destination_fx, fx);
+        assert_eq!(s.doc.native_object(copied.source).unwrap().owner, anicraft_doc::NativeOwner::Layer(copied_layer));
+        s.doc.validate_native_routing().unwrap();
+        s.undo().unwrap();
+        assert_eq!(s.doc.native_routing.routes, vec![original]);
+    }
+
+    #[test]
     fn live_native_route_round_trips_as_version_seven_and_preserves_source() {
         let (mut s, layer, fx) = session();
         let result = s.execute("native.create_curve", &json!({"layer":layer,"x0":0.0,"y0":0.0,"x1":75.0,"y1":25.0})).expect("create");

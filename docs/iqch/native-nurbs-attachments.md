@@ -91,3 +91,13 @@ Test open/periodic bases, touching/overlapping intervals, muted and multiple-pha
 - Rows group CV editing/index/weight/Corner, binding-space CV offsets, key buttons, Domain From/To/Position/Scale, Debris phase/offset/color, base appearance (Closed/Fill/Stroke/width/Opacity), and join/miter/caps. Scroll horizontally inside a narrow row to reach additional controls. No material model change: Pasted shares base fill/stroke, Debris retains its existing instance RGBA.
 - `native.create_curve` now accepts optional `opacity` in [0,1]; omission preserves the old default of 1. No portable format or dependency change.
 - New source regression tests check Build commit and subsequent paint changes against actual DisplayList pixels and check that the Selection frame excludes a protruding paste. Build, tests and interactive GUI still require execution.
+
+## R274 — Attachment names and selection
+
+Select one pasted or debris curve and edit its Name field. Commit with Enter or by leaving the field. Renaming applies to the authored object across its frame states. Duplicate paste names are rejected. Property tracks, per-instance overrides, Pin sources and Puppet controls are remapped for a renamed paste. Since the portable paste identifier is derived from its name, externally saved channel IDs or addresses must be refreshed after renaming.
+
+Ctrl-click on an unchecked entry selects that entry alone, clearing selections in both Pasted and Debris. Ctrl-click on an already checked entry unchecks it normally. The Cutout, Transient, Extract Debris and Remove Attachment actions share one horizontally scrollable row.
+
+## R255–R257 — Cutout and published channels
+
+Cutout on closed base/Debris removes the overlapping fill from both; strokes are unchanged and open bases retain the earlier behavior. Publish attachment numeric fields and supported RGBA components with P; see [Puppet controls](puppet-controls.md) and [current handoff](developer-handoff-r276.md).

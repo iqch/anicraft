@@ -388,11 +388,11 @@ fn binding_rows(app: &mut App, ui: &mut egui::Ui, b: &Binding) {
     form_row(ui, FORM_LABEL_DOCK, tr!("Frames"), |ui| {
         with_type(ui, Type::Data, |ui| {
             let mut first = next.start + 1;
-            if ui.add(egui::DragValue::new(&mut first).range(1..=MAX_SPAN + 1).speed(0.2)).on_hover_text(tr!("The first frame of the span the table is played over")).named(tr!("First frame of the span")).changed() {
+            if ui.add(crate::numeric_drag::DragValue::new(&mut first).range(1..=MAX_SPAN + 1).speed(0.2)).on_hover_text(tr!("The first frame of the span the table is played over")).named(tr!("First frame of the span")).changed() {
                 next.start = first.saturating_sub(1);
             }
             ui.label(text(Type::Caption, tr!("for")));
-            ui.add(egui::DragValue::new(&mut next.frames).range(1..=MAX_SPAN).speed(0.2).suffix(" f")).on_hover_text(tr!("How many frames the span has. Before it the instance shows the first frame's value, after it the last's")).named(tr!("Frames in the span"));
+            ui.add(crate::numeric_drag::DragValue::new(&mut next.frames).range(1..=MAX_SPAN).speed(0.2).suffix(" f")).on_hover_text(tr!("How many frames the span has. Before it the instance shows the first frame's value, after it the last's")).named(tr!("Frames in the span"));
         });
     });
     // The keys the span runs between: the table's first and last unless set.
@@ -405,11 +405,11 @@ fn binding_rows(app: &mut App, ui: &mut egui::Ui, b: &Binding) {
             let shift = if keyed { 0.0 } else { 1.0 };
             let (mut from, mut to) = (next.from.unwrap_or(lo) + shift, next.to.unwrap_or(hi) + shift);
             let speed = if keyed { ((hi - lo).abs() / 200.0).max(0.01) } else { 0.1 };
-            if ui.add(egui::DragValue::new(&mut from).range(-MAX_VALUE..=MAX_VALUE).speed(speed).max_decimals(3)).on_hover_text(tr!("What the span's first frame shows")).named(tr!("First key of the span")).changed() {
+            if ui.add(crate::numeric_drag::DragValue::new(&mut from).range(-MAX_VALUE..=MAX_VALUE).speed(speed).max_decimals(3)).on_hover_text(tr!("What the span's first frame shows")).named(tr!("First key of the span")).changed() {
                 next.from = Some(from - shift);
             }
             ui.label(text(Type::Caption, tr!("to")));
-            if ui.add(egui::DragValue::new(&mut to).range(-MAX_VALUE..=MAX_VALUE).speed(speed).max_decimals(3)).on_hover_text(tr!("What the span's last frame shows. Before the first plays the table backwards")).named(tr!("Last key of the span")).changed() {
+            if ui.add(crate::numeric_drag::DragValue::new(&mut to).range(-MAX_VALUE..=MAX_VALUE).speed(speed).max_decimals(3)).on_hover_text(tr!("What the span's last frame shows. Before the first plays the table backwards")).named(tr!("Last key of the span")).changed() {
                 next.to = Some(to - shift);
             }
             if (next.from.is_some() || next.to.is_some()) && ui.small_button(tr!("All")).on_hover_text(tr!("The whole table, however long it gets")).clicked() {
@@ -419,8 +419,8 @@ fn binding_rows(app: &mut App, ui: &mut egui::Ui, b: &Binding) {
     });
     form_row(ui, FORM_LABEL_DOCK, tr!("Value"), |ui| {
         with_type(ui, Type::Data, |ui| {
-            ui.add(egui::DragValue::new(&mut next.scale).range(-MAX_VALUE..=MAX_VALUE).speed(0.01).max_decimals(4).prefix("× ")).on_hover_text(tr!("The column's number times this")).named(tr!("Scale of the value"));
-            ui.add(egui::DragValue::new(&mut next.offset).range(-MAX_VALUE..=MAX_VALUE).speed(0.5).max_decimals(3).prefix("+ ")).on_hover_text(tr!("Added after scaling. The result is the property: pixels, percent, degrees or a frame counted from 0")).named(tr!("Offset of the value"));
+            ui.add(crate::numeric_drag::DragValue::new(&mut next.scale).range(-MAX_VALUE..=MAX_VALUE).speed(0.01).max_decimals(4).prefix("× ")).on_hover_text(tr!("The column's number times this")).named(tr!("Scale of the value"));
+            ui.add(crate::numeric_drag::DragValue::new(&mut next.offset).range(-MAX_VALUE..=MAX_VALUE).speed(0.5).max_decimals(3).prefix("+ ")).on_hover_text(tr!("Added after scaling. The result is the property: pixels, percent, degrees or a frame counted from 0")).named(tr!("Offset of the value"));
         });
     });
     form_row(ui, FORM_LABEL_DOCK, tr!("Between"), |ui| {

@@ -51,7 +51,7 @@ pub fn specs() -> Vec<CommandSpec> {
         c("arrange.bring_forward", "Bring Forward", "Modify/Arrange", Some("Ctrl+Up"), "{} (within each layer)", true, |s, _| s.each_layer(true, |s| arrange_step(s, true))),
         c("arrange.send_backward", "Send Backward", "Modify/Arrange", Some("Ctrl+Down"), "{} (within each layer)", true, |s, _| s.each_layer(true, |s| arrange_step(s, false))),
         c("arrange.send_to_back", "Send to Back", "Modify/Arrange", Some("Ctrl+Shift+Down"), "{} (within each layer)", true, |s, _| s.each_layer(true, |s| arrange(s, false))),
-        c("modify.convert_to_symbol", "Convert to Symbol…", "Modify", Some("F8"), "{name? (default: the next free “Symbol n”; a name the folder holds gets a number), kind?: graphic|movie_clip|button (default: graphic), folder?: Library folder id (default: the top level)} → {symbol, instance, name, layer, folder} (a selection on several layers becomes one symbol with those layers inside; the instance lands on the topmost)", true, convert_to_symbol),
+        c("modify.convert_to_symbol", "Convert to Symbol…", "Modify", Some("F8"), "{name? (default: the next free “Symbol n”; a name the folder holds gets a number), kind?: graphic|movie_clip|button (default: graphic), folder?: Library folder id (default: the top level), native?: [native object IDs]} → {symbol, instance, name, layer, folder} (a selection on several layers becomes one symbol with those layers inside; the instance lands on the topmost)", true, convert_to_symbol),
         c(
             "modify.convert_to_bitmap",
             "Convert to Bitmap",
@@ -385,6 +385,24 @@ fn set_transform(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(EngineError::Param("scale must be between 0.001 and 1000 in magnitude".into()));
         }
     }
+    // The evaluated Pin matrix includes the driven frame. Only the authored
+    // local angle belongs in the key, without a pivot translation or a bounds pass.
+    let pin_selection = s.selection.iter().next();
+    if let Some(degrees) = rot
+        && [x, y, sx, sy].iter().all(Option::is_none)
+        && s.selection.len() == 1
+        && let Some((layer, id)) = pin_selection
+        && layer == s.layer
+        && s.doc.native_routing.clip_pins.contains_key(&id.0)
+    {
+        let mut selected = s.selected_elements_mut()?;
+        let el = selected.first_mut().ok_or_else(|| EngineError::State("Pinned clip missing at this frame".into()))?;
+        let mut local = el.transform.decompose();
+        local.rotation = (degrees % 360.0).to_radians();
+        el.transform = local.compose();
+        el.record_rotation(degrees);
+        return Ok(json!({"ok": true}));
+    }
     let units = raw_drawings(s);
     let in_unit = |id: &ElementId| units.iter().any(|(ids, _)| ids.contains(id));
     let mut els = s.selected_elements_mut()?;
@@ -403,7 +421,8 @@ fn set_transform(s: &mut Session, p: &Value) -> Result<Value> {
             d.sy = v;
         }
         if let Some(v) = rot {
-            d.rotation = v.to_radians();
+            d.rotation = (v % 360.0).to_radians();
+            e.record_rotation(v);
         }
         // A new scale or rotation turns an instance about its transformation point (ADR
         // 0111); a position given places the registration point, as always.
@@ -1059,7 +1078,57 @@ fn arrange_step(s: &mut Session, forward: bool) -> Result<Value> {
 /// stacked as they are), and its instance lands on the topmost of them, where its first
 /// selected element was; the other layers lose what was selected (ADR 0044).
 pub(crate) fn convert_to_symbol(s: &mut Session, p: &Value) -> Result<Value> {
-    let layers = s.selected_layers();
+    use anicraft_doc::{NativeOwner, NativeNurbsObject, NativePlacement};
+    // NURBS uses its own Stage selection; it is not an Element in a keyframe.
+    let requested: Vec<u64> = match p.get("native") {
+        Some(value) => serde_json::from_value(value.clone()).map_err(|_| EngineError::Param("native must be an array of object IDs".into()))?,
+        None => Vec::new(),
+    };
+    let mut native: Vec<(LayerId, NativeNurbsObject, bool)> = Vec::new();
+    let mut seen = HashSet::new();
+    let mut bounds = s.selection_bounds();
+    for id in requested {
+        if !seen.insert(id) { continue; }
+        let obj = s.doc.native_object(id).ok_or_else(|| EngineError::State("selected native object no longer exists".into()))?;
+        let (layer, direct) = match obj.owner {
+            NativeOwner::Layer(layer) => (layer,false),
+            NativeOwner::Symbol(symbol) if s.editing_symbol()==Some(symbol) => (s.layer,true),
+            _ => return Err(EngineError::State("open the selected native object's own timeline".into())),
+        };
+        let row = s.timeline().layer(layer).ok_or_else(|| EngineError::State("native layer disappeared".into()))?;
+        if !s.selectable(layer) || row.locked || row.kind != anicraft_doc::LayerKind::Normal || row.editor_only || s.timeline().bone_sublayer(layer).is_some() || !obj.anchors.is_empty() {
+            return Err(EngineError::State("Cannot wrap bound or locked NURBS in a symbol. Copy the complete rig using Copy Scene to MovieClip.".into()));
+        }
+        if !obj.visible || (obj.keyed && !row.keyframe_at(s.frame).is_some_and(|k|k.native_ids.contains(&id))) {
+            return Err(EngineError::State("selected native object is not on the current keyframe".into()));
+        }
+        // F8 wraps the current authored exposure, not the whole object's track.
+        // Refuse an extrusion that would silently flatten animation within it.
+        let duration = row.keyframe_at(s.frame).map_or(1, |k|k.duration);
+        let animated = !obj.tracks.is_empty() || !obj.frame_curve_files.is_empty() || obj.region_styles.len()>1 || !obj.instance_overrides.is_empty();
+        if (animated && (duration>1 || direct || !obj.keyed))
+            || s.doc.native_routing.routes.iter().any(|r|r.source==id) {
+            return Err(EngineError::State("F8 would change animated or routed NURBS; copy the full timeline to a MovieClip instead".into()));
+        }
+        let bound_layer = if direct { LayerId(0) } else { layer };
+        bounds = bounds.union(&s.element_bounds_on(bound_layer,ElementId(id)));
+        let time = s.frame as f32+1.0;
+        let (mut snapshot, file) = obj.sampled(time, None).map_err(EngineError::Param)?;
+        snapshot.curve_file = serde_json::to_value(file).map_err(|e| EngineError::Param(e.to_string()))?;
+        snapshot.tracks.clear();
+        snapshot.frame_curve_files.clear();
+        snapshot.instance_overrides.clear();
+        let region_style = snapshot.sampled_region_style.take().or_else(|| snapshot.region_styles.get(&1).cloned());
+        snapshot.region_styles.clear();
+        if let Some(style) = region_style { snapshot.region_styles.insert(1,style); }
+        snapshot.sampled_debris_colors.clear();
+        native.push((layer,snapshot,direct));
+    }
+    if s.doc.native_objects.len()+native.len()>anicraft_doc::MAX_NATIVE_OBJECTS {
+        return Err(EngineError::State("too many native objects to convert".into()));
+    }
+    let ordinary = s.selected_layers();
+    let layers: Vec<_> = s.timeline().layers.iter().map(|row|row.id).filter(|id|ordinary.contains(id)||native.iter().any(|(layer,_,_)|layer==id)).collect();
     let Some(&top) = layers.first() else {
         return Err(EngineError::State("select something to convert".into()));
     };
@@ -1071,7 +1140,6 @@ pub(crate) fn convert_to_symbol(s: &mut Session, p: &Value) -> Result<Value> {
         Some(n) => s.doc.unique_name(folder, n),
         None => s.doc.numbered_name(folder, "Symbol", s.doc.library.len() + 1),
     };
-    let bounds = s.selection_bounds();
     let center = if bounds.is_empty() { Vec2::ZERO } else { bounds.center() };
     let sym_id = SymbolId(s.doc.alloc_id());
     let first_layer = LayerId(s.doc.alloc_id());
@@ -1087,9 +1155,12 @@ pub(crate) fn convert_to_symbol(s: &mut Session, p: &Value) -> Result<Value> {
     let to_local = Affine::translate(-center.x, -center.y);
     let single = layers.len() == 1;
     let mut inner: Vec<Arc<Layer>> = Vec::with_capacity(layers.len());
+    let mut originals = Vec::new();
     for l in layers {
         let sel = s.selection.on(l);
+        let selected_native: Vec<_> = native.iter().filter(|(layer,_,_)|*layer==l).map(|(_,obj,_)|obj.id).collect();
         let source = s.timeline().layer(l).map(|x| x.name.clone()).unwrap_or_default();
+        let space = s.layer_space(l);
         let picked = s.with_layer(l, |s| -> Result<Vec<Arc<Element>>> {
             let kf = s.editable_keyframe()?;
             let first_pos = kf.elements.iter().position(|e| sel.contains(&e.id)).unwrap_or(kf.elements.len());
@@ -1098,6 +1169,7 @@ pub(crate) fn convert_to_symbol(s: &mut Session, p: &Value) -> Result<Value> {
                 rest.insert(first_pos.min(rest.len()), Arc::new(instance.clone()));
             }
             kf.elements = rest;
+            kf.native_ids.retain(|id| !selected_native.contains(id));
             Ok(picked)
         })?;
         let children: Vec<Arc<Element>> = picked
@@ -1112,8 +1184,28 @@ pub(crate) fn convert_to_symbol(s: &mut Session, p: &Value) -> Result<Value> {
         let mut layer = Layer::new(id, if single { "Layer 1".to_string() } else { source });
         if let Some(k) = layer.keyframe_mut(0) {
             k.elements = children;
+            for (_,obj,direct) in native.iter().filter(|(source,_,_)|*source==l) {
+                let original = obj.id;
+                let mut obj = obj.clone();
+                obj.id = s.doc.alloc_id();
+                obj.owner = NativeOwner::Layer(id);
+                obj.keyed = true;
+                obj.transform = to_local.mul(&if *direct {obj.transform} else {space.mul(&obj.transform)});
+                obj.stack_position = Some(if obj.placement == NativePlacement::BelowTimeline {0} else { k.elements.iter().filter(|el| !matches!(el.kind,ElementKind::Shape(_))).count() as u32 });
+                obj.validate().map_err(EngineError::Param)?;
+                k.native_ids.push(obj.id);
+                Arc::make_mut(&mut s.doc.native_objects).push(obj);
+                originals.push((original,l));
+            }
         }
         inner.push(Arc::new(layer));
+    }
+    // Keep a source object when another key still uses it. Legacy unkeyed
+    // objects have no other membership and are replaced by the new instance.
+    for (id,l) in originals {
+        if !s.timeline().layer(l).is_some_and(|row|row.keyframes.iter().any(|k|k.native_ids.contains(&id))) {
+            s.doc.remove_native_object(id);
+        }
     }
     s.doc.library.push(Arc::new(Symbol { description: String::new(), usd: None,  id: sym_id, name: name.clone(), kind, linkage: None, scale_grid_kept: None, scale_grid: None, timeline: Timeline { layers: inner } }));
     if folder.is_some() {

@@ -38,7 +38,7 @@ pub fn depth_row(app: &mut App, ui: &mut egui::Ui, layer: &Layer, frame: u32) {
     let mut depth = layer.depth_at(frame);
     ui.horizontal(|ui| {
         ui.add_sized(vec2(84.0, TARGET * 0.8), egui::Label::new(text(Type::Label, tr!("Depth"))));
-        let r = ui.add(egui::DragValue::new(&mut depth).suffix(" px").speed(2.0).range(MIN_DEPTH..=MAX_DEPTH).max_decimals(0)).named(tr!("Layer depth"));
+        let r = ui.add(crate::numeric_drag::DragValue::new(&mut depth).suffix(" px").speed(2.0).range(MIN_DEPTH..=MAX_DEPTH).max_decimals(0)).named(tr!("Layer depth"));
         if r.on_hover_text(tr!("How far behind the stage this layer is: through the camera a deeper layer moves and zooms less, and draws behind nearer ones. Negative is in front.")).changed() {
             crate::panels::live(app, tr_noop!("Layer Depth"), "layer.set_depth", json!({"layer": layer.id.0, "depth": depth}));
         }
@@ -121,7 +121,7 @@ fn layer_row(app: &mut App, ui: &mut egui::Ui, layer: &Layer, frame: u32) {
             }
             key_button(app, ui, layer, frame);
             let mut v = depth;
-            if ui.add(egui::DragValue::new(&mut v).suffix(" px").speed(2.0).range(MIN_DEPTH..=MAX_DEPTH).max_decimals(0)).named(&label).changed() {
+            if ui.add(crate::numeric_drag::DragValue::new(&mut v).suffix(" px").speed(2.0).range(MIN_DEPTH..=MAX_DEPTH).max_decimals(0)).named(&label).changed() {
                 crate::panels::live(app, tr_noop!("Layer Depth"), "layer.set_depth", json!({"layer": layer.id.0, "depth": v}));
             }
         });

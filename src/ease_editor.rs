@@ -377,7 +377,7 @@ fn body(app: &mut App, ed: &mut EaseEditor, ui: &mut egui::Ui, ease: &Easing) {
         if let Easing::Classic(s) = ease {
             let mut v = *s;
             ui.label(text(Type::Label, tr!("Strength")));
-            let r = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut v).range(-100.0..=100.0).speed(1.0).max_decimals(0))).named(tr!("Classic ease strength"));
+            let r = with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut v).range(-100.0..=100.0).speed(1.0).max_decimals(0))).named(tr!("Classic ease strength"));
             if r.changed() {
                 crate::panels::live(app, tr_noop!("Ease"), "ease.set", ed.with(json!({"easing": {"classic": v}})));
             }
@@ -398,9 +398,9 @@ fn body(app: &mut App, ed: &mut EaseEditor, ui: &mut egui::Ui, ease: &Easing) {
                 let (mut x, mut y) = (p.at.x * 100.0, p.at.y * 100.0);
                 ui.add_enabled_ui(!end, |ui| {
                     ui.label(text(Type::Label, tr!("Time")));
-                    let rx = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut x).range(0.0..=100.0).speed(0.5).max_decimals(1).suffix(" %"))).named(tr!("Point time"));
+                    let rx = with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut x).range(0.0..=100.0).speed(0.5).max_decimals(1).suffix(" %"))).named(tr!("Point time"));
                     ui.label(text(Type::Label, tr!("Value")));
-                    let ry = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut y).range(-1000.0..=1000.0).speed(0.5).max_decimals(1).suffix(" %"))).named(tr!("Point value"));
+                    let ry = with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut y).range(-1000.0..=1000.0).speed(0.5).max_decimals(1).suffix(" %"))).named(tr!("Point value"));
                     if rx.changed() || ry.changed() {
                         crate::panels::live(app, tr_noop!("Ease point"), "ease.move_point", ed.with(json!({"index": i, "x": x / 100.0, "y": y / 100.0})));
                     }

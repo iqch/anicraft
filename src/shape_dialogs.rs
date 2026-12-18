@@ -95,7 +95,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                 Kind::Expand => tr!("How far the fill's edge moves, in stage pixels"),
                 Kind::Soften => tr!("How wide the soft edge is, in stage pixels"),
             };
-            let r = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut d.values.distance).range(0.05..=MAX_DISTANCE).suffix(" px").speed(0.25).max_decimals(2))).named(tr!("Distance")).on_hover_text(tip);
+            let r = with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut d.values.distance).range(0.05..=MAX_DISTANCE).suffix(" px").speed(0.25).max_decimals(2))).named(tr!("Distance")).on_hover_text(tip);
             if d.focus {
                 r.request_focus();
                 d.focus = false;
@@ -106,7 +106,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         });
         if d.kind == Kind::Soften {
             form_row(ui, FORM_LABEL_DIALOG, tr!("Steps"), |ui| {
-                let r = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut d.values.steps).range(1..=MAX_SOFTEN_STEPS).speed(0.1)))
+                let r = with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut d.values.steps).range(1..=MAX_SOFTEN_STEPS).speed(0.1)))
                     .named(tr!("Number of steps"))
                     .on_hover_text(tr!("How many bands the soft edge is made of: more are smoother, and more shapes to draw"));
                 if r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {

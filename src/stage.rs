@@ -71,7 +71,8 @@ fn paint_adaptive_outlines(
         let Some(layer) = timeline.layer(layer_id).filter(|layer| layer.visible) else { continue; };
         if obj.keyed && !layer.keyframe_at(layer.display_clock(local_frame).unwrap_or(local_frame)).is_some_and(|key| key.native_ids.contains(&obj.id)) { continue; }
         if !obj.visible { continue; }
-        let Ok((sampled, file)) = obj.sampled(local_frame as f32 + 1.0, None) else { continue; };
+        let Ok((sampled, mut file)) = obj.sampled(local_frame as f32 + 1.0, None) else { continue; };
+        doc.hide_transient_debris(obj.id,&mut file);
         if !sampled.visible || sampled.opacity <= 0.0 { continue; }
         // The base-only evaluate(u) is deliberately used for binding/CVs,
         // not for drawing. Render the composed Bezier outline, including
@@ -235,11 +236,12 @@ pub struct Cache {
     pub drawn_by: Option<(bool, Option<String>)>,
     /// The selection pattern's texture and the colour it was made in (`selection_pattern`).
     pattern: Option<(Color32, egui::TextureHandle)>,
+    controller_overlay: Option<(u64, Option<egui::TextureHandle>)>,
 }
 
 impl Default for Cache {
     fn default() -> Self {
-        Cache { tiles: Vec::new(), usd_drag_underlay: None, tick: 0, ms: 0.0, ready: (0, 0), canvas: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), canvas_pixels_per_point: 1.0, laid_out: false, service: None, timeline_cache_set: None, shown_state: None, shown_frame: None, playback_presented: None, last_scale: None, gpu: Default::default(), drawn_by: None, pattern: None }
+        Cache { tiles: Vec::new(), usd_drag_underlay: None, tick: 0, ms: 0.0, ready: (0, 0), canvas: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), canvas_pixels_per_point: 1.0, laid_out: false, service: None, timeline_cache_set: None, shown_state: None, shown_frame: None, playback_presented: None, last_scale: None, gpu: Default::default(), drawn_by: None, pattern: None, controller_overlay: None }
     }
 }
 
@@ -258,6 +260,7 @@ impl Cache {
     /// memory.
     pub fn forget_document(&mut self) {
         self.tiles.clear();
+        self.controller_overlay = None;
         self.timeline_cache_set = None;
         self.usd_drag_underlay = None;
         self.shown_state = None;
@@ -434,6 +437,99 @@ fn note_left_out(app: &mut App) {
     app.left_out_said = cut;
 }
 
+/// Whole-object transfer is available in scenes and symbol timelines. The
+/// engine selects compatible destinations and performs one undoable command.
+fn move_object_layer_menu(app: &mut App, ui: &mut egui::Ui) {
+    use anicraft_engine::doc::{LayerId, NativeOwner};
+    let natives = crate::native_tool::selected_ids(app);
+    let (source, element, native) = if let [id] = natives.as_slice() {
+        let Some(object) = app.s.doc.native_object(*id) else { return };
+        let source = match object.owner { NativeOwner::Layer(source) => source, NativeOwner::Symbol(_) => LayerId(0) };
+        (source,None,Some(*id))
+    } else if natives.is_empty() {
+        let selected = app.s.selected_elements();
+        let [(layer,el)] = selected.as_slice() else { return };
+        (*layer,Some(el.id),None)
+    } else { return };
+    let targets = app.s.object_layer_targets(source,element,native);
+    let rows: Vec<(LayerId,String)> = targets.into_iter().map(|id| {
+        let tl = app.s.timeline();
+        let mut path = Vec::new();
+        let mut at = Some(id);
+        for _ in 0..anicraft_engine::doc::MAX_LAYER_DEPTH {
+            let Some(layer) = at.and_then(|id| tl.layer(id)) else { break };
+            path.push(layer.name.clone());
+            at = layer.parent;
+        }
+        path.reverse();
+        (id,path.join(" / "))
+    }).collect();
+    ui.menu_button(tr!("Move to Layer"), |ui| {
+        if rows.is_empty() {
+            ui.weak(tr!("No compatible unlocked layers"));
+            let tl = app.s.timeline();
+            for layer in &tl.layers {
+                if layer.id != source && (layer.locked || tl.locked_by_folder(layer.id)) {
+                    ui.weak(format!("{} ({})", layer.name, tr!("Locked")));
+                }
+            }
+        }
+        for (target,name) in rows {
+            if ui.button(name).clicked() {
+                let result = app.run("element.move_to_layer", json!({"layer":source.0,"target":target.0,"element":element.map(|e|e.0),"native":native}));
+                if result.is_some() { ui.close(); }
+            }
+        }
+    });
+    ui.separator();
+}
+
+/// Render service artwork as an independent editor overlay, cached by the
+/// actual picture/selection/view. Never turn guide flags off on the movie list.
+fn draw_controller_overlay(app: &mut App, ctx: &egui::Context, painter: &egui::Painter, canvas: Rect, origin: Pos2, zoom: f32, ppp: f32) {
+    use std::hash::{Hash, Hasher};
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    app.s.stage_picture().state.hash(&mut hash);
+    app.s.frame.hash(&mut hash);
+    app.s.scene.hash(&mut hash);
+    for (layer, id) in app.s.selection.iter() { layer.hash(&mut hash); id.hash(&mut hash); }
+    for v in [canvas.width(), canvas.height(), origin.x-canvas.min.x, origin.y-canvas.min.y, zoom, ppp] { v.to_bits().hash(&mut hash); }
+    let key = hash.finish();
+    if app.stage_cache.controller_overlay.as_ref().is_none_or(|(old, _)| *old != key) {
+        let current = app.s.display_list();
+        let mut dl = anicraft_engine::doc::DisplayList {
+            groups: current.groups.clone(),
+            clip_parents: current.clip_parents.clone(),
+            clip_modes: current.clip_modes.clone(),
+            items: current.items.iter().filter(|item| item.guide
+                && (app.s.timeline().is_joint_effector(item.element) || app.s.timeline().layer(item.layer).is_some_and(|l| l.editor_only))).cloned().collect(),
+            ..Default::default()
+        };
+        let external = app.s.puppet_controller_display();
+        // DisplayList::append renumbers groups, clip parents, masks and links.
+        dl.append(external);
+        let texture = if dl.items.is_empty() || canvas.width() <= 0.0 || canvas.height() <= 0.0 {
+            None
+        } else {
+            for item in &mut dl.items { item.guide = false; item.outline = None; }
+            // Bound the overlay allocation independently of desktop size or DPI.
+            let scale = ppp.min(2048.0 / canvas.width().max(canvas.height())).max(0.01);
+            let width = (canvas.width()*scale).ceil().max(1.0) as u32;
+            let height = (canvas.height()*scale).ceil().max(1.0) as u32;
+            let view = View { transform: Affine::translate((origin.x-canvas.min.x)*scale, (origin.y-canvas.min.y)*scale)
+                .mul(&Affine::scale(zoom*scale, zoom*scale)), width, height, background: None };
+            anicraft_engine::render::render(&dl, &view).ok().map(|(pixels, _)| {
+                let image = egui::ColorImage::from_rgba_premultiplied([width as usize, height as usize], &pixels.to_premul_rgba8());
+                ctx.load_texture("editor-controller-overlay", image, egui::TextureOptions::LINEAR)
+            })
+        };
+        app.stage_cache.controller_overlay = Some((key, texture));
+    }
+    if let Some((_, Some(texture))) = &app.stage_cache.controller_overlay {
+        painter.image(texture.id(), canvas, Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0)), Color32::WHITE);
+    }
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if app.reference_scene.is_some() { crate::reference_scene_view::show_stage(app, ui); return; }
     // View › Rulers along the top and the left (ADR 0076); the stage view in what is left.
@@ -583,8 +679,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // Test the Free Transform handles before any canvas guides or object picking.
     // Otherwise a marker or guide next to a corner can suppress rotation entirely.
     let effector_hit = pointer.filter(|p| canvas.contains(*p)).and_then(|p| app.s.hit_test(to_v(to_stage(p)), 9.0 / zoom.max(1e-3)))
-        .is_some_and(|(layer, _)| app.s.timeline().layer(layer).is_some_and(|row| row.editor_only));
-    let effector_selected = app.s.selection.iter().any(|(layer, _)| app.s.timeline().layer(layer).is_some_and(|row| row.editor_only));
+        .is_some_and(|(layer, id)| app.s.timeline().is_joint_effector(id) || app.s.timeline().layer(layer).is_some_and(|row| row.editor_only));
+    let effector_selected = app.s.selection.iter().any(|(layer, id)| app.s.timeline().is_joint_effector(id) || app.s.timeline().layer(layer).is_some_and(|row| row.editor_only));
     // A normal selected instance may be on a different layer from the one
     // currently active. Bone editability is not the permission for selecting
     // and moving regular MovieClip/Graphic instances.
@@ -718,7 +814,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(canvas.center());
         let sp = to_stage(press);
         let effector_pressed = app.s.hit_test(to_v(sp), 9.0 / zoom.max(1e-3))
-            .is_some_and(|(layer, _)| app.s.timeline().layer(layer).is_some_and(|row| row.editor_only));
+            .is_some_and(|(layer, id)| app.s.timeline().is_joint_effector(id) || app.s.timeline().layer(layer).is_some_and(|row| row.editor_only));
         let free_zone = free_zone_at(press).and_then(|kind| {
             if multi { sel_bounds.map(|bounds| (kind, bounds, None)) }
             else { xf_frame.map(|frame| (kind, frame.b, Some(frame))) }
@@ -757,6 +853,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 crate::native_tool::draft_click(app,sp);
                 if app.native_draft.points.len() > index { Drag::NativeDraftControl {index} } else { Drag::None }
             }
+        } else if app.tool == Tool::Select && alt && !ctrl && !shift && !multi && let Some(d) = crate::bone_tool::tpose_joint_drag(app, xf, press, true) {
+            d
         } else if let Some((kind, bounds, frame)) = free_zone.filter(|_| !native_transform && app.tool != Tool::NativeNurbsEdit) {
             // Use the same oriented box for hit testing and the entire gesture.
             // Shape hints and guides must not intercept its handles.
@@ -845,8 +943,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                             Drag::Transform { kind, start: sp, bounds: frame.b, applied: Affine::IDENTITY }
                         }
                         // Not on the box: grab whatever is under the pointer and move it.
+                        _ if !shift && app.s.pick_selected_puppet_controller(to_v(sp),3.0/zoom.max(1e-3)) => {
+                            match bounds_arr(app.s.selection_bounds()) {
+                                Some(bounds) => {
+                                    app.s.begin_gesture(tr_noop!("Free Transform"));
+                                    app.xf.drag = Some(crate::xform::Frame::upright(bounds));
+                                    Drag::Transform { kind: XfKind::Move, start: sp, bounds, applied: Affine::IDENTITY }
+                                }
+                                None => Drag::None,
+                            }
+                        }
                         _ => match app.s.hit_test(to_v(sp), 9.0 / zoom.max(1e-3))
-                            .filter(|(layer, _)| app.s.timeline().layer(*layer).is_some_and(|row| row.editor_only))
+                            .filter(|(layer, id)| app.s.timeline().is_joint_effector(*id) || app.s.timeline().layer(*layer).is_some_and(|row| row.editor_only))
                             .or_else(|| app.s.hit_test(to_v(sp), 3.0 / zoom.max(1e-3))) {
                             Some((layer, id)) => {
                                 // A drag from an unselected symbol moves that symbol,
@@ -872,6 +980,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 Tool::NativeNurbsEdit => {
                     if let Some((native,target,kind)) = crate::native_tool::hit_attachment(app,ui.ctx(),press,|p| to_screen(p)) {
                         crate::native_tool::select_attachment_handle(ui.ctx(),native,target,kind);
+                        if let Some(index)=kind.checked_sub(5){
+                            crate::native_tool::pick_point(app,native,target,index,shift,true);
+                        }else{app.native_points.clear();}
+                        crate::native_tool::start_points(app,ui.ctx(),sp,alt,shift);
                         app.s.begin_gesture(tr_noop!("Edit NURBS Attachment"));
                         Drag::NativeAttachment {native,target,kind}
                     } else if let Some((native, curve, index)) = crate::native_tool::hit(app, press, |p| to_screen(p)) {
@@ -882,6 +994,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                                 app.s.begin_gesture(tr_noop!("Change NURBS Weight"));
                                 Drag::NativeWeight { native, curve, index, last: sp }
                             } else {
+                                crate::native_tool::pick_point(app,native,anicraft_engine::doc::NativeTarget::Curve(curve),index as u32,shift,true);
+                                crate::native_tool::start_points(app,ui.ctx(),sp,alt,shift);
                                 app.s.begin_gesture(tr_noop!("Edit Native NURBS Control"));
                                 Drag::NativeControl { native, curve, index }
                             }
@@ -895,7 +1009,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     } else { Drag::None }
                 },
                 Tool::Subselect => crate::pathtools::subselect_drag_start(app, press, shift, xf),
-                Tool::Bone => crate::bone_tool::drag_start(app, xf, press),
+                Tool::Bone => crate::bone_tool::drag_start(app, xf, press, alt && !ctrl && !shift),
                 Tool::Bind => if crate::bone_tool::modern_active(app) { Drag::None } else { crate::bind_tool::drag_start(app, xf, press) },
                 Tool::Warp => crate::warp_tool::drag_start(app, xf, press),
                 Tool::Width => crate::widthtool::drag_start(app, press, xf),
@@ -961,11 +1075,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             (Drag::Pan, _) => app.view.pan += resp.drag_delta(),
             (Drag::NativeAttachment { native, target, kind }, Some(c)) => {
                 let (native,target,kind)=(*native,*target,*kind);
-                crate::native_tool::drag_attachment(app,native,target,kind,c);
+                if !crate::native_tool::drag_points(app,ui.ctx(),c){crate::native_tool::drag_attachment(app,native,target,kind,c);}
             },
             (Drag::NativeControl { native, curve, index }, Some(c)) => {
                 let (native, curve, index) = (*native, *curve, *index);
-                crate::native_tool::drag_to(app, native, curve, index, c)
+                if !crate::native_tool::drag_points(app,ui.ctx(),c){crate::native_tool::drag_to(app, native, curve, index, c);}
             },
             (Drag::NativeWeight { native, curve, index, last }, Some(c)) => {
                 let (native, curve, index, previous) = (*native, *curve, *index, *last);
@@ -1247,7 +1361,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             match app.tool {
                 // Editor-only Effectors are always picked before a bone/joint at
                 // the same point. Use the same generous hit slop as the guide.
-                Tool::Select | Tool::Transform if !panning && !through && app.s.hit_test(to_v(sp), 9.0 / zoom.max(1e-3)).is_some_and(|(layer, _)| app.s.timeline().layer(layer).is_some_and(|row| row.editor_only)) => {
+                Tool::Select | Tool::Transform if !panning && !through && app.s.hit_test(to_v(sp), 9.0 / zoom.max(1e-3)).is_some_and(|(layer, id)| app.s.timeline().is_joint_effector(id) || app.s.timeline().layer(layer).is_some_and(|row| row.editor_only)) => {
                     app.bone_sel = None;
                     app.bone_multi.clear();
                     app.angle_link_sel = None;
@@ -1260,7 +1374,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 },
                 // The Armature sublayer has no editable artwork, but its joints
                 // and bone bodies must still be selectable on the stage.
-                Tool::Select if !panning && !through && !app.s.hit_test(to_v(sp), 9.0 / zoom.max(1e-3)).is_some_and(|(layer, _)| app.s.timeline().layer(layer).is_some_and(|row| row.editor_only)) && crate::bone_tool::pick(app, xf, p).is_some() => crate::bone_tool::click(app, xf, p, ctrl),
+                Tool::Select if !panning && !through && !app.s.hit_test(to_v(sp), 9.0 / zoom.max(1e-3)).is_some_and(|(layer, id)| app.s.timeline().is_joint_effector(id) || app.s.timeline().layer(layer).is_some_and(|row| row.editor_only)) && crate::bone_tool::pick(app, xf, p).is_some() => crate::bone_tool::click(app, xf, p, ctrl),
                 Tool::Select | Tool::Transform if !selection_tool_editable => {
                     // Blank clicks on locked layers still deselect the rig. The
                     // old early return left bone/joint selections stuck forever.
@@ -1294,9 +1408,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 Tool::NativeNurbsEdit if !panning && !resp.double_clicked() => {
                     if let Some((native,target,kind)) = crate::native_tool::hit_attachment(app,ui.ctx(),p,|point| to_screen(point)) {
                         crate::native_tool::select_attachment_handle(ui.ctx(),native,target,kind);
+                        if let Some(index)=kind.checked_sub(5){crate::native_tool::pick_point(app,native,target,index,shift,false);}
+                        else{app.native_points.clear();}
                     } else if let Some((native,curve,index)) = crate::native_tool::hit(app, p, |point| to_screen(point)) {
                         if !app.native_edit_set.contains(&(native,curve)) { crate::native_tool::select_edit(app,native,curve,false); }
-                        if app.native_edit_set.contains(&(native,curve)) { app.native_pick = Some((native,curve,index)); }
+                        if app.native_edit_set.contains(&(native,curve)) {
+                            app.native_pick = Some((native,curve,index));
+                            crate::native_tool::pick_point(app,native,anicraft_engine::doc::NativeTarget::Curve(curve),index as u32,shift,false);
+                        }
                     } else if !shift && let Some((native,curve,_)) = crate::native_tool::hit_selection(app,p,|point|to_screen(point)) {
                         crate::native_tool::select_edit(app,native,curve,false);
                     }
@@ -1401,7 +1520,43 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if resp.secondary_clicked() && !completed_bone_this_event && !matches!(app.tool, Tool::NativeNurbs | Tool::Bone) {
         app.hint_menu = resp.interact_pointer_pos().and_then(hint_at).map(|m| m.index);
     }
+    let mut rig_context_hit = false;
+    if resp.secondary_clicked() && !completed_bone_this_event && !preview
+        && matches!(app.tool, Tool::Select | Tool::Bone | Tool::Bind)
+        && app.bone_draft.is_none() && let Some(p) = resp.interact_pointer_pos()
+    {
+        let sp = to_stage(p);
+        let effector = app.s.hit_test(to_v(sp), 9.0 / zoom.max(1e-3)).filter(|(_,id)| {
+            app.s.timeline().layers.iter().any(|l| l.bone_data().is_some_and(|a| a.joint_effectors.iter().any(|e| e.clip == *id)))
+        });
+        if let Some((layer,id)) = effector {
+            crate::native_tool::clear_selection(app);
+            app.bone_sel = None;
+            app.bone_multi.clear();
+            app.joint_sel = None;
+            app.angle_link_sel = None;
+            app.run("element.select",json!({"layer":layer.0,"ids":[id.0]}));
+            rig_context_hit = true;
+        } else if let Some(target) = crate::bone_tool::pick(app,xf,p) {
+            use crate::bone_tool::RigPick;
+            match target {
+                RigPick::Joint(layer,joint) => crate::bone_tool::select_joint(app,layer,joint),
+                RigPick::Bone(layer,bone) => {
+                    if !app.bone_multi.contains(&bone) { crate::bone_tool::select(app,layer,Some(bone)); }
+                }
+                RigPick::AngleLink(layer,id) => crate::bone_tool::select_link(app,layer,id),
+            }
+            rig_context_hit = true;
+        } else if app.tool != Tool::Bone {
+            app.bone_sel = None;
+            app.bone_multi.clear();
+            app.joint_sel = None;
+            app.angle_link_sel = None;
+        }
+        if rig_context_hit { app.hint_menu = None; }
+    }
     if resp.secondary_clicked()
+        && !rig_context_hit
         && !completed_bone_this_event
         && !matches!(app.tool, Tool::NativeNurbs | Tool::Bone)
         && app.hint_menu.is_none()
@@ -1409,11 +1564,14 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         && let Some(p) = resp.interact_pointer_pos()
     {
         let sp = to_stage(p);
+        let under = app.s.hit_test(to_v(sp), 3.0 / zoom);
+        crate::native_tool::prepare_pin(app,ui.ctx(),under);
         let native_hit = crate::native_tool::hit_selection(app, p, |point| to_screen(point));
         if let Some((native, curve, _)) = native_hit {
             if !crate::native_tool::selected_ids(app).contains(&native) { crate::native_tool::select(app, native, curve, false); }
+        } else {
+            crate::native_tool::clear_selection(app);
         }
-        let under = app.s.hit_test(to_v(sp), 3.0 / zoom);
         // On the motion path, the menu is for its points: the selection stays.
         let on_path = !panning && crate::motion_path::secondary_click(app, p, xf);
         if native_hit.is_none() && !on_path && under.is_none_or(|(l, e)| !app.s.selection.contains(l, e)) {
@@ -1510,8 +1668,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         crate::pathtools::subselect_double_click(app, p, xf);
     }
 
-    if !matches!(app.tool, Tool::NativeNurbs | Tool::Bone) { resp.context_menu(|ui| {
+    if !completed_bone_this_event && !preview && app.tool != Tool::NativeNurbs
+        && (app.tool != Tool::Bone || app.bone_draft.is_none()) { resp.context_menu(|ui| {
         ui.set_min_width(220.0);
+        crate::native_tool::pin_menu(app,ui);
+        if crate::bone_tool::reset_button(app,ui) { ui.close(); return; }
         if let Some((layer, joint)) = app.joint_sel {
             if ui.button(tr!("Create Joint Effector")).clicked() {
                 app.run("bone.create_joint_effector", json!({"layer":layer.0,"joint":joint.0}));
@@ -1519,6 +1680,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
             ui.separator();
         }
+        if app.bone_sel.is_none() && app.joint_sel.is_none() && !multi {
+            move_object_layer_menu(app, ui);
+        }
+        if app.tool == Tool::Bone { return; }
         if crate::shape_hints::menu(app, ui) || crate::motion_path::menu(app, ui) || crate::pathtools::point_menu(app, ui) {
             return;
         }
@@ -1526,7 +1691,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             crate::onion::context_menu(app, ui);
             return;
         }
-        if app.s.selection.is_empty() {
+        if app.s.selection.is_empty() && crate::native_tool::selected_ids(app).is_empty() {
             for id in ["edit.paste", "edit.paste_in_place", "edit.select_all", "timeline.insert_keyframe", "timeline.insert_blank_keyframe"] {
                 crate::menus::cmd_item(app, ui, id);
             }
@@ -2025,6 +2190,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let dl = app.s.display_list();
         for item in dl.items.iter().filter(|i| i.masks.is_some() || i.guide).take(2_000) {
             let Some(layer) = app.s.timeline().layer(item.layer).filter(|l| item.guide || !l.locked) else { continue };
+            if item.guide && (layer.editor_only || app.s.timeline().is_joint_effector(item.element)) { continue; } // real controller artwork is composited below
             let stroke = Stroke::new(if item.guide { 2.0 } else { 1.5 }, to_color32(layer.color));
             for pl in item.path.flatten(&to_px.mul(&item.transform), 0.5) {
                 let pts: Vec<Pos2> = pl.points.iter().map(|p| pos2(p.x, p.y)).collect();
@@ -2032,6 +2198,13 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     }
+    // Controller artwork uses the ordinary renderer (colour transforms, strokes,
+    // fill, alpha and filters), on a separate transparent editor-only surface.
+    // The guide flag remains on the scene/evaluation list used by export.
+    if show_edges {
+        draw_controller_overlay(app, ui.ctx(), &painter, canvas, origin, zoom, ppp);
+    }
+    if !preview {crate::native_tool::paint_transient(app,&painter,|p|to_screen(p));}
     // Armatures' bones over their artwork (ADR 0043).
     // In T-pose the authored NURBS controls belong above geometry but below
     // joints and other bone manipulators, regardless of the document z-order.
@@ -2482,7 +2655,8 @@ fn move_raw_point(app: &mut App, c: Pos2, zoom: f32) {
 /// where it was pressed and the drag pulls that point, so the edge peaks there (#200).
 fn select_press(app: &mut App, sp: Pos2, shift: bool, corner: bool, copy: bool, zoom: f32) -> Drag {
     if copy && app.s.puppet_child_target().is_some(){return Drag::None;}
-    if !shift && !copy && let Some((l,id))=app.s.hit_test(to_v(sp),3.0/zoom.max(1e-3)) && app.s.pick_puppet_child(l,id,to_v(sp),3.0/zoom.max(1e-3)){
+    if !shift && !copy && (app.s.pick_selected_puppet_controller(to_v(sp),3.0/zoom.max(1e-3))
+        || app.s.hit_test(to_v(sp),3.0/zoom.max(1e-3)).is_some_and(|(l,id)| app.s.pick_puppet_child(l,id,to_v(sp),3.0/zoom.max(1e-3)))) {
         app.s.begin_gesture("Move Puppet child");return Drag::SnapMove{start:sp,applied:egui::Vec2::ZERO};
     }
     app.s.clear_puppet_child();
@@ -2495,7 +2669,7 @@ fn select_press(app: &mut App, sp: Pos2, shift: bool, corner: bool, copy: bool, 
     // The dedicated Effectors layer carries guide-marked, selectable locators.
     // Never let raw artwork on a different layer intercept a controller drag.
     let effector_under_pointer = app.s.hit_test(to_v(sp), 9.0 / zoom.max(1e-3))
-        .is_some_and(|(layer, _)| app.s.timeline().layer(layer).is_some_and(|row| row.editor_only));
+        .is_some_and(|(layer, id)| app.s.timeline().is_joint_effector(id) || app.s.timeline().layer(layer).is_some_and(|row| row.editor_only));
     if effector_under_pointer {
         app.bone_sel = None;
         app.bone_multi.clear();

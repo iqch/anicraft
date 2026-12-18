@@ -95,6 +95,13 @@ Reference and Template remain snapshots. Since R75, local Scene, Layer, LayerGro
 
 `anicraft.ui.active_document`, `ui.activate_document(doc)` share the Documents mechanism. `ui.viewport` and `ui.timeline` are persistent singleton objects with live state via `.parameters` / `.get_parameters()`. `viewport.zoom` is egui points per stage pixel (not the UI's device-pixel percentage); `viewport.pan` is an (x,y) tuple. `timeline.frame` is zero-based, `timeline.frame_count` is the current timeline length; parameters also include current scene, reference namespace, selected local layer IDs, horizontal/vertical scroll and cell width. The reference inspector uses its own frame/zoom/pan rather than the host session's. A reference timeline's selected layer IDs are currently empty. Viewport/timeline mutation, playback, zoom and selection operations are deliberately deferred, since the first requested version only reserves these objects and reads their state.
 
+`anicraft.ui.selection` returns a tuple of `Object` handles in Stage selection order, or `()` when empty. It reads authored elements at the current exposure (not interpolated values). Local scene objects use the existing revision-bound writable handles; objects inside symbol/group editors and inherited-only layers are read-only snapshots. Native NURBS, bones and sub-object control points are not represented by this Object API. Reacquire after unrelated document edits.
+
+```python
+for obj in anicraft.ui.selection:
+	print(obj.id, obj.name, obj.kind)
+```
+
 `ui.menu` is a `Menu` registry, compatible with the existing `Menu(path)` class and callbacks:
 
 ```python
@@ -272,3 +279,26 @@ and save/reopen. It emits `RESULT_ZIP` in `scripts/build/reports`; the catalog i
 included. It exercises stored parameters and validation, not image correctness.
 The existing R74 regression suite remains applicable. Offline test:
 `python scripts/tests/python_effects_api_facade.py` (transport simulation only).
+
+## Puppet channels (R262)
+
+Select one Puppet MovieClip with an active phase and obtain it from `anicraft.ui.selection`. `obj.puppet.channels` is a tuple-like collection of live numeric channels. Index by integer, unique property name, canonical `id`, or `target + " / " + name`. Ambiguous names raise KeyError. `value` is the sampled current value; assignment uses the existing Puppet engine command (None resets). `default`, `target`, `type`, `animated` (motion track in the current span), and `id` are read-only. Reacquire after changing selection or phase. The existing selection-scoped write restrictions apply; this is not an arbitrary off-selection object API. Python writes use engine validation, not the interactive layout onChange callback.
+
+
+## R268 — Channel addresses
+
+Every exposed numeric channel has `id` (serialized Control) and `address` (readable path). Both can be used as the JSON `#` string and as a Python `puppet.channels[...]` key. `address` is `Layer.#ID.Property`, `#layerID.#ID.Property` for ambiguous or unsuitable layer names, or `#nativeID.Property` for Native NURBS, including Pasted and Debris. Use the exact returned address rather than constructing it. Right-click a Puppet Controls label to copy either identifier; compound controls list each component. A compound widget may use a component ID/address to select its group, provided all required components are exposed. Legacy `#shapeID` and `#clipID` paths remain supported. JSON layout and onChange resolve only exposed channels of the current phase. Renaming a layer can change its readable address; the serialized ID does not depend on its name.
+
+
+## R270 — Named addresses
+
+Readable addresses prefer authored element and curve names, with #ID for unnamed objects. Dots, percent signs and hash signs in names are percent-escaped. Duplicate addresses are ambiguous; use the stable ID or legacy numeric address. LayerRig bone and joint channels are supported from R271; see the following section.
+
+
+### AC-R271: LayerRig Puppet channels
+
+In Puppet authoring mode, select a bone or joint outside T-pose and use its Properties Puppet P menu. Bone Angle and joint X, Y, Rotation, Pushup along, Pushup normal and Pushup scale are exposed through the existing channel API and JSON address resolver. Positions are in rig-local pixels, angles in degrees, scale is a multiplier. Joint positions use IK and obey pins and constraints; clip effectors run afterwards. Named addresses use the authored rig layer and bone/joint name, with numeric fallback and stable serialized IDs. Rest Pushup radius/falloff and legacy armatures are not exposed by this revision.
+
+## R272 — Joint choices
+
+`channel.choices` returns a dictionary of numeric values and display labels. Joint constraint uses Free=0, Pinned=1, Sticky=2. Effector uses -1 for the authored binding, 0 for None, or a named host MovieClip instance ID; choice tracks are stepped. IDs above 16777216 are excluded from the menu because tracks store f32. `None` assigned to `channel.value` resets the override; it is distinct from the numeric effector value 0. See [current handoff](developer-handoff-r276.md).

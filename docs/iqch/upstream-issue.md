@@ -15,7 +15,7 @@ We would like to share the results and discuss whether some of these directions 
 
 The fork also contains independent companion-library and compositor work. We do not expect upstream to adopt these dependencies or the entire feature set. Some features are experimental, some are source-level candidates awaiting full build and interactive acceptance, and the Sequence Editor is still a prototype. We have kept unimplemented ideas, such as general property bindings and recursive MovieClip control exposure, separate from the implemented feature inventory.
 
-The current proposal is AC-R240, documenting the unverified AC-R239 source candidate. The separate CN.011 shared-library Corner fix requires a verified host dependency update. The links below are intended for use after the documentation delta is applied and the chosen branch is published; they do not assert that upstream or the fork already contains this package.
+The current proposal is AC-R276, documenting AC-R275 runtime source. Craft NURBS CN.017 or later is required for the batch CV API; the host lock must resolve a compatible published commit. The links below are intended for use after the documentation delta is applied and the chosen branch is published; they do not assert that upstream or the fork already contains this package.
 
 The documentation is here:
 

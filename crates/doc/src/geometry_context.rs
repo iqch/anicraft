@@ -119,7 +119,8 @@ pub fn composecraft_curve_files(doc: &Document, layer_id: LayerId, fx: u64, fram
         if object.keyed && !source_layer.keyframe_at(local_tick).is_some_and(|key| key.native_ids.contains(&object.id)) { continue; }
         let (state, mut file) = object.sampled(frame, None)?;
         if !state.visible || state.opacity <= 0.0 { continue; }
-        crate::native_motion::apply_bone_anchors(&mut file, object, doc, timeline, tick)?;
+        crate::native_motion::apply_bone_anchors(&mut file, &state, doc, timeline, tick)?;
+        doc.hide_transient_debris(object.id,&mut file);
         let m = timeline.rig_space(source_id, tick, doc.stage.fps).mul(&state.transform).m;
         let transform = craft_nurbs::geom::Affine::new([m[0] as f64, m[1] as f64, m[2] as f64, m[3] as f64, m[4] as f64, m[5] as f64]);
         for curve in &mut file.curves { curve.curve.xf = transform * curve.curve.xf; }

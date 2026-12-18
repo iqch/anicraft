@@ -162,9 +162,9 @@ fn new_column(app: &mut App, ui: &mut egui::Ui) {
     let max = anicraft_engine::doc::MAX_STAGE_EDGE;
     let mut create = false;
     ui.horizontal(|ui| {
-        ui.add(egui::DragValue::new(&mut st.width).range(1..=max).suffix(" px")).named(tr!("Custom width")); // i18n-exempt: a unit
+        ui.add(crate::numeric_drag::DragValue::new(&mut st.width).range(1..=max).suffix(" px")).named(tr!("Custom width")); // i18n-exempt: a unit
         ui.label(text(Type::Data, "×")); // i18n-exempt: a symbol
-        ui.add(egui::DragValue::new(&mut st.height).range(1..=max).suffix(" px")).named(tr!("Custom height")); // i18n-exempt: a unit
+        ui.add(crate::numeric_drag::DragValue::new(&mut st.height).range(1..=max).suffix(" px")).named(tr!("Custom height")); // i18n-exempt: a unit
         ui.add_space(8.0);
         egui::ComboBox::from_id_salt("start_fps")
             .selected_text(text(Type::Data, tr!("{fps} fps", fps = st.fps)))

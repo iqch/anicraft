@@ -36,6 +36,38 @@ pub(crate) fn normalize_edit_events(events: &mut Vec<egui::Event>, read_only: bo
     *events = normalized;
 }
 
+pub(crate) fn prepare_text_keys(ui: &egui::Ui, id: egui::Id, read_only: bool) {
+    if ui.memory(|m| m.has_focus(id)) {
+        use egui::{Event, Key};
+        ui.input_mut(|i| {
+            // Some platform/menu integrations have already consumed the logical
+            // shortcut. Recover its original clipboard payload only for this field.
+            for event in &i.raw.events {
+                let missing = match event {
+                    Event::Copy => !i.events.iter().any(|e| matches!(e, Event::Copy)),
+                    Event::Cut => !i.events.iter().any(|e| matches!(e, Event::Cut)),
+                    Event::Paste(_) => !i.events.iter().any(|e| matches!(e, Event::Paste(_))),
+                    Event::Key { key, physical_key, modifiers, pressed: true, .. }
+                        if (modifiers.command || modifiers.ctrl) && !modifiers.alt &&
+                           matches!(physical_key.unwrap_or(*key), Key::C | Key::X | Key::V | Key::Slash) =>
+                        !i.events.iter().any(|e| matches!(e, Event::Key { key: k, pressed: true, .. } if k == key)),
+                    _ => false,
+                };
+                if missing { i.events.push(event.clone()); }
+            }
+            for event in &mut i.events {
+                if let Event::Key { key, physical_key: Some(code), modifiers, .. } = event
+                    && (modifiers.command || modifiers.ctrl) && !modifiers.alt && !modifiers.shift
+                    && matches!(*code, Key::C | Key::X | Key::V | Key::Slash)
+                    && !matches!(*key, Key::C | Key::X | Key::V | Key::Slash) {
+                    *key = *code;
+                }
+            }
+            normalize_edit_events(&mut i.events, read_only, crate::platform::clipboard_text);
+        });
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

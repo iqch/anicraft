@@ -32,6 +32,7 @@ pub fn symbol_box(doc: &Document, sym: &Symbol) -> Rect {
     for layer in sym.timeline.layers.iter().filter(|l| !l.editor_only && !matches!(l.kind, LayerKind::Guide | LayerKind::Folder | LayerKind::Camera)) {
         for k in &layer.keyframes {
             for e in &k.elements {
+                if sym.timeline.is_editor_effector(e.id) { continue; }
                 let b = match &e.kind {
                     ElementKind::Shape(s) => s.path.bounds().transformed(&e.transform),
                     _ => e.bounds(doc),

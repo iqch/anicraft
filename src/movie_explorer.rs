@@ -258,8 +258,11 @@ pub fn editor_windows(app: &mut App, ctx: &egui::Context) {
             .open(&mut editor.open)
             .show(ctx, |ui| {
                 ui.label(text(Type::Caption, title.as_str()));
+                let id=ui.make_persistent_id("description_editor");
+                crate::panels::description_begin(ui,id,true);
                 let response = ui.add_sized([ui.available_width().max(280.0), ui.available_height().max(170.0) - 22.0],
-                    egui::TextEdit::multiline(&mut editor.text).desired_rows(12));
+                    egui::TextEdit::multiline(&mut editor.text).id(id).desired_rows(12));
+                crate::panels::description_menu(ui,&response,true);
                 changed = response.changed();
                 text_focused |= response.has_focus();
                 response.on_hover_text(tr!("Description is saved immediately. Undo / Cut / Copy / Paste: Ctrl+Z / Ctrl+X / Ctrl+C / Ctrl+V."));

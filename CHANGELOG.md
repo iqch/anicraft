@@ -1,3 +1,167 @@
+# AC-R290 — Python host idle scheduling
+
+- Stop unconditional 16 ms host repaint; schedule according to pending asyncio and Qt work. Preserve Qt event servicing and wake on new work.
+
+## AC-R289
+
+Puppet UI Editor is a dockable workspace panel (Window > Puppet UI Editor), opened by Edit UI beside Phase. It can be tabbed beside Timeline/Python Console, floated or hidden; hiding retains the draft for the current session. Switching authored phases retains the Save/Discard/Cancel prompt.
+
+### AC-R288 — Custom Puppet groups
+
+Custom JSON controls support `{"type":"group","name":"Head","controls":[...]}`. Groups are collapsed by default, preserve authored order and can contain nested groups (maximum 16 levels). Tabs remain top-level only. Groups do not change channel addresses or permissions. Hidden groups hide their descendants; property validators remain registered independently of visibility. Python buttons retain existing approval rules. Group boundaries break no-wrap rows. The UI editor offers `group` and `controls` (default `[]`) and validates nested entries.
+
+### AC-R287 — Puppet attachment groups
+
+All controls groups published attachment channels by Pasted / Debris and then by attachment name (ID fallback), with both levels collapsed by default. Component controls and CV labels remain intact; custom JSON layouts and channel addresses are unchanged.
+
+### AC-R286 — Puppet attachment paths and unknown widgets
+
+Attachment channel addresses use `layer.curve.debris.name.property` or `layer.curve.pasted.name.property`, with numeric fallback for unnamed attachments and `.CV N.` for control points. Earlier scalar JSON addresses remain accepted. Unknown or missing widget types display the literal `#` body as red italic text instead of rejecting the layout. Known widget types retain validation.
+
+# AC-R284 — Continuous numeric drag
+
+- AC-R284: Numeric drag uses continuous logical pointer coordinates and matching relative motion; monitor-edge teleport is excluded from both. Cursor restoration and modifiers remain unchanged. Runtime verification pending.
+
+# AC-R283 — Numeric drag cursor restoration
+
+- Restore cursor to the original press position on release; cancel restoration on focus loss.
+
+# AC-R282 — Puppet publication in T-pose
+
+- Keep Joint Puppet publication available during rest editing, matching Bone. Instance evaluation remains unchanged.
+
+# AC-R281 — Authoring-only T-pose
+
+- Ignore stored T-pose in placed symbols, nested instances, movie evaluation and Puppet source channels; preserve the source editing state. No build or tests.
+
+# AC-R280 — Puppet UI editor compile fix
+
+- Convert egui CharIndex to usize at selection extraction before clamping and UTF-8 byte mapping.
+
+# AC-R279 — Puppet UI editor and numeric drag fixes
+
+- Fill editor height, insert channel and tag fragments directly at saved selection, add value buttons. Safe viewport cursor command replaces forbidden Win32 FFI; prefix/suffix converted to strings.
+
+# AC-R278 — Numeric drag
+
+- Shared numeric drag fields: Ctrl ×4, Alt ×0.25, Windows monitor-edge cursor wrap with relative motion correction. No build or runtime verification.
+
+# AC-R277 — Puppet UI editor compile fix
+
+- Derive Debug for the editor Target required by egui::Id::unique.
+
+# AC-R276 — Documentation synchronization
+
+- Synchronize README, upstream proposal and engineering contracts with AC-R275 runtime source; correct stale channel and review-scope statements. No runtime or dependency changes; no new acceptance run.
+
+# AC-R275 — Puppet UI editor
+
+- Edit the authored phase Description controls array in a non-modal window opened from Phase. Live channel address insertion, supported tags, shared parser/resolver validation, and Save/Discard/Cancel when changing a dirty target. Preserve other metadata on save.
+
+# AC-R274 — Puppet groups and attachment naming
+
+- Default Puppet Controls follow Timeline layer order and use collapsed object groups. Named clips omit IDs; shape and native curve headings include their owner.
+- Rename a single pasted/debris attachment across all authored frames. Preserve property tracks, pins and published controls, including matching layout references. Ctrl-check selects only the new attachment across both dropdowns. Cutout, Transient, Extract Debris and Remove Attachment share a horizontal row.
+
+# AC-R273 — Description clipboard
+
+- Properties and Movie Explorer Description editors share clipboard shortcut handling with the Python console. Right-click for Cut, Copy and Paste. Read-only descriptions allow Copy only.
+
+# AC-R272 — Puppet joint controls
+
+- Publish Joint color (RGBA), Joint constraint (Free 0, Pinned 1, Sticky 2), Effector and Effector strength (0–1) with P. JSON uses the copied channel address with float for scalar controls or rgba for joint color. Python PuppetChannel.choices maps numeric options to labels.
+- Effector uses -1 for the internal binding, 0 for None and a positive named MovieClip instance ID on the containing timeline. Revert resets the binding. Choice channels hold until the next key. IDs above 16777216 are omitted to avoid rounding on float tracks.
+- Replacement hides the internal locator without deleting its channels. Published X/Y/Rotation select the axes supplied by the replacement. Without a published axis mask the original positional and rotation binding applies. A new binding without a locator takes the external origin and angle in rig space with zero offset.
+
+# AC-R271 — LayerRig Puppet channels
+
+- Expose bone angle, joint position/rotation and animated Pushup along/normal/scale via Puppet controls, with named addresses and stable IDs. Apply to instance pose before clip effectors and skinning.
+
+# AC-R270 — Named Puppet addresses
+
+- Prefer authored element and native curve names in readable addresses; retain numeric aliases and stable Control IDs.
+
+# AC-R269 - 2026-12-18 - Python Console editing
+
+- Handle clipboard events and physical Ctrl shortcuts in the focused editor. Right-click for Cut, Copy, Paste, Select all, line comments, inline comments and Expand all.
+- Ctrl+/ toggles comments after indentation. Ctrl+wheel changes console font size.
+- Number logical lines and fold indented Python blocks in a separate view. Full source remains available for execution and persistence.
+
+# AC-R268 — 2026-12-18 — Puppet channel addresses
+
+- Expose readable channel addresses in Python and Puppet Controls; accept both serialized IDs and readable addresses in JSON layouts and validators, including native channels.
+
+# AC-R267 - 2026-12-17 - Layer rig performance and contour quality
+
+- Requires Craft NURBS CN.016 API (corrected publication CN.017 or later). Batch all posed CV positions, preserve shared corners and pasted geometry.
+- Cache refinement, spline sites, adaptive boundaries and rest-space Delta Mush details per worker. Skip open geodesic boundary sampling and inactive Pushups.
+- Keep corners at their posed positions and skip detail reconstruction on degenerate tangents.
+
+# AC-R266 — 2026-12-17 — Python Console caret
+
+- Draw a steady contrast caret on every focused editor row, above the scrolling text and clipped to the editor viewport.
+
+# AC-R265 — 2026-12-17 — Python Console build fix
+
+- Explicitly clone the underlying egui Response instead of the WidgetAtomResponse wrapper before calling named().
+
+# AC-R264 — 2026-12-17 — Python Console build fix
+
+- Clone the borrowed egui Response before consuming it in named().
+
+# AC-R263 — 2026-12-17 — Python Console build fix
+
+- Convert egui CharIndex to usize for the empty-line caret byte offset.
+
+# AC-R262 — 2026-12-17 — Python Puppet channels
+
+- Expose live numeric Puppet channels on a single selected clip, with name/ID lookup, defaults, motion-track status and existing engine value edits.
+
+# AC-R261 — 2026-12-17 — Python selection
+
+- Expose `anicraft.ui.selection` as authored Object handles in selection order. Local scene handles are writable; nested editor and inherited-only objects are read-only snapshots.
+
+# AC-R260 — 2026-12-17 — Python Console caret
+
+- Draw a full-height insertion marker on empty editor lines. Preserve normal Enter handling and Ctrl+Enter execution. GUI acceptance pending.
+
+# AC-R250 — 2026-12-17 — NURBS multi-edit and Pin
+
+- Add simultaneous Pasted/Debris selection, grouped CV gestures, editor-only Transient Debris, curve and point Pin with relative rotation, and Unpin at the current placement. Persist the new metadata in AniCraft v17 and remap it on scene copy. Build and runtime acceptance pending.
+
+# AC-R249 — 2026-12-17 — canonical whole-layer rig evaluation
+
+- Evaluate the host layer rig once in the actual local scene or symbol timeline and apply that pose to ordinary and Native NURBS artwork. Modern rigs ignore legacy per-object anchors; use the sampled Native transform in deformation, baking and FX geometry. Preserve authored source and Debris templates.
+- Native properties use the artwork layer exposure clock. Add a regression that compares rendered geometry/pixels inside the symbol editor and outside a placed copy. No Cargo toolchain or reproducing char.anicraft document available; runtime acceptance pending.
+
+# AC-R248 — 2026-12-16 — rig copies, controller placement and object layer transfer
+
+- Render selectable effector MovieClips in their actual instance space and authored color/opacity/filter settings in the editor, outside the movie/export artwork; keep the phase, guide/data sample and instance transform consistent with picking and IK.
+- Copy scene rig identities as one timeline-wide remap, including cross-layer virtual joints, native geometry/anchors, pose keys, links and controllers. Check copied rig references before committing. Scene remains unchanged. New Native NURBS created/imported in the symbol editor are keyed on the active layer, not attached to the symbol globally. Legacy direct native objects receive their own editor preview.
+- F8 accepts a Native NURBS Stage selection, alone or with ordinary objects; static selected curves are transferred as editable Native objects into the new symbol, with matching registration and keys. Other source keys stay intact. Refuse bound/routed or intra-exposure animated geometry when flattening would change it.
+- Add Stage context menu Move to Layer and engine command `element.move_to_layer` for one object/native ID. Merge authored exposures and motion tracks, preserve IDs and Puppet addresses; collapse identical unanimated source keys. Reject locked/rigged layers, invalid parent relationships, and overlapping independent tweens or incompatible nonlinear/classic splits rather than destroying animation.
+- Relocated service locators persist their editor-only status (native document envelope v16 only when used). Add source regression cases; Cargo and GUI acceptance pending.
+
+# AC-R247 — 2026-12-16 — skeletal key indication and rest reset
+
+- At exact pose keys, emphasize bones whose local authored bend changed, and add joint rings for changed incoming bends, joint turns, root slides and Pushup channels. Compare to the preceding key (neutral rest for the first); do not mark inherited descendant movement or transient solver corrections. Changed bound effector keys also mark their driven joint.
+- Add `bone.reset_pose` for selected bones, joints or a uniquely bound controller at the current exact key. Reset via Properties and Stage context menu, with right-click rig picking. Keep other keys, rest geometry and rig settings; bound controllers reset to rest targets with calibrated neutral rotation, preserving other clip properties. Constraints/other drivers still evaluate. Add regression cases; compilation and GUI acceptance pending.
+
+# AC-R246 — 2026-12-16 — T-pose branch translation
+
+- Alt-drag a joint in Selection or Bone to translate the selected joint and every descendant; Alt-drag the root to move its connected skeleton. Ordinary drag still edits the single rest joint. Preserve the pointer grab offset.
+- Extend `bone.set_joint_rest` with optional `subtree: true`. Shared joint endpoints stay connected, unaffected branches and stored pose keys remain unchanged, rest bind and spring angles are refreshed. Add regression coverage; compilation and GUI acceptance pending.
+
+# AC-R245 — 2026-12-16 — Puppet service-layer controllers
+
+- Allow external properties and phase-local Selectable on visible direct MovieClips on Guide and editor-only layers. Draw and pick opted-in locators in a dedicated selected-Puppet Stage overlay, including outside the character's painted bounds. They do not enter the placed Puppet's movie display list.
+- Apply instance-local overrides when sampling clip effectors and layer-parent lead transforms; use the same scoped skeletal pose for ordinary artwork and Native NURBS. Keep the Library and other Puppet instances unchanged. No document format or dependency changes.
+- Add regression cases for service-layer exposure/picking, editor/export separation, per-instance IK and parenting. Build and interactive acceptance pending.
+
+# AC-R244 — 2026-12-16 — copy scene to MovieClip
+
+- Copy a local ordinary scene to an editable Library MovieClip with fresh layer, element and native object IDs; preserve the source scene and authored duration. Internal Native FX routes, bone anchors, effectors and data bindings are remapped to the copied objects. Existing nested Library assets and external inputs remain shared. Extended scenes and scene cameras are rejected rather than silently losing content.
+
 # AC-R243 — 2026-12-16 — compiler warning cleanup
 
 - Use egui 0.37 global IDs instead of deprecated `Id::new`; retain stable ID inputs. Move test-only imports into tests, remove an unnecessary mutable binding and route render context tests through the production function.
@@ -2759,3 +2923,7 @@ repository starts here with one commit; earlier work is credited in `AUTHORS.md`
 
 Not in this version: scenes, layer folders, motion and shape tweens, text, bitmaps, sound,
 SVG/Lottie/video export, plug-ins and installers (milestones M2 to M8 in `docs/roadmap.md`).
+
+### AC-R285 — Puppet clip selector and attachment addresses
+
+Named Pasted/Debris addresses use the attachment name; previous readable addresses and serialized IDs remain accepted. JSON `type: "clip"` selects a named host MovieClip for an exposed Effector channel. `opt` accepts a string or array; `effector` takes precedence over `local` (default) and includes None/Revert where applicable. Local displays layer.clip paths.

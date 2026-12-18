@@ -230,7 +230,7 @@ fn sanitize_repairs_hostile_armatures() {
     let mut p = Pose(vec![JointAngle::new(B1, f32::NAN), JointAngle::new(B1, 1.0), JointAngle::new(B2, 1e30)]);
     assert!(p.sanitize());
     assert_eq!(p.0.len(), 2);
-    assert_eq!((p.angle(B1), p.angle(B2)), (0.0, MAX_ANGLE));
+    assert_eq!((p.angle(B1), p.angle(B2)), (0.0, 1e30));
     // Hostile solves return nothing rather than panicking.
     let (arm, els) = chain();
     assert!(solve(&arm, &els, &Pose::default(), BoneId(999), Vec2::new(0.0, 0.0), Vec2::new(1.0, 1.0)).is_none());
@@ -720,7 +720,7 @@ fn joint_effector_roundtrip_does_not_conflict_with_pin_or_sticky() {
     let mut bone = Bone::new(a, root, tip, Vec2::ZERO, Vec2::new(50.0, 0.0), Affine::IDENTITY);
     bone.layer_joint = true;
     let mut rig = Armature { bones: vec![bone], ..Default::default() };
-    rig.joint_effectors.push(crate::armature::JointEffector { joint: tip, clip: ElementId(9999), strength: 0.75, rotation_offset: None });
+    rig.joint_effectors.push(crate::armature::JointEffector { joint: tip, clip: ElementId(9999), strength: 0.75, rotation_offset: None, editor_only: false });
     rig.set_joint_sticky(tip, Some(0.8));
     rig.set_joint_pin(tip, true);
     rig.sanitize();

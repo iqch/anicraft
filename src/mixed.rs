@@ -115,7 +115,7 @@ pub fn of(doc: &Document, all: &[Arc<Element>]) -> Mixed {
     let strokes = || shapes.iter().filter_map(|s| s.stroke.as_ref());
     Mixed {
         scale: differ_f32(decomposed.iter().map(|d| d.sx)) || differ_f32(decomposed.iter().map(|d| d.sy)),
-        rotation: differ_f32(decomposed.iter().map(|d| d.rotation)),
+        rotation: differ_f32(all.iter().map(|e| e.rotation_degrees())),
         color: color_mixed(all),
         symbol: differ(instances().filter_map(|e| match &e.kind {
             ElementKind::Symbol { symbol, .. } => Some(*symbol),

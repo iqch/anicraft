@@ -11,6 +11,10 @@ pub fn specs() -> Vec<CommandSpec> {
     let c = |id, label, params, mutates, run| CommandSpec { id, label, menu: "", shortcut: None, params, mutates, run };
     vec![
         c("native.key", "Key Native Property", "{native, target:'object'|{'curve':id}|{'debris':id}|{'paste':{curve,name_id}}, channel, frame:1-based, value, instance?:id}; frame-scoped key using the AniCraft easing contract", true, key as crate::RunFn),
+        c("native.debris_cutout","Debris Cutout","{native,debris,enabled}",true,debris_cutout),
+        c("native.transient","Transient Debris","{native,debris,enabled}",true,transient),
+        c("native.clip_pin","Pin MovieClip","{layer,element,sources?,unpin?}",true,clip_pin),
+        c("native.edit_points","Transform NURBS points","{points}",true,edit_points),
         c("native.unkey", "Remove Native Property Key", "{native, target, channel, frame, instance?:id}", true, unkey),
         c("native.load_state", "Load NURBS State at Frame", "{native, frame:1-based, curve_file:CN.007 JSON}; one-time frame state import; incompatible animated topology is rejected", true, load_state),
         c("native.bind_anchor", "Bind NURBS Main Anchor", "{native, curve, bone, x, y, radius}; bind a principal attachment, not every control vertex", true, bind_anchor),
@@ -28,6 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
         c("native.paste_curve", "Paste NURBS Curve", "{native:base id,source:child id,curve?:base curve id}; bind the current source pose to the base, consume source on the current key", true, paste_curve),
         c("native.add_debris", "Add NURBS Debris", "{native:base id,source:child id,curve?:base curve id,debris?:existing binding id,phase?:new phase key}; attach source or add a phase", true, add_debris),
         c("native.extract_debris", "Extract Debris as NURBS", "{native:base id,debris:binding id}; independent current-frame NURBS snapshot, preserves original binding", true, extract_debris),
+        c("native.rename_attachment", "Rename NURBS Attachment", "{native,target,name}; rename across authored states and preserve attachment animation", true, rename_attachment),
         c("native.remove_attachment", "Remove NURBS Attachment", "{native,target:{debris:id}|{paste:{curve,name_id}}}; remove from all authored states and property tracks", true, remove_attachment),
         c("native.create_region", "Create NURBS Region", "{outer,inner}; two selected closed native objects on the active layer, captured at the current keyframe", true, create_region),
         c("native.region_style", "Edit NURBS Region", "{native,frame?:1-based,paint?,bitmap?:id|null,opacity?:0..1,points?:[[u,alpha],...]}; key the independent material", true, region_style),
@@ -41,7 +46,7 @@ pub fn specs() -> Vec<CommandSpec> {
         c("native.rename", "Rename Native NURBS", "{native,curve?,name}; rename the native object or an authored curve with Undo/Redo", true, rename),
         c("native.style", "Style Native NURBS", "{native,curve,fill?,stroke?,width?,opacity?,join?,cap?,miter_limit?}; fill/stroke are Craft NURBS Paint values", true, style),
         c("native.stack", "Native Layer Stacking", "{native, position:0-based slot among symbols/text/Hýdra} sets the native object's draw order between ordinary objects, above all Shapes", true, stack),
-        c("native.transform", "Transform Native NURBS", "{native,matrix:[a,b,c,d,tx,ty]}; apply a stage-space affine to the native object", true, transform),
+        c("native.transform", "Transform Native NURBS", "{native,frame,rotation} in degrees or {native,matrix:[a,b,c,d,tx,ty]}; apply a stage-space affine to the native object", true, transform),
         c("native.translate_curve", "Move Native NURBS Curve", "{native,curve,dx,dy}; move just one authored curve within a multi-curve bundle", true, translate_curve),
         c("native.translate", "Move Native NURBS", "{native,dx,dy}; move the native object without touching its authored CurveFile", true, translate),
         c("native.edit_topology", "Edit NURBS Topology", "{native,curve,operation:'insert'|'append'|'remove'|'periodic'|'corners', parameter?, index?, periodic?, corners?}; keep pastes and typed CurveFile", true, edit_topology),
@@ -897,11 +902,34 @@ fn create_curve(s: &mut Session, p: &Value) -> Result<Value> {
 /// reuse PropertyKey/Easing; no mutation of authored CurveFile or CV topology occurs.
 /// Missing tracks receive a frame-1 rest value, so first edits at later frames animate
 /// from the original state instead of snapping to the first edited frame.
+fn key_rotation(obj: &mut anicraft_doc::NativeNurbsObject, frame: u32, degrees: f32, holds: &[u32]) -> Result<()> {
+    if !degrees.is_finite() { return Err(EngineError::Param("finite rotation required".into())); }
+    let mut rotation = NativeTrack { target: NativeTarget::Object, channel: NativeChannel::Rotation, keys: Vec::new() };
+    let index = obj.tracks.iter().position(|t| t.channel == NativeChannel::Rotation);
+    if let Some(i) = index {
+        rotation = obj.tracks[i].clone();
+    } else if let Some(legacy) = obj.tracks.iter().find(|t| t.channel == NativeChannel::TransformA) {
+        for key in &legacy.keys {
+            put_pose_key(&mut rotation, key.frame, obj.rotation_at(key.frame as f32), Some(&key.ease))?;
+        }
+    }
+    preserve_pose_keys(&mut rotation, frame, holds, |at| Ok(Some(obj.rotation_at(at as f32))))?;
+    put_pose_key(&mut rotation, frame, degrees, None)?;
+    if let Some(i) = index { obj.tracks[i] = rotation; } else { obj.tracks.push(rotation); }
+    Ok(())
+}
+
 fn key_transform_channels(s: &mut Session, native: u64, frame: u32, xf: anicraft_geom::Affine, channels: &[(NativeChannel, usize)]) -> Result<Value> {
     if frame == 0 || frame > 1_000_000 { return Err(EngineError::Param("native frame must be 1..=1000000".into())); }
     ensure_native_control_key(s, native, frame)?;
     let mut obj = editable(s, native)?;
     let holds = native_pose_frames(s,&obj);
+    if channels.iter().any(|(_, i)| *i == 0) {
+        let current = obj.rotation_at(frame as f32);
+        let principal = xf.decompose().rotation.to_degrees();
+        let delta = (principal - current % 360.0 + 180.0).rem_euclid(360.0) - 180.0;
+        key_rotation(&mut obj, frame, current + delta, &holds)?;
+    }
     for &(channel, index) in channels {
         let rest = obj.transform.m[index];
         let i = if let Some(i) = obj.tracks.iter().position(|t|t.target == NativeTarget::Object && t.channel == channel) { i } else {
@@ -1133,7 +1161,7 @@ fn add_debris(s: &mut Session, p: &Value) -> Result<Value> {
             binding.phases.push(phase.clone());
             binding.phases.sort_by(|a,b| a.key.total_cmp(&b.key));
         } else {
-            file.debris.push(DebrisBinding { id:binding_id, name:name.clone(), base:curve, phases:vec![phase.clone()], blend:key, scale, offset, map,
+            file.debris.push(DebrisBinding { cutout: false, id:binding_id, name:name.clone(), base:curve, phases:vec![phase.clone()], blend:key, scale, offset, map,
                 display:if active { DebrisDisplay::Normal } else { DebrisDisplay::Mute } });
         }
         file.validate().map_err(|e| EngineError::Param(e.to_string()))
@@ -1191,6 +1219,152 @@ fn extract_debris(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"native":created,"curve":1,"source":native,"debris":debris.0}))
 }
 
+/// Paste names are part of track identities. Change every reference with
+/// the authored name in the same undoable transaction.
+fn rename_attachment(s:&mut Session,p:&Value)->Result<Value>{
+    use anicraft_doc::{ElementKind, Timeline, puppet::{Control,Field,Target}};
+    use anicraft_doc::native_attachments as attach;
+    let native=id(p,"native")?;
+    let old=target(p)?;
+    let name=p["name"].as_str().unwrap_or("").trim();
+    if name.is_empty() || name.chars().count()>256{
+        return Err(EngineError::Param("Attachment name must have 1..=256 characters".into()));
+    }
+    let mut obj=editable(s,native)?;
+    if let anicraft_doc::NativeOwner::Layer(layer)=obj.owner {
+        if s.timeline().locked_by_folder(layer)||s.timeline().layer(layer).is_some_and(|l|l.locked){
+            return Err(EngineError::State("native layer is locked".into()));
+        }
+    }
+    let new=match old{
+        NativeTarget::Debris(_)=>old,
+        NativeTarget::Paste{curve,..}=>NativeTarget::Paste{curve,name_id:attach::paste_id(name)},
+        _=>return Err(EngineError::Param("not an attachment target".into())),
+    };
+    let mut found=false;
+    for value in std::iter::once(&mut obj.curve_file).chain(obj.frame_curve_files.values_mut()){
+        let mut file:craft_nurbs::CurveFile=serde_json::from_value(value.clone()).map_err(|e|EngineError::Param(e.to_string()))?;
+        let changed=match old{
+            NativeTarget::Debris(id)=>{
+                if let Some(b)=file.debris.iter_mut().find(|b|b.id.0==id){b.name=name.to_owned();true}else{false}
+            }
+            NativeTarget::Paste{curve,name_id}=>{
+                if let Some(rec)=file.curves.iter_mut().find(|r|r.id.0==curve){
+                    let mut pastes=rec.curve.path.pastes().to_vec();
+                    if let Some(i)=pastes.iter().position(|b|attach::paste_id(&b.name)==name_id){
+                        if pastes.iter().enumerate().any(|(j,b)|i!=j&&attach::paste_id(&b.name)==attach::paste_id(name)){
+                            return Err(EngineError::Param("Pasted curve name is already in use".into()));
+                        }
+                        pastes[i].name=name.to_owned();
+                        rec.curve.path=rec.curve.path.clone().with_pastes(pastes).map_err(|e|EngineError::Param(e.to_string()))?;
+                        true
+                    }else{
+                        if new!=old&&pastes.iter().any(|b|attach::paste_id(&b.name)==attach::paste_id(name)){
+                            return Err(EngineError::Param("Pasted curve name is already in use on another key".into()));
+                        }
+                        false
+                    }
+                }else{false}
+            }
+            _=>unreachable!(),
+        };
+        if changed{
+            found=true;
+            file.validate().map_err(|e|EngineError::Param(e.to_string()))?;
+            *value=serde_json::to_value(file).map_err(|e|EngineError::Param(e.to_string()))?;
+        }
+    }
+    if !found{return Err(EngineError::Param("Attachment is missing".into()));}
+    fn remap(target:&mut NativeTarget,old:NativeTarget,new:NativeTarget){
+        if *target==old{*target=new;}
+        else if target.attachment_parent()==Some(old){
+            if let Some(index)=target.attachment_control_index(){
+                if let Some(next)=new.attachment_control(index as u32){*target=next;}
+            }
+        }
+    }
+    fn control(c:&mut Control,native:u64,old:NativeTarget,new:NativeTarget){
+        if c.target== (Target::Native{id:native}) && let Field::Attachment{target,..}=&mut c.field{
+            remap(target,old,new);
+        }
+    }
+    fn description(text:&mut String,native:u64,old:NativeTarget,new:NativeTarget,prefixes:&[String]){
+        let Ok(mut doc)=serde_json::from_str::<Value>(text) else{return};
+        let Some(entries)=doc.get_mut("controls").and_then(Value::as_array_mut) else{return};
+        let (NativeTarget::Paste{curve,name_id:a},NativeTarget::Paste{name_id:b,..})=(old,new) else{return};
+        let old_label=format!("Pasted {curve}/{a:x}");
+        let new_label=format!("Pasted {curve}/{b:x}");
+        let mut changed=false;
+        for entry in entries{
+            let Some(address)=entry.get_mut("#") else{continue};
+            let Some(value)=address.as_str() else{continue};
+            if let Ok(mut c)=serde_json::from_str::<Control>(value){
+                let before=c;control(&mut c,native,old,new);
+                if c!=before && let Ok(next)=serde_json::to_string(&c){*address=json!(next);changed=true;}
+            }else if prefixes.iter().any(|p|value.starts_with(p)) && value.contains(&old_label){
+                *address=json!(value.replace(&old_label,&new_label));changed=true;
+            }
+        }
+        if changed && let Ok(next)=serde_json::to_string_pretty(&doc){*text=next;}
+    }
+    fn timeline(tl:&mut Timeline,native:u64,old:NativeTarget,new:NativeTarget,prefixes:&[String]){
+        for layer in &mut tl.layers{
+            for key in &mut Arc::make_mut(layer).keyframes{
+                let key=Arc::make_mut(key);
+                for c in &mut key.puppet_controls{control(c,native,old,new);}
+                description(&mut key.description,native,old,new,prefixes);
+                if let Some(m)=&mut key.motion{for track in &mut m.puppet_tracks{control(&mut track.control,native,old,new);}}
+                for el in &mut key.elements{
+                    if matches!(&el.kind,ElementKind::Symbol{..}|ElementKind::Group{..}){
+                        match &mut Arc::make_mut(el).kind{
+                            ElementKind::Symbol{playback,..}=>for v in &mut playback.puppet_values{control(&mut v.control,native,old,new);},
+                            ElementKind::Group{members}=>timeline(members,native,old,new,prefixes),
+                            _=>{}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if old!=new{
+        for track in obj.tracks.iter_mut().chain(obj.instance_overrides.values_mut().flatten()){remap(&mut track.target,old,new);}
+    }
+    // Capture the actual address prefixes before changing the geometry.
+    let mut prefixes=Vec::new();
+    if old!=new{
+        for sym in &s.doc.library{
+            for layer in &sym.timeline.layers{
+                for key in &layer.keyframes{
+                    for c in &key.puppet_controls{
+                        if c.target!=(Target::Native{id:native}){continue;}
+                        let Field::Attachment{target,..}=c.field else{continue};
+                        if target!=old&&target.attachment_parent()!=Some(old){continue;}
+                        for address in [anicraft_doc::puppet::channel_address(&s.doc,sym,key.start,*c),anicraft_doc::puppet::legacy_channel_address(sym,*c)]{
+                            if let Some((prefix,_))=address.split_once("Pasted "){prefixes.push(prefix.to_owned());}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let owner=obj.owner;
+    let result=assign(s,obj)?;
+    if old!=new{
+        for pin in s.doc.native_routing.clip_pins.values_mut(){
+            for source in &mut pin.sources{if source.native==native{remap(&mut source.target,old,new);}}
+        }
+        for scene in &mut s.doc.scenes{timeline(&mut Arc::make_mut(scene).timeline,native,old,new,&[]);}
+        for sym in &mut s.doc.library{
+            let sym=Arc::make_mut(sym);
+            let owns=owner==anicraft_doc::NativeOwner::Symbol(sym.id)||sym.timeline.layers.iter().any(|l|matches!(owner,anicraft_doc::NativeOwner::Layer(id) if id==l.id));
+            let scoped=if owns{prefixes.as_slice()}else{&[]};
+            description(&mut sym.description,native,old,new,scoped);
+            timeline(&mut sym.timeline,native,old,new,scoped);
+        }
+    }
+    Ok(json!({"native":native,"changed":result["changed"],"target":new}))
+}
+
 /// Structural deletion is intentionally global for the selected attachment,
 /// rather than deleting the base object or leaving dangling animated targets.
 fn remove_attachment(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1238,7 +1412,12 @@ fn remove_attachment(s: &mut Session, p: &Value) -> Result<Value> {
     obj.tracks.retain(keep);
     for tracks in obj.instance_overrides.values_mut() { tracks.retain(keep); }
     obj.instance_overrides.retain(|_, tracks| !tracks.is_empty());
-    assign(s,obj)
+    let result=assign(s,obj)?;
+    if let NativeTarget::Debris(id)=target && let Some(list)=s.doc.native_routing.transient_debris.get_mut(&native){
+        list.retain(|&v|v!=id);
+        if list.is_empty(){s.doc.native_routing.transient_debris.remove(&native);}
+    }
+    Ok(result)
 }
 
 fn create_region(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1511,6 +1690,15 @@ fn translate(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn transform(s: &mut Session, p: &Value) -> Result<Value> {
     let native = id(p, "native")?;
+    if let Some(degrees) = opt_f32(p, "rotation")? {
+        let frame = opt_u32(p, "frame")?.unwrap_or(s.frame + 1);
+        if !(1..=1_000_000).contains(&frame) { return Err(EngineError::Param("invalid native frame".into())); }
+        ensure_native_control_key(s, native, frame)?;
+        let mut obj = editable(s, native)?;
+        let holds = native_pose_frames(s, &obj);
+        key_rotation(&mut obj, frame, degrees, &holds)?;
+        return assign(s, obj);
+    }
     let matrix: [f32;6] = serde_json::from_value(p.get("matrix").cloned().ok_or_else(|| EngineError::Param("transform matrix required".into()))?)
         .map_err(|e| EngineError::Param(format!("matrix: {e}")))?;
     let xf = anicraft_geom::Affine { m: matrix };
@@ -2513,4 +2701,120 @@ mod tests {
         assert_eq!(s.doc.native_object(native).unwrap().curve_file, before);
     }
 
+}
+
+// A binding flag shared across authored geometry snapshots, not a numeric track.
+fn debris_cutout(s: &mut Session, p: &Value) -> Result<Value> {
+    let native = id(p, "native")?;
+    let debris = NodeId(id(p, "debris")?);
+    let enabled = p["enabled"].as_bool().ok_or_else(|| EngineError::Param("expected boolean enabled".into()))?;
+    let mut obj = editable(s, native)?;
+    let mut found = false;
+    for state in std::iter::once(&mut obj.curve_file).chain(obj.frame_curve_files.values_mut()) {
+        let Some(bindings) = state.get_mut("debris").and_then(Value::as_array_mut) else { continue };
+        for binding in bindings {
+            if binding.get("id").and_then(Value::as_u64) == Some(debris.0) {
+                found = true;
+                if enabled { binding["cutout"] = json!(true); }
+                else if let Some(fields) = binding.as_object_mut() { fields.remove("cutout"); }
+            }
+        }
+    }
+    if !found { return Err(EngineError::Param("native Debris not found".into())); }
+    assign(s, obj)
+}
+
+fn transient(s:&mut Session,p:&Value)->Result<Value>{
+    let native=id(p,"native")?;
+    let debris=id(p,"debris")?;
+    let obj=editable(s,native)?;
+    if let anicraft_doc::NativeOwner::Layer(layer)=obj.owner
+        && (s.timeline().layer(layer).is_none_or(|l|l.locked) || s.timeline().locked_by_folder(layer)) {
+        return Err(EngineError::State("Locked or missing Native layer".into()));
+    }
+    let (_,file)=obj.sampled(s.frame as f32+1.0,None).map_err(EngineError::Param)?;
+    if !file.debris.iter().any(|b|b.id.0==debris){return Err(EngineError::State("Missing Debris".into()));}
+    let on=p["enabled"].as_bool().ok_or_else(||EngineError::Param("enabled must be boolean".into()))?;
+    let map=&mut s.doc.native_routing.transient_debris;
+    let list=map.entry(native).or_default();
+    list.retain(|&v|v!=debris);
+    if on {list.push(debris);}
+    if list.is_empty(){map.remove(&native);}
+    Ok(json!({"enabled":on}))
+}
+
+fn clip_pin(s:&mut Session,p:&Value)->Result<Value>{
+    use anicraft_doc::{ElementId,LayerId,ElementKind,SymbolKind,Property,native_pin::ClipPin};
+    let element=ElementId(id(p,"element")?);
+    let layer=LayerId(id(p,"layer")?);
+    if !s.selectable(layer){return Err(EngineError::State("Locked or unavailable MovieClip layer".into()));}
+    let current=s.elements_on(layer).into_iter().find(|e|e.id==element).ok_or_else(||EngineError::State("MovieClip not on this frame".into()))?;
+    if !matches!(&current.kind,ElementKind::Symbol{symbol,..} if s.doc.symbol(*symbol).is_some_and(|sym|sym.kind==SymbolKind::MovieClip)){
+        return Err(EngineError::Param("Pin requires a MovieClip".into()));
+    }
+    let unpin=p["unpin"].as_bool().unwrap_or(false);
+    if unpin!=s.doc.native_routing.clip_pins.contains_key(&element.0){return Err(EngineError::State("Pin state has changed".into()));}
+    let inv=s.layer_space(layer).inverse().ok_or_else(||EngineError::State("Singular layer".into()))?;
+    let local=inv.mul(&current.transform);
+    let raw=anicraft_doc::evaluate_layer_elements_in(&s.doc,s.timeline().layer(layer).unwrap(),s.frame)
+        .and_then(|(_,els)|els.iter().find(|e|e.id==element).map(|e|e.rotation_degrees()))
+        .ok_or_else(||EngineError::State("No authored clip".into()))?;
+    let pin=if unpin {None} else {
+        let sources=serde_json::from_value(p["sources"].clone()).map_err(|e|EngineError::Param(format!("Pin sources: {e}")))?;
+        let bounds=s.element_bounds_on(layer,element);
+        let center=if bounds.is_empty(){current.transform.translation()}else{bounds.center()};
+        Some(ClipPin::bind(&s.doc,s.timeline(),s.frame,sources,current.transform,center)
+            .ok_or_else(||EngineError::State("Select one curve or two distinct axis points and an optional third point".into()))?)
+    };
+    let turn=if unpin {local.decompose().rotation.to_degrees()-raw} else {-raw};
+    let position=local.translation();
+    for key in &mut s.layer_mut(Some(layer))?.keyframes {
+        if !key.elements.iter().any(|el|el.id==element){continue;}
+        let key=Arc::make_mut(key);
+        let driven=key.motion.as_ref().and_then(|m|m.target_index(&key.elements)).is_some_and(|i|key.elements[i].id==element);
+        if driven && let Some(m)=&mut key.motion {
+            m.tracks.retain(|t|!matches!(t.property,Property::X|Property::Y));
+            m.path=None;
+            m.pins.clear();
+            m.orient=false;
+            if let Some(track)=m.track_mut(Property::Rotation){
+                for k in &mut track.keys {k.value+=turn;}
+            }
+            if m.tracks.is_empty() && m.puppet_tracks.is_empty(){key.motion=None;}
+        }
+        for el in key.elements.iter_mut().filter(|e|e.id==element){
+            let mut d=el.transform.decompose();
+            d.tx=position.x;
+            d.ty=position.y;
+            let degrees = el.rotation_degrees() + turn;
+            d.rotation = (degrees % 360.0).to_radians();
+            let target = Arc::make_mut(el);
+            target.record_rotation(degrees);
+            target.transform = d.compose();
+        }
+    }
+    if let Some(pin)=pin {
+        Arc::make_mut(&mut s.doc.data).bindings.retain(|v|v.element!=element || !matches!(v.property,anicraft_doc::BoundProperty::X|anicraft_doc::BoundProperty::Y));
+        s.doc.native_routing.clip_pins.insert(element.0,pin);
+    }
+    else {s.doc.native_routing.clip_pins.remove(&element.0);}
+    Ok(json!({"pinned":!unpin}))
+}
+
+fn edit_points(s:&mut Session,p:&Value)->Result<Value>{
+    let rows=p["points"].as_array().ok_or_else(||EngineError::Param("Missing points".into()))?;
+    let before=s.doc.clone();
+    for row in rows {
+        let obj=editable(s,id(row,"native")?)?;
+        if let anicraft_doc::NativeOwner::Layer(layer)=obj.owner
+            && (s.timeline().layer(layer).is_none_or(|l|l.locked) || s.timeline().locked_by_folder(layer)) {
+            s.doc=before;
+            return Err(EngineError::State("Locked or missing NURBS layer".into()));
+        }
+        let result=if row.get("curve").is_some(){edit_control(s,row)}
+            else if row.get("index").is_some(){edit_attachment_control(s,row)}
+            else {edit_attachment(s,row)};
+        if let Err(error)=result {s.doc=before;return Err(error);}
+    }
+    Ok(json!({"count":rows.len()}))
 }

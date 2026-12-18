@@ -362,7 +362,7 @@ pub(crate) fn picker(ui: &mut egui::Ui, popup: Id, c: &mut [u8; 4], alpha: bool,
                 v.selection.bg_fill = T.accent;
                 ui.add(egui::Slider::new(&mut pct, 0.0..=100.0).show_value(false))
             }).inner.named(name);
-            let num = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut pct).range(0.0..=100.0).suffix(" %").max_decimals(0).speed(0.5))).named(name);
+            let num = with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut pct).range(0.0..=100.0).suffix(" %").max_decimals(0).speed(0.5))).named(name);
             let r = bar.union(num);
             if r.on_hover_text(tip).changed() {
                 c[3] = (pct.clamp(0.0, 100.0) / 100.0 * 255.0).round() as u8;

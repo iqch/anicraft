@@ -70,6 +70,7 @@ struct Host {
     output_pending: String,
     output_pending_error: bool,
 }
+thread_local! { static PUMP_CONTEXT: RefCell<Option<egui::Context>> = const { RefCell::new(None) }; }
 thread_local! { static HOST: RefCell<Host> = RefCell::new(Host::default()); }
 thread_local! { static ICON_CACHE: RefCell<HashMap<PathBuf, Option<IconAsset>>> = RefCell::new(HashMap::new()); }
 
@@ -167,7 +168,22 @@ fn puppet_context(app: &App) -> PyResult<Value> {
     let rows: Vec<Value> = phase.puppet_controls.iter().filter_map(|c| {
         let (name, default) = puppet::source_value(&s.doc, sym, frame, *c)?;
         let value = playback.puppet_values.iter().rev().find(|v| v.phase == phase.label && v.control == *c).map_or(default, |v| v.value);
-        Some(json!({"control":c,"name":name,"property":c.field.label(),"default":default,"value":value}))
+        let animated = s.timeline().layer(*layer).and_then(|l| l.keyframe_at(s.frame)).and_then(|k| {
+            let m = k.motion.as_ref()?;
+            if k.elements.get(m.target_index(&k.elements)?)?.id != el.id { return None; }
+            Some(m.puppet_tracks.iter().any(|t| t.symbol == *symbol && t.phase == phase.label && t.control == *c && !t.keys.is_empty()))
+        }).unwrap_or(false);
+        let choices=match c.field{
+            puppet::Field::JointConstraint=>vec![(0_i64,"Free".to_owned()),(1,"Pinned".into()),(2,"Sticky".into())],
+            puppet::Field::JointEffector=>{
+                let mut items=vec![(0_i64,"None".to_owned())];
+                if default<0.0{items.push((-1,"Revert".into()));}
+                items.extend(puppet::effector_choices(&s.doc,s.timeline(),s.frame,el.id).into_iter().map(|(id,name)|(id.0 as i64,name)));
+                items
+            }
+            _=>Vec::new(),
+        };
+        Some(json!({"control":c,"choices":choices,"address":puppet::channel_address(&s.doc,sym,frame,*c),"legacy_address":puppet::legacy_channel_address(sym,*c),"name":name,"property":c.field.label(),"default":default,"value":value,"animated":animated}))
     }).collect();
     Ok(json!({"identity":identity,"name":el.name,"host_frame":s.frame,"source":phase.python_source,"phase_description":phase.description,"symbol_description":sym.description,"child_target":s.puppet_child_target(),"controls":rows}))
 }
@@ -346,7 +362,9 @@ fn _refresh_owned_tools() {
 
 #[pyfunction]
 fn _enable_pump() -> PyResult<()> {
-    host(|h| { h.pump = true; Ok(()) })
+    host(|h| { h.pump = true; Ok(()) })?;
+    PUMP_CONTEXT.with(|c| { if let Some(ctx) = c.borrow().as_ref() { ctx.request_repaint(); } });
+    Ok(())
 }
 
 #[derive(Clone)]
@@ -658,6 +676,7 @@ def qt_callback(callback):
 		if len(_callbacks) >= 512:
 			raise RuntimeError('Qt callback queue is full')
 		_callbacks.append((callback, args, kwargs))
+		_enable_pump()
 		return
 	return queued
 
@@ -821,7 +840,7 @@ def parent_external_window_to_main(winid):
 def _pump():
 	global _qt_processing, _qt_last_native_pump, _pump_active
 	if _pump_active:
-		return
+		return 16
 	_pump_active = True
 	try:
 		queued, _callbacks[:] = _callbacks[:], []
@@ -832,7 +851,7 @@ def _pump():
 					run(value)
 			except Exception:
 				log(_traceback.format_exc())
-		if _loop_instance is not None and not _loop_instance.is_running():
+		if _loop_instance is not None and not _loop_instance.is_closed() and not _loop_instance.is_running():
 			_loop_instance.call_soon(_loop_instance.stop)
 			_loop_instance.run_forever()
 		if _qt_app is not None:
@@ -859,7 +878,24 @@ def _pump():
 				_sync_external_windows()
 	finally:
 		_pump_active = False
-	return
+	# No periodic host repaint when Python has no work. Qt still needs
+	# servicing for posted events, timers and deferred deletion.
+	delays = []
+	if _callbacks:
+		delays.append(0)
+	if _loop_instance is not None and not _loop_instance.is_closed():
+		if _loop_instance._ready:
+			delays.append(0)
+		else:
+			when = min((h.when() for h in _loop_instance._scheduled if not h.cancelled()), default=None)
+			if when is not None:
+				delays.append(max(1, int((when - _loop_instance.time()) * 1000)))
+			if _tasks:
+				# Pending I/O may complete before the next timer.
+				delays.append(50)
+	if _qt_app is not None:
+		delays.append(33 if any(w.isVisible() for w in _qt_app.topLevelWidgets()) else 100)
+	return min(delays) if delays else None
 
 def _console_push(line):
 	"""Submit one physical line and return whether another line is required."""
@@ -1093,7 +1129,8 @@ pub(crate) fn validate_puppet_change(app: &mut App, events: &Value, pending_cont
     }
 }
 
-pub(crate) fn tick(app: &mut App) -> bool {
+pub(crate) fn tick(app: &mut App, ctx: &egui::Context) {
+    PUMP_CONTEXT.with(|c| *c.borrow_mut() = Some(ctx.clone()));
     trace("python.tick.begin");
     start(app);
     trace("python.tick.after_start");
@@ -1102,19 +1139,22 @@ pub(crate) fn tick(app: &mut App) -> bool {
         app.dock.show(crate::dock::Panel::PythonConsole);
         app.dock_changed();
     }
-    if !HOST.with(|h| h.borrow().pump) { trace("python.tick.no_pump"); return show; }
+    if !HOST.with(|h| h.borrow().pump) { trace("python.tick.no_pump"); return; }
     crate::freeze_diag::mark(crate::freeze_diag::Phase::PythonPump);
-    with_session(app, || Python::attach(|py| {
-        let result: PyResult<()> = (|| {
+    let delay = with_session(app, || Python::attach(|py| {
+        let result: PyResult<Option<u64>> = (|| {
             let sys = py.import("sys")?;
             let api = sys.getattr("modules")?.get_item("anicraft")?;
-            api.getattr("_pump")?.call0()?;
-            Ok(())
+            api.getattr("_pump")?.call0()?.extract()
         })();
-        if let Err(err) = result { python_error(err, py); }
+        match result { Ok(delay) => delay, Err(err) => { python_error(err, py); Some(100) } }
     }));
     trace("python.tick.after_pump");
-    true
+    if let Some(ms) = delay {
+        ctx.request_repaint_after(std::time::Duration::from_millis(ms));
+    } else {
+        HOST.with(|h| h.borrow_mut().pump = false);
+    }
 }
 
 pub(crate) fn info() -> Value {

@@ -45,10 +45,10 @@ use std::sync::Arc;
 pub const MAX_BONES: usize = 256;
 /// Longest bone name kept (bytes).
 pub const MAX_NAME: usize = 256;
-/// Joint limits stay within a turn either way (radians).
-pub const MAX_LIMIT: f32 = std::f32::consts::TAU;
-/// Largest joint angle kept (radians): many turns, never infinity.
-pub const MAX_ANGLE: f32 = 64.0 * std::f32::consts::TAU;
+/// User limits may span any finite angle (radians).
+pub const MAX_LIMIT: f32 = f32::MAX;
+/// Numeric bound only. Only explicit joint limits constrain rotation.
+pub const MAX_ANGLE: f32 = f32::MAX;
 /// IK stops once the effector is this close to its target (layer units, pixels).
 pub const IK_TOLERANCE: f32 = 0.01;
 /// Most CCD sweeps one solve takes.
@@ -329,7 +329,7 @@ impl Bone {
 
     /// `a` as this joint allows it (finite, within its limits).
     pub fn allow(&self, a: f32) -> f32 {
-        let a = if a.is_finite() { a.clamp(-MAX_ANGLE, MAX_ANGLE) } else { 0.0 };
+        let a = if a.is_finite() { a } else { 0.0 };
         self.limits.map_or(a, |l| l.clamp(a))
     }
 
@@ -379,7 +379,13 @@ pub struct JointEffector {
     /// None keeps older positional-only driver documents unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rotation_offset: Option<f32>,
+    /// Automatically generated / relocated service locators stay editor-only
+    /// even when their containing layer holds ordinary artwork.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub editor_only: bool,
 }
+
+fn is_false(value: &bool) -> bool { !*value }
 
 /// Region binding solver for the existing layer skeleton. No new bones or
 /// keyed geometry are created when the method changes.
@@ -766,7 +772,7 @@ impl Armature {
             bone.tail = rotation.apply(bone.tail);
         }
         let style = self.joint_style_mut(joint);
-        style.rest_rotation = (style.rest_rotation + by).clamp(-MAX_ANGLE, MAX_ANGLE);
+        style.rest_rotation += by;
         self.refresh_angle_link_rest();
         true
     }
@@ -1025,7 +1031,7 @@ impl Armature {
                 style.name.truncate(cut);
             }
             style.pushup = style.pushup.sanitized();
-            style.rest_rotation = if style.rest_rotation.is_finite() { style.rest_rotation.clamp(-MAX_ANGLE, MAX_ANGLE) } else { 0.0 };
+            style.rest_rotation = if style.rest_rotation.is_finite() { style.rest_rotation } else { 0.0 };
         }
         let boned: HashSet<ElementId> = self.bones.iter().filter_map(|b| b.shape).collect();
         self.skins.retain(|k| boned.contains(&k.shape));
@@ -1115,7 +1121,7 @@ impl Pose {
         let incoming = arm.bone_into(joint).filter(|b| b.layer_joint);
         let driver = incoming.or_else(|| arm.bones.iter().find(|b| b.layer_joint && b.parent == joint));
         let Some(driver) = driver else { return false; };
-        let value = if angle.is_finite() { angle.clamp(-MAX_ANGLE, MAX_ANGLE) } else { 0.0 };
+        let value = if angle.is_finite() { angle } else { 0.0 };
         match self.0.iter_mut().find(|v| v.bone == driver.id) {
             Some(v) => { if incoming.is_some() { v.turn = value; } else { v.root_turn = value; } },
             None => {
@@ -1168,7 +1174,7 @@ impl Pose {
                     } else { b.allow_slide(self.slide(b.id)) };
                     let pushup = if b.layer_joint { arm.joint_pushup(b.parent) } else { b.pushup };
                     let (a, n, scale) = pushup.allowed(self.pushup(b.id).0, self.pushup(b.id).1, self.pushup(b.id).2);
-                    JointAngle { bone: b.id, angle: b.allow(self.angle(b.id)), turn: self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn.clamp(-MAX_ANGLE, MAX_ANGLE)), root_turn: self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn.clamp(-MAX_ANGLE, MAX_ANGLE)), x: s.x, y: s.y, push_along: a, push_normal: n, push_scale: scale - 1.0 }
+                    JointAngle { bone: b.id, angle: b.allow(self.angle(b.id)), turn: self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn), root_turn: self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn), x: s.x, y: s.y, push_along: a, push_normal: n, push_scale: scale - 1.0 }
                 })
                 .collect(),
         )
@@ -1191,7 +1197,7 @@ impl Pose {
                     let q = o.pushup(b.id);
                     let pushup = if b.layer_joint { arm.joint_pushup(b.parent) } else { b.pushup };
                     let (a, n, scale) = pushup.allowed(anicraft_geom::lerp(p.0, q.0, t), anicraft_geom::lerp(p.1, q.1, t), anicraft_geom::lerp(p.2, q.2, t));
-                    JointAngle { bone: b.id, angle: b.allow(anicraft_geom::lerp(self.angle(b.id), o.angle(b.id), t)), turn: anicraft_geom::lerp(self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn), o.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn), t).clamp(-MAX_ANGLE, MAX_ANGLE), root_turn: anicraft_geom::lerp(self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn), o.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn), t).clamp(-MAX_ANGLE, MAX_ANGLE), x: s.x, y: s.y, push_along: a, push_normal: n, push_scale: scale - 1.0 }
+                    JointAngle { bone: b.id, angle: b.allow(anicraft_geom::lerp(self.angle(b.id), o.angle(b.id), t)), turn: anicraft_geom::lerp(self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn), o.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn), t), root_turn: anicraft_geom::lerp(self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn), o.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn), t), x: s.x, y: s.y, push_along: a, push_normal: n, push_scale: scale - 1.0 }
                 })
                 .collect(),
         )
@@ -1206,14 +1212,14 @@ impl Pose {
         self.0.retain(|j| seen.insert(j.bone));
         self.0.truncate(MAX_BONES);
         for j in &mut self.0 {
-            let a = if j.angle.is_finite() { j.angle.clamp(-MAX_ANGLE, MAX_ANGLE) } else { 0.0 };
+            let a = if j.angle.is_finite() { j.angle } else { 0.0 };
             if a.to_bits() != j.angle.to_bits() {
                 j.angle = a;
                 changed = true;
             }
-            let turn = if j.turn.is_finite() { j.turn.clamp(-MAX_ANGLE, MAX_ANGLE) } else { 0.0 };
+            let turn = if j.turn.is_finite() { j.turn } else { 0.0 };
             if turn.to_bits() != j.turn.to_bits() { j.turn = turn; changed = true; }
-            let root_turn = if j.root_turn.is_finite() { j.root_turn.clamp(-MAX_ANGLE, MAX_ANGLE) } else { 0.0 };
+            let root_turn = if j.root_turn.is_finite() { j.root_turn } else { 0.0 };
             if root_turn.to_bits() != j.root_turn.to_bits() { j.root_turn = root_turn; changed = true; }
             for v in [&mut j.push_along, &mut j.push_normal] {
                 let s = if v.is_finite() { v.clamp(-MAX_SLIDE, MAX_SLIDE) } else { 0.0 };
@@ -1378,7 +1384,14 @@ pub fn layer_captures(arm: &Armature) -> Vec<skin::Capture> {
     }).collect()
 }
 
-fn apply_layer_rig(arm: &Armature, elements: &mut [Arc<Element>], pose: &Pose) -> bool {
+pub(crate) fn active_layer_pushups(arm: &Armature, pose: &Pose) -> Vec<BoneAt> {
+    let mut circles = pushup_circles(arm, &[], pose);
+    circles.retain(|b| b.pushup_enabled && b.pushup_base > 0.0 && b.pushup_falloff_radius > 0.0 &&
+        (b.pushup_center != b.head || (b.pushup_radius / b.pushup_base - 1.0).abs() >= 1e-6));
+    circles
+}
+
+pub(crate) fn apply_layer_rig(arm: &Armature, elements: &mut [Arc<Element>], pose: &Pose) -> bool {
     // T-pose edits author original geometry. No skin or Pushup evaluation
     // belongs in the interactive rendering path while editing rest shape.
     if arm.t_pose { return false; }
@@ -1388,8 +1401,8 @@ fn apply_layer_rig(arm: &Armature, elements: &mut [Arc<Element>], pose: &Pose) -
     let placed = place(arm, &[], pose);
     let transforms: HashMap<BoneId, Affine> = arm.bones.iter().filter(|b| b.layer_joint)
         .filter_map(|b| placed.get(&b.child).copied().map(|m| (b.id, m))).collect();
-    let circles = pushup_circles(arm, &[], pose);
-    let active_pushups = circles.iter().any(|b| b.pushup_enabled && (b.pushup_center != b.head || (b.pushup_radius - b.pushup_base).abs() > 1e-6));
+    let circles = active_layer_pushups(arm, pose);
+    let active_pushups = !circles.is_empty();
     if transforms.values().all(|m| *m == Affine::IDENTITY) && !active_pushups { return false; }
     let mut changed = false;
     for element in elements {
@@ -1409,7 +1422,7 @@ fn apply_layer_rig(arm: &Armature, elements: &mut [Arc<Element>], pose: &Pose) -
                 let local_matrices: HashMap<BoneId, Affine> = transforms.iter().map(|(id, m)| (*id, inv.mul(m).mul(&original))).collect();
                 let bent = skin::deform_with_matrices(&skin, &local_matrices);
                 let bent = if active_pushups {
-                    let remap = |p: Vec2| inv.apply(original.apply(p) + pushup_displacement(&circles, original.apply(p)));
+                    let remap = |p: Vec2| { let q = original.apply(p); inv.apply(q + pushup_displacement(&circles, q)) };
                     Arc::new(anicraft_geom::Path { cmds: bent.cmds.iter().map(|c| match *c {
                         anicraft_geom::PathCmd::MoveTo(p) => anicraft_geom::PathCmd::MoveTo(remap(p)),
                         anicraft_geom::PathCmd::LineTo(p) => anicraft_geom::PathCmd::LineTo(remap(p)),

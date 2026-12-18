@@ -58,8 +58,12 @@ pub struct NativeRoute {
 
 fn enabled() -> bool { true }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NativeRouting {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub clip_pins: BTreeMap<u64,crate::native_pin::ClipPin>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub transient_debris: BTreeMap<u64,Vec<u64>>,
     #[serde(default)]
     pub project_default: NativeRouteMode,
     /// Layer/group policy by existing ID; explicit route mode takes precedence.
@@ -71,7 +75,7 @@ pub struct NativeRouting {
 
 impl NativeRouting {
     pub fn is_empty(&self) -> bool {
-        self.project_default == NativeRouteMode::Ignore && self.owner_overrides.is_empty() && self.routes.is_empty()
+        self.clip_pins.is_empty() && self.transient_debris.is_empty() && self.project_default == NativeRouteMode::Ignore && self.owner_overrides.is_empty() && self.routes.is_empty()
     }
 
     pub fn mode(&self, route: &NativeRoute, owner: NativeOwner) -> NativeRouteMode {
@@ -93,6 +97,14 @@ pub struct NativeRouteSnapshot {
 }
 
 impl Document {
+    pub fn hide_transient_debris(&self,native:u64,file:&mut CurveFile) {
+        if let Some(ids)=self.native_routing.transient_debris.get(&native) {
+            for b in &mut file.debris {
+                if ids.contains(&b.id.0) { b.display=craft_nurbs::DebrisDisplay::Mute; }
+            }
+        }
+    }
+
     /// Called by explicit library/layer/FX deletion commands. Deleted authors and FX
     /// destinations cannot leave orphan links that would prevent the next save.
     pub fn prune_native_routing(&mut self) {
@@ -108,6 +120,7 @@ impl Document {
             }
         }
         for symbol in &self.library { owners.insert(symbol.id.0); }
+        self.native_routing.transient_debris.retain(|native,_|sources.contains(native));
         self.native_routing.owner_overrides.retain(|id, _| owners.contains(id));
         self.native_routing.routes.retain(|route| sources.contains(&route.source) && fx_targets.contains(&(route.destination_layer, route.destination_fx)));
         let components = &self.native_objects;
@@ -160,7 +173,8 @@ impl Document {
                 NativeOwner::Symbol(id) => self.library.iter().find(|s| s.id == id).map(|s| &s.timeline),
                 NativeOwner::Layer(id) => self.fx_evaluation_timeline(id),
             }.ok_or("native source timeline no longer exists")?;
-            crate::native_motion::apply_bone_anchors(&mut file, source, self, timeline, (frame.floor() as u32).saturating_sub(1))?;
+            crate::native_motion::apply_bone_anchors(&mut file, &sampled, self, timeline, (frame.floor() as u32).saturating_sub(1))?;
+            self.hide_transient_debris(source.id,&mut file);
             let representation = route.component.and_then(|id| source.components.iter().find(|entry| entry.id == id).map(|entry| entry.representation)).unwrap_or(source.representation);
             if mode == NativeRouteMode::RegionRoi && !matches!(representation, NativeRepresentation::Region { .. }) {
                 return Err(format!("native route {} expects a Region component", route.id));
@@ -198,7 +212,8 @@ impl Document {
             if object.keyed && !layer.keyframe_at(layer_frame).is_some_and(|key| key.native_ids.contains(&object.id)) { continue; }
             let (sampled, mut file) = object.sampled(frame, None)?;
             if !sampled.visible || sampled.opacity <= 0.0 { continue; }
-            crate::native_motion::apply_bone_anchors(&mut file, object, self, timeline, current)?;
+            crate::native_motion::apply_bone_anchors(&mut file, &sampled, self, timeline, current)?;
+            self.hide_transient_debris(object.id,&mut file);
             // A layer supplies stage coordinates, exactly as its authored raster does.
             let m = sampled.transform.m;
             let transform = craft_nurbs::geom::Affine::new([m[0] as f64, m[1] as f64, m[2] as f64, m[3] as f64, m[4] as f64, m[5] as f64]);

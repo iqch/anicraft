@@ -1,20 +1,23 @@
 //! Declarative, phase-local Puppet presentation. No new property or permission is created here.
-use super::{Row, controls_inline, group};
+use super::{Row, controls_inline, clip_controls_inline, group};
 #[path = "puppet_layout_assets.rs"]
 mod assets;
 use crate::app::App;
-use anicraft_engine::doc::{Document, ElementKind, Symbol, puppet::{self, Control, Target}};
+use anicraft_engine::doc::{Document, ElementKind, Symbol, puppet::{self, Control, Field, Target}};
 use serde::Deserialize;
 
 #[derive(Debug, Deserialize)]
 struct Entry {
     #[serde(default)]
     name: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default)]
     kind: String,
     #[serde(rename = "#")]
     address: Option<String>,
+    #[serde(default)]
+    controls: Option<Vec<Entry>>,
     lim: Option<[f32; 2]>,
+    opt: Option<ClipOptions>,
     #[serde(rename = "no wrap", default)]
     no_wrap: bool,
     #[serde(rename = "pre-space", default)]
@@ -32,6 +35,12 @@ struct Entry {
     #[serde(rename = "python:onChange")]
     python_on_change: Option<String>,
 }
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ClipOptions { One(String), Many(Vec<String>) }
+impl ClipOptions {
+    fn effector(&self)->bool {match self {Self::One(s)=>s.eq_ignore_ascii_case("effector"),Self::Many(v)=>v.iter().any(|s|s.eq_ignore_ascii_case("effector"))}}
+}
 #[derive(Debug)]
 pub(super) struct Tab { name: String, entries: Vec<Entry>, hidden: bool }
 
@@ -42,7 +51,22 @@ fn parse(text: &str) -> Result<Option<Vec<Tab>>, String> {
     let json: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let Some(controls) = json.get("controls") else { return Ok(None) };
     let entries: Vec<Entry> = serde_json::from_value(controls.clone()).map_err(|e| e.to_string())?;
-    if entries.len() > puppet::MAX_CONTROLS { return Err("Too many layout entries".into()); }
+    fn check(entries: &[Entry], depth: usize, count: &mut usize) -> Result<(), String> {
+        if depth > 16 { return Err("Group nesting exceeds 16 levels".into()); }
+        for entry in entries {
+            *count += 1;
+            if *count > puppet::MAX_CONTROLS { return Err("Too many layout entries".into()); }
+            if entry.kind.eq_ignore_ascii_case("group") {
+                if entry.name.trim().is_empty() { return Err("Empty group name".into()); }
+                check(entry.controls.as_deref().ok_or("Missing group controls array")?, depth + 1, count)?;
+            } else if depth > 0 && entry.kind.eq_ignore_ascii_case("tab") {
+                return Err("Tabs must be at the top level".into());
+            }
+        }
+        Ok(())
+    }
+    let mut count = 0;
+    check(&entries, 0, &mut count)?;
     let mut tabs: Vec<Tab> = Vec::new();
     for entry in entries {
         if entry.kind.eq_ignore_ascii_case("tab") {
@@ -92,7 +116,7 @@ fn target(doc: &Document, sym: &Symbol, frame: u32, address: &str) -> Result<(Ta
 enum Kind { Float, Rgb, Rgba, Vec2 }
 impl Kind {
     fn parse(s: &str) -> Result<Self, String> { match s.to_ascii_lowercase().as_str() {
-        "float" => Ok(Self::Float), "rgb" => Ok(Self::Rgb), "rgba" => Ok(Self::Rgba), "vec2" => Ok(Self::Vec2),
+        "float" | "clip" => Ok(Self::Float), "rgb" => Ok(Self::Rgb), "rgba" => Ok(Self::Rgba), "vec2" => Ok(Self::Vec2),
         _ => Err(format!("Unsupported widget type: {s}")),
     } }
 }
@@ -122,7 +146,55 @@ fn fields(rows: &[Row], target: Target, shape: bool, property: &str, kind: Kind)
     Err("Property is not exposed on this phase".into())
 }
 
-struct Widget { name: String, rows: Vec<Row>, color: Option<Vec<f32>>, limits: Option<[f32; 2]> }
+// Both Python's serialized Control ID and the advertised readable address resolve
+// exclusively against the exposed rows of this phase.
+fn addressed_fields(doc: &Document, sym: &Symbol, frame: u32, rows: &[Row], address: &str, kind: Kind) -> Result<(Vec<Row>, Option<Vec<f32>>), String> {
+    if address.trim_start().starts_with('{') {
+        let control: Control = serde_json::from_str(address).map_err(|_| "Invalid channel ID")?;
+        let row = rows.iter().find(|r| r.control == control).ok_or("Channel is not exposed on this phase")?;
+        if kind == Kind::Float { return Ok((vec![row.clone()], None)); }
+        let (label, _, _) = group(control.field).ok_or("Channel has no compound property")?;
+        return fields(rows, control.target, false, &normalized(&label), kind);
+    }
+    let mut matched = rows.iter().filter(|r| !r.address.is_empty() && (normalized(&r.address) == normalized(address) || normalized(&puppet::legacy_channel_address(sym, r.control)) == normalized(address) || normalized(&puppet::previous_channel_address(doc,sym,frame,r.control)) == normalized(address) || normalized(&puppet::r285_channel_address(doc,sym,frame,r.control)) == normalized(address)));
+    if let Some(row) = matched.next() {
+        if matched.next().is_some() { return Err("Ambiguous channel address".into()); }
+        if kind == Kind::Float { return Ok((vec![row.clone()], None)); }
+        let (label, _, _) = group(row.control.field).ok_or("Channel has no compound property")?;
+        return fields(rows, row.control.target, false, &normalized(&label), kind);
+    }
+    // Compound native and numeric-layer addresses use the same prefix as scalar channels.
+    if kind != Kind::Float {
+        let mut found = None;
+        for row in rows {
+            let Some((label, _, _)) = group(row.control.field) else { continue };
+            let legacy = puppet::legacy_channel_address(sym, row.control);
+            let scalar = &row.address;
+            let field_label = row.control.field.label();
+            let (short_field, short_label) = match row.control.field {
+                Field::NativeControl { curve, .. } => {
+                    let prefix = format!("Curve {curve} · ");
+                    (field_label.strip_prefix(&prefix).unwrap_or(&field_label), label.strip_prefix(&prefix).unwrap_or(&label))
+                }
+                Field::Attachment { .. } => (field_label.rsplit(" · ").next().unwrap_or(&field_label), "Color"),
+                _ => (field_label.as_str(), label.as_str()),
+            };
+            let named_match = scalar.strip_suffix(short_field).is_some_and(|p| normalized(&format!("{p}{short_label}")) == normalized(address));
+            let old_named = puppet::r285_channel_address(doc,sym,frame,row.control);
+            let old_match = old_named.strip_suffix(short_field).is_some_and(|p| normalized(&format!("{p}{short_label}")) == normalized(address));
+            if !named_match && !old_match && !legacy.strip_suffix(&field_label).is_some_and(|p| normalized(&format!("{p}{label}")) == normalized(address)) { continue; }
+            if found.as_ref().is_some_and(|(t, l)| *t != row.control.target || l != &label) { return Err("Ambiguous compound address".into()); }
+            found = Some((row.control.target, label));
+        }
+        if let Some((t, property)) = found {
+            return fields(rows, t, false, &normalized(&property), kind);
+        }
+    }
+    let (target, shape, property) = target(doc, sym, frame, address)?;
+    fields(rows, target, shape, &property, kind)
+}
+
+struct Widget { name: String, rows: Vec<Row>, color: Option<Vec<f32>>, limits: Option<[f32; 2]>, clip: Option<bool> }
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action { Run(String), Call(String) }
 impl Action {
@@ -148,7 +220,9 @@ fn button_action(entry: &Entry) -> Result<Action, String> {
 }
 enum Content {
     Property(Widget),
+    Group(Vec<Item>),
     Label(String),
+    UnknownLabel(String),
     Icon { path: String, size: f32 },
     Button { label: String, action: Action, icon: Option<String>, size: f32 },
 }
@@ -165,15 +239,16 @@ pub(super) struct ResolvedTab { name: String, items: Vec<Item> }
 fn resolve_property(doc: &Document, sym: &Symbol, frame: u32, rows: &[Row], entry: &Entry) -> Result<Widget, String> {
     if entry.name.trim().is_empty() { return Err("Missing property name".into()); }
     let address = entry.address.as_deref().ok_or("Missing # address")?;
-    let (target, shape, property) = target(doc, sym, frame, address)?;
     let kind = Kind::parse(&entry.kind)?;
-    let (rows, color) = fields(rows, target, shape, &property, kind)?;
+    let (rows, color) = addressed_fields(doc, sym, frame, rows, address, kind)?;
+    let clip=entry.kind.eq_ignore_ascii_case("clip").then(||entry.opt.as_ref().is_some_and(ClipOptions::effector));
+    if clip.is_some() && !matches!(rows.as_slice(),[row] if row.control.field==Field::JointEffector) {return Err("clip requires an exposed Effector channel".into());}
     if let Some([lo, hi]) = entry.lim {
         if color.is_some() || !lo.is_finite() || !hi.is_finite() || lo > hi || rows.iter().any(|r| {
             let range = r.control.field.range(); lo.max(*range.start()) > hi.min(*range.end())
         }) { return Err("Invalid lim for this property".into()); }
     }
-    Ok(Widget { name: entry.name.clone(), rows, color, limits: entry.lim })
+    Ok(Widget { name: entry.name.clone(), rows, color, limits: entry.lim, clip })
 }
 
 /// A validator belongs to the addressed property, not the widget currently being painted.
@@ -186,14 +261,22 @@ pub(super) struct Validator {
 }
 pub(super) fn validators(doc: &Document, sym: &Symbol, frame: u32, rows: &[Row], tabs: Vec<Tab>) -> Vec<Validator> {
     let mut result = Vec::new();
-    for entry in tabs.into_iter().flat_map(|tab| tab.entries) {
+    fn flatten(entries: Vec<Entry>, out: &mut Vec<Entry>) {
+        for mut entry in entries {
+            if entry.kind.eq_ignore_ascii_case("group") {
+                flatten(entry.controls.take().unwrap_or_default(), out);
+            } else { out.push(entry); }
+        }
+    }
+    let mut entries = Vec::new();
+    for tab in tabs { flatten(tab.entries, &mut entries); }
+    for entry in entries {
         let Some(name) = entry.python_on_change.as_ref() else { continue };
         // Resolve the property independently of presentation-only limits and spacing.
         // Never bind a callback to a property that the phase has not exposed.
         let Some(address) = entry.address.as_deref() else { continue };
-        let Ok((target, shape, property)) = target(doc, sym, frame, address) else { continue };
         let Ok(kind) = Kind::parse(&entry.kind) else { continue };
-        let Ok((resolved, _)) = fields(rows, target, shape, &property, kind) else { continue };
+        let Ok((resolved, _)) = addressed_fields(doc, sym, frame, rows, address, kind) else { continue };
         let controls: Vec<_> = resolved.iter().map(|r| r.control).collect();
         let label = if entry.name.is_empty() { address } else { entry.name.as_str() };
         let parameter = serde_json::json!({"name":label,"address":address,"type":entry.kind,"controls":controls});
@@ -207,7 +290,10 @@ pub(super) fn validators(doc: &Document, sym: &Symbol, frame: u32, rows: &[Row],
 }
 pub(super) fn valid_callback_name(name: &str) -> bool { function_name(name) }
 pub(super) fn has_validators(tabs: &[Tab]) -> bool {
-    tabs.iter().any(|tab| tab.entries.iter().any(|entry| entry.python_on_change.is_some()))
+    fn has(entries: &[Entry]) -> bool {
+        entries.iter().any(|entry| entry.python_on_change.is_some() || (entry.kind.eq_ignore_ascii_case("group") && entry.controls.as_deref().is_some_and(has)))
+    }
+    tabs.iter().any(|tab| has(&tab.entries))
 }
 
 fn valid_space(value: f32) -> bool { value.is_finite() && (0.0..=1024.0).contains(&value) }
@@ -219,6 +305,7 @@ fn resolve_content(doc: &Document, sym: &Symbol, frame: u32, rows: &[Row], entry
     if !valid_space(entry.pre_space) || !valid_space(entry.post_space) { return Err("Invalid pre-space/post-space (0–1024)".into()); }
     let body = || entry.address.as_deref().ok_or_else(|| "Missing # body".to_owned());
     match entry.kind.to_ascii_lowercase().as_str() {
+        "group" => Ok(Content::Group(resolve_items(doc, sym, frame, rows, entry.controls.as_deref().unwrap_or_default()))),
         "label" => Ok(Content::Label(body()?.to_owned())),
         "icon" => {
             let path = body()?;
@@ -232,31 +319,69 @@ fn resolve_content(doc: &Document, sym: &Symbol, frame: u32, rows: &[Row], entry
             if label.trim().is_empty() && icon.is_none() { return Err("Button needs a label or icon".into()); }
             Ok(Content::Button { label: label.to_owned(), action, icon, size: icon_size(entry)? })
         }
-        _ => resolve_property(doc, sym, frame, rows, entry).map(Content::Property),
+        "float" | "rgb" | "rgba" | "vec2" | "clip" => resolve_property(doc, sym, frame, rows, entry).map(Content::Property),
+        _ => Ok(Content::UnknownLabel(entry.address.clone().unwrap_or_default())),
     }
 }
+/// Use the same parser and channel resolver as the actual Puppet UI.
+pub(super) fn validate_editor(doc:&Document,sym:&Symbol,frame:u32,rows:&[Row],root:&serde_json::Value)->Result<(),String>{
+    let text=serde_json::to_string_pretty(root).map_err(|e|e.to_string())?;
+    if let Some(tabs)=parse(&text)?{
+        fn validate_entries(doc: &Document, sym: &Symbol, frame: u32, rows: &[Row], entries: &[Entry], hidden: bool) -> Result<(), String> {
+            for entry in entries {
+                if let Some(name)=&entry.python_on_change && !valid_callback_name(name) {
+                    return Err(format!("{}: Invalid python:onChange function name",entry.name));
+                }
+                if entry.kind.eq_ignore_ascii_case("group") {
+                    validate_entries(doc,sym,frame,rows,entry.controls.as_deref().unwrap_or_default(),hidden || entry.hidden)?;
+                }
+                if !hidden && !entry.hidden {
+                    resolve_content(doc,sym,frame,rows,entry).map_err(|e|format!("{}: {e}",entry.name))?;
+                }
+            }
+            Ok(())
+        }
+        for tab in tabs { validate_entries(doc,sym,frame,rows,&tab.entries,tab.hidden)?; }
+    }
+    Ok(())
+}
+
 pub(super) fn resolve(doc: &Document, sym: &Symbol, frame: u32, rows: &[Row], tabs: Vec<Tab>) -> Vec<ResolvedTab> {
-    tabs.into_iter().filter(|tab| !tab.hidden).map(|tab| ResolvedTab { name: tab.name, items: tab.entries.iter().enumerate().filter(|(_, e)| !e.hidden).map(|(index, entry)| Item {
+    tabs.into_iter().filter(|tab| !tab.hidden).map(|tab| ResolvedTab { name: tab.name, items: resolve_items(doc,sym,frame,rows,&tab.entries) }).collect()
+}
+fn resolve_items(doc: &Document, sym: &Symbol, frame: u32, rows: &[Row], entries: &[Entry]) -> Vec<Item> {
+    entries.iter().enumerate().filter(|(_, e)| !e.hidden).map(|(index, entry)| Item {
         index, name: if entry.name.is_empty() { entry.kind.clone() } else { entry.name.clone() },
         no_wrap: entry.no_wrap, pre_space: if valid_space(entry.pre_space) { entry.pre_space } else { 0.0 },
         post_space: if valid_space(entry.post_space) { entry.post_space } else { 0.0 },
         content: resolve_content(doc, sym, frame, rows, entry),
-    }).collect() }).collect()
+    }).collect()
 }
 
 /// A visible entry with no wrap joins the following visible entry (hidden ones occupy no space).
 fn row_end(items: &[Item], start: usize) -> usize {
     let mut end = start + 1;
-    while end < items.len() && items[end - 1].no_wrap { end += 1; }
+    while end < items.len() && items[end - 1].no_wrap && !is_group(&items[end - 1]) && !is_group(&items[end]) { end += 1; }
     end
 }
+
+fn is_group(item: &Item) -> bool { matches!(&item.content, Ok(Content::Group(_))) }
 
 fn show_item(app: &mut App, ui: &mut egui::Ui, item: &Item, in_motion: bool, clicked: &mut Option<Action>) {
     ui.push_id(item.index, |ui| {
         if item.pre_space > 0.0 { ui.add_space(item.pre_space); }
         match &item.content {
-            Ok(Content::Property(w)) => controls_inline(app, ui, &w.name, &w.rows, w.color.as_deref(), in_motion, w.limits),
+            Ok(Content::Group(items)) => {
+                egui::CollapsingHeader::new(item.name.as_str()).id_salt("group").default_open(false).show(ui, |ui| {
+                    show_items(app,ui,items,in_motion,clicked);
+                });
+            }
+            Ok(Content::Property(w)) => {
+                if let Some(effector)=w.clip {clip_controls_inline(app,ui,&w.name,&w.rows,in_motion,effector);}
+                else {controls_inline(app, ui, &w.name, &w.rows, w.color.as_deref(), in_motion, w.limits);}
+            },
             Ok(Content::Label(body)) => assets::label(ui, body),
+            Ok(Content::UnknownLabel(body)) => { ui.label(egui::RichText::new(body.as_str()).color(egui::Color32::RED).italics()); },
             Ok(Content::Icon { path, size }) => assets::icon(ui, app.s.path.as_deref(), path, *size),
             Ok(Content::Button { label, action, icon, size }) => {
                 let enabled = cfg!(all(feature = "python", not(target_arch = "wasm32")));
@@ -267,6 +392,15 @@ fn show_item(app: &mut App, ui: &mut egui::Ui, item: &Item, in_motion: bool, cli
         }
         if item.post_space > 0.0 { ui.add_space(item.post_space); }
     });
+}
+
+#[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+fn contains_action(items: &[Item], action: &Action) -> bool {
+    items.iter().any(|item| match &item.content {
+        Ok(Content::Button { action: a, .. }) => a == action,
+        Ok(Content::Group(children)) => contains_action(children, action),
+        _ => false,
+    })
 }
 
 /// Explicit clicks only. First use of the exact source in a document session requires approval.
@@ -286,7 +420,7 @@ fn handle_action(app: &mut App, ui: &mut egui::Ui, id: egui::Id, tab: &ResolvedT
         } else { pending = Some((app.s.frame, action, text)); }
     }
     if let Some((frame, action, text)) = pending.as_ref() {
-        if *frame != app.s.frame || *text != action.confirmation(module) || !tab.items.iter().any(|item| matches!(&item.content, Ok(Content::Button { action: a, .. }) if a == action)) {
+        if *frame != app.s.frame || *text != action.confirmation(module) || !contains_action(&tab.items, action) {
             pending = None;
         } else {
             let mut approve = false;
@@ -333,30 +467,37 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, id: egui::Id, tabs: &[Resol
     let Some(tab) = tabs.get(selected) else { return false };
     ui.separator();
     if tab.items.is_empty() { ui.small("No controls in this tab"); }
-    let mut start = 0;
     let mut clicked = None;
-    while start < tab.items.len() {
-        let end = row_end(&tab.items, start);
-        ui.push_id((id, selected, start), |ui| {
-            let mut row = |ui: &mut egui::Ui| {
-                for item in &tab.items[start..end] { show_item(app, ui, item, in_motion, &mut clicked); }
-            };
-            if end > start + 1 || tab.items[start].no_wrap {
-                // Explicit rows remain together even in a narrow dock; scroll horizontally if needed.
-                egui::ScrollArea::horizontal().id_salt("no_wrap_row").auto_shrink([true, true]).show(ui, |ui| { ui.horizontal(&mut row); });
-            } else { ui.horizontal_wrapped(&mut row); }
+    ui.push_id((id, selected), |ui| show_items(app,ui,&tab.items,in_motion,&mut clicked));
+    handle_action(app, ui, id.with(selected), tab, clicked, module);
+    true
+}
+
+fn show_items(app: &mut App, ui: &mut egui::Ui, items: &[Item], in_motion: bool, clicked: &mut Option<Action>) {
+    let mut start = 0;
+    while start < items.len() {
+        let end = row_end(items, start);
+        ui.push_id(start, |ui| {
+            if is_group(&items[start]) {
+                show_item(app,ui,&items[start],in_motion,clicked);
+            } else {
+                let mut row = |ui: &mut egui::Ui| {
+                    for item in &items[start..end] { show_item(app,ui,item,in_motion,clicked); }
+                };
+                if end > start + 1 || items[start].no_wrap {
+                    egui::ScrollArea::horizontal().id_salt("no_wrap_row").auto_shrink([true,true]).show(ui, |ui| { ui.horizontal(&mut row); });
+                } else { ui.horizontal_wrapped(&mut row); }
+            }
         });
         start = end;
     }
-    handle_action(app, ui, id.with(selected), tab, clicked, module);
-    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use anicraft_engine::doc::{ElementId, LayerId, Property, puppet::Field};
-    fn row(field: Field) -> Row { Row { control: Control { target: Target::Element { layer: LayerId(1), id: ElementId(3) }, field }, name: "shape".into(), default: 1.0, value: None, key: false } }
+    fn row(field: Field) -> Row { Row { control: Control { target: Target::Element { layer: LayerId(1), id: ElementId(3) }, field }, address: String::new(), name: "shape".into(), default: 1.0, value: None, key: false } }
     const EXAMPLE: &str = r##"{"controls":[{"name":"CONTROLS","type":"tab"},{"name":"Shape Color","#":"Layer1.#shape3.Tint Color","type":"rgb"},{"name":"Stroke Color","#":"Layer1.#shape3.Stroke Color","type":"rgb"},{"name":"Stroke Width","#":"Layer1.#shape3.Stroke Width","type":"float","lim":[0.5,100]}]}"##;
     #[test]
     fn sample_layout_uses_named_tabs_and_numeric_limits() {

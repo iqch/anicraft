@@ -25,7 +25,7 @@ fn spec(app: &App) -> Option<Spec> {
     let rows: Vec<_> = phase.puppet_controls.iter().filter_map(|control| {
         let (name, default) = puppet::source_value(&app.s.doc, sym, frame, *control)?;
         let value = playback.puppet_values.iter().rev().find(|v| v.phase == phase.label && v.control == *control).map(|v| v.value);
-        Some(Row { control: *control, name, default, value, key: false })
+        Some(Row { control: *control, address: puppet::channel_address(&app.s.doc,sym,frame,*control), name, default, value, key: false })
     }).collect();
     let validators = layout::validators(&app.s.doc, sym, frame, &rows, tabs);
     if validators.is_empty() { return None; }
@@ -148,7 +148,7 @@ mod tests {
     fn grouped_edits_and_reset_report_full_values_and_skip_noops() {
         let target = Target::Element { layer: LayerId(1), id: ElementId(2) };
         let controls: Vec<_> = (0..3).map(|i| Control { target, field: Field::FillComponent(i) }).collect();
-        let rows = controls.iter().enumerate().map(|(i,c)| Row { control:*c, name:"Shape".into(), default:0.0, value:Some(if i == 0 { 1.0 } else { 0.5 }), key:false }).collect();
+        let rows = controls.iter().enumerate().map(|(i,c)| Row { control:*c, address:String::new(), name:"Shape".into(), default:0.0, value:Some(if i == 0 { 1.0 } else { 0.5 }), key:false }).collect();
         let spec = Spec { approval:(1,String::new(),String::new(),String::new()), rows, validators:vec![layout::Validator { name:"check".into(), parameter:json!({"type":"rgb"}), controls:controls.clone() }] };
         let (changes,pending) = events(&spec, &[(controls[1],Some(0.25))]);
         assert_eq!(changes.len(), 1);

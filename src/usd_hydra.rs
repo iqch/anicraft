@@ -5,7 +5,7 @@ use crate::app::App;
 use anicraft_engine::doc::{Document, ElementKind, BitmapId, SymbolId, Timeline, UsdHydraSpec, Paint, evaluate_layer_elements};
 use anicraft_engine::geom::{Affine, Vec2};
 use anicraft_engine::doc::Pixels;
-use egui::{DragValue, Ui, TextureHandle, ColorImage, TextureOptions, Sense};
+use egui::{Ui, TextureHandle, ColorImage, TextureOptions, Sense};
 use serde_json::{json, Value};
 use std::{collections::{HashMap, HashSet}, fs, io::{self, Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, process::{Child, Command, Stdio}, sync::{Arc,atomic::{AtomicBool, Ordering},mpsc::{channel, Receiver, Sender}},time::{Duration, Instant}};
 
@@ -677,12 +677,12 @@ fn camera_fields(ui: &mut Ui, spec: &mut UsdHydraSpec, info: &Value) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x=4.0;
         ui.label("Distance");
-        ui.add_enabled(enabled,egui::DragValue::new(&mut spec.distance).speed(0.1).range(0.01..=1e9));
+        ui.add_enabled(enabled,crate::numeric_drag::DragValue::new(&mut spec.distance).speed(0.1).range(0.01..=1e9));
         ui.separator();
         ui.label("POI").on_hover_text("Point of interest (camera target)");
         for (label,component) in ["X","Y","Z"].into_iter().zip(spec.target.iter_mut()) {
             ui.label(label);
-            ui.add_enabled(enabled,egui::DragValue::new(component).speed(0.1));
+            ui.add_enabled(enabled,crate::numeric_drag::DragValue::new(component).speed(0.1));
         }
     });
 }
@@ -735,7 +735,7 @@ fn camera_horizontal_slider(ui: &mut Ui, value: &mut f64, range: std::ops::Range
         ui.spacing_mut().item_spacing.x=4.0;
         ui.spacing_mut().slider_width=(width-122.0).max(24.0);
         ui.add(egui::Slider::new(&mut shown,range).show_value(false).logarithmic(logarithmic));
-        ui.add_sized([70.0,22.0],DragValue::new(&mut shown).speed(0.1));
+        ui.add_sized([70.0,22.0],crate::numeric_drag::DragValue::new(&mut shown).speed(0.1));
         ui.label(label);
     });
     *value=if orbit_axis {orbit_ui_angle(shown)} else {shown};
@@ -764,7 +764,7 @@ fn camera_vertical_sliders(ui: &mut Ui, spec: &mut UsdHydraSpec, height: f32) {
                 ui.spacing_mut().slider_width=height;
                 ui.add_sized([44.0,height],egui::Slider::new(&mut shown,range).vertical().show_value(false));
                 ui.add_sized([44.0,16.0],egui::Label::new(label));
-                ui.add_sized([44.0,22.0],DragValue::new(&mut shown).speed(0.1));
+                ui.add_sized([44.0,22.0],crate::numeric_drag::DragValue::new(&mut shown).speed(0.1));
             });
             *value=if orbit_axis {orbit_ui_angle(shown)} else {shown};
         }
@@ -796,8 +796,8 @@ fn controls(ui: &mut Ui, spec: &mut UsdHydraSpec, info: &Value, choices: &[Rende
             let width = ui.available_width();
             renderer_picker(ui, spec, choices, (width - 280.0).max(56.0));
             ui.label("Resolution");
-            ui.add_sized([54.0, 20.0], DragValue::new(&mut spec.width).prefix("W ").range(1..=8192));
-            ui.add_sized([54.0, 20.0], DragValue::new(&mut spec.height).prefix("H ").range(1..=8192));
+            ui.add_sized([54.0, 20.0], crate::numeric_drag::DragValue::new(&mut spec.width).prefix("W ").range(1..=8192));
+            ui.add_sized([54.0, 20.0], crate::numeric_drag::DragValue::new(&mut spec.height).prefix("H ").range(1..=8192));
         });
         camera_fields(ui,spec,info);
         ui.separator();
@@ -820,16 +820,16 @@ fn controls(ui: &mut Ui, spec: &mut UsdHydraSpec, info: &Value, choices: &[Rende
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x=3.0;
                         ui.label("USD Frame");
-                        ui.add(DragValue::new(&mut spec.frame).speed(0.5));
+                        ui.add(crate::numeric_drag::DragValue::new(&mut spec.frame).speed(0.5));
                     });
                 });
             });
         });
     } else {
         ui.horizontal(|ui| {ui.label("Scene");ui.text_edit_singleline(&mut spec.scene);});
-        ui.horizontal(|ui| {ui.label("Samples");ui.add(DragValue::new(&mut spec.samples).range(1..=1_048_576));});
-        ui.horizontal(|ui| {ui.label("Iterations");ui.add(DragValue::new(&mut spec.iterations).range(1..=4096));});
-        ui.horizontal(|ui| {ui.label("Timeout (s)");ui.add(DragValue::new(&mut spec.timeout).range(1..=3600));});
+        ui.horizontal(|ui| {ui.label("Samples");ui.add(crate::numeric_drag::DragValue::new(&mut spec.samples).range(1..=1_048_576));});
+        ui.horizontal(|ui| {ui.label("Iterations");ui.add(crate::numeric_drag::DragValue::new(&mut spec.iterations).range(1..=4096));});
+        ui.horizontal(|ui| {ui.label("Timeout (s)");ui.add(crate::numeric_drag::DragValue::new(&mut spec.timeout).range(1..=3600));});
         ui.horizontal(|ui| {ui.label("Draw mode");egui::ComboBox::from_id_salt("usd_draw_mode").selected_text(&spec.draw_mode).show_ui(ui,|ui| {for name in ["points","wireframe","wireOnSurface","flat","smooth","geometry","geometryFlat","geometrySmooth"] {ui.selectable_value(&mut spec.draw_mode,name.to_string(),name);} });});
         ui.horizontal(|ui| {ui.label("Cull");egui::ComboBox::from_id_salt("usd_cull").selected_text(&spec.cull_style).show_ui(ui,|ui| {for name in ["none","back","front","backUnlessDoubleSided"] {ui.selectable_value(&mut spec.cull_style,name.to_string(),name);} });});
         ui.checkbox(&mut spec.lighting,"Lighting");ui.checkbox(&mut spec.scene_materials,"Materials");ui.checkbox(&mut spec.scene_lights,"Scene lights");
@@ -1037,7 +1037,7 @@ fn delegate_settings(ui: &mut Ui, spec: &mut UsdHydraSpec, info: &Value) {
             match &mut current {
                 Value::Bool(x)=> {ui.checkbox(x,"");},
                 Value::Number(x)=> {
-                    if let Some(mut n)=x.as_f64() {if ui.add(DragValue::new(&mut n).speed(0.01)).changed() {if let Some(v)=serde_json::Number::from_f64(n){*x=v;}}}
+                    if let Some(mut n)=x.as_f64() {if ui.add(crate::numeric_drag::DragValue::new(&mut n).speed(0.01)).changed() {if let Some(v)=serde_json::Number::from_f64(n){*x=v;}}}
                 },
                 Value::String(x)=>{ui.text_edit_singleline(x);},
                 _=>{ui.label("Unsupported setting");},

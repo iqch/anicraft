@@ -57,17 +57,17 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
         ui.set_min_width(340.0);
         let entered = |ui: &egui::Ui, r: &egui::Response| r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
         form_row(ui, FORM_LABEL_DIALOG, tr!("Stage size"), |ui| {
-            let w = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut d.width).range(1..=MAX_EDGE).suffix(" px"))).named(tr!("Stage width")).on_hover_text(tr!("The stage's width, in pixels"));
+            let w = with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut d.width).range(1..=MAX_EDGE).suffix(" px"))).named(tr!("Stage width")).on_hover_text(tr!("The stage's width, in pixels"));
             if d.focus {
                 w.request_focus();
                 d.focus = false;
             }
             submit |= entered(ui, &w);
-            let h = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut d.height).range(1..=MAX_EDGE).suffix(" px"))).named(tr!("Stage height")).on_hover_text(tr!("The stage's height, in pixels"));
+            let h = with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut d.height).range(1..=MAX_EDGE).suffix(" px"))).named(tr!("Stage height")).on_hover_text(tr!("The stage's height, in pixels"));
             submit |= entered(ui, &h);
         });
         form_row(ui, FORM_LABEL_DIALOG, tr!("Frame rate"), |ui| {
-            let r = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut d.fps).range(1.0..=MAX_FPS).suffix(" fps").speed(0.1).max_decimals(2))).named(tr!("Frame rate")).on_hover_text(tr!("Frames shown each second"));
+            let r = with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut d.fps).range(1.0..=MAX_FPS).suffix(" fps").speed(0.1).max_decimals(2))).named(tr!("Frame rate")).on_hover_text(tr!("Frames shown each second"));
             submit |= entered(ui, &r);
         });
         form_row(ui, FORM_LABEL_DIALOG, tr!("Stage colour"), |ui| {

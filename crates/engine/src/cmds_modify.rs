@@ -226,6 +226,9 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
     }
+    if all.len() != s.selection.len() || (all.is_empty() && native.is_empty()) {
+        return Err(EngineError::State("Cannot copy the entire selection at this frame".into()));
+    }
     let n = all.len() + native.len();
     let layers = copied.len();
     s.clipboard = Clipboard { layers: copied, carried, native };
@@ -523,6 +526,10 @@ fn apply_each(s: &mut Session, of: impl Fn(ElementId) -> Affine) -> Result<usize
         if !t.is_finite() || d.sx.abs() > 10_000.0 || d.sy.abs() > 10_000.0 || d.sx.abs() < 1e-4 || d.sy.abs() < 1e-4 {
             return Err(EngineError::Param("the transform would make an element too large or too small".into()));
         }
+        let delta = (d.rotation - e.transform.decompose().rotation).to_degrees();
+        if delta.abs() > 0.00001 {
+            e.record_rotation(e.rotation_degrees() + (delta + 180.0).rem_euclid(360.0) - 180.0);
+        }
         e.transform = t;
     }
     Ok(n)
@@ -544,6 +551,7 @@ fn remove_transform(s: &mut Session, _: &Value) -> Result<Value> {
     let n = els.len();
     for e in els {
         let t = e.transform.translation();
+        e.record_rotation(0.0);
         e.transform = Affine::translate(t.x, t.y);
     }
     Ok(json!({"reset": n}))

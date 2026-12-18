@@ -38,6 +38,7 @@ mod cmds_motion;
 mod cmds_retime;
 mod cmds_hints;
 mod cmds_layer;
+mod cmds_layer_transfer;
 mod cmds_object_api;
 pub mod object_api;
 pub mod fx_catalog;
@@ -179,6 +180,7 @@ pub fn commands() -> Vec<CommandSpec> {
     v.extend(cmds_recovery::specs());
     v.extend(cmds_timeline::specs());
     v.extend(cmds_layer::specs());
+    v.extend(cmds_layer_transfer::specs());
     v.extend(cmds_object_api::specs());
     v.extend(cmds_camera::specs());
     v.extend(parenting::specs());
@@ -1438,7 +1440,7 @@ impl Session {
             layer.visible && !tl.hidden_by_folder(index) && (self.inherited_effector(layer.id) || (!layer.locked && !tl.locked_by_folder(layer.id)))
         });
         if let Some(index) = pick_index(&dl, p, slop, |_, it|
-            editable(it) && tl.layer(it.layer).is_some_and(|layer| layer.editor_only)) {
+            editable(it) && (tl.is_joint_effector(it.element) || tl.layer(it.layer).is_some_and(|layer| layer.editor_only))) {
             return dl.items.get(index).map(|it| (it.layer, it.element));
         }
         let ordinary = pick_index(&dl, p, slop, |_, it|

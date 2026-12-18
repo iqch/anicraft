@@ -522,7 +522,8 @@ fn enabled(app: &App, id: &str) -> bool {
         "edit.undo" => app.s.can_undo(),
         "edit.redo" => app.s.can_redo(),
         "edit.delete" | "edit.duplicate" => !app.s.selection.is_empty() || !crate::native_tool::selected_ids(app).is_empty(),
-        "modify.convert_to_symbol" | "modify.convert_to_bitmap" | "modify.break_apart" => !app.s.selection.is_empty(),
+        "modify.convert_to_symbol" => !app.s.selection.is_empty() || !crate::native_tool::selected_ids(app).is_empty(),
+        "modify.convert_to_bitmap" | "modify.break_apart" => !app.s.selection.is_empty(),
         "arrange.bring_to_front" | "arrange.send_to_back" | "arrange.bring_forward" | "arrange.send_backward" => !app.s.selection.is_empty() || !crate::native_tool::selected_ids(app).is_empty(),
         // Modify › Shape (ADR 0109): what the selection has for them.
         "modify.trace_bitmap" => crate::trace_dialog::has_bitmap(app),

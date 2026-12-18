@@ -19,7 +19,7 @@ impl Default for Draft {
 }
 
 pub fn draft_click(app: &mut App, point: Pos2) {
-    if app.s.editing_symbol().is_none() && !crate::bone_tool::geometry_editable(app, app.s.layer) { return; }
+    if !crate::bone_tool::geometry_editable(app, app.s.layer) { return; }
     if !point.x.is_finite() || !point.y.is_finite() || app.native_draft.points.len() >= HANDLE_LIMIT { return; }
     if app.native_draft.points.last().is_some_and(|last| *last == point) { return; }
     if app.native_draft.points.is_empty() {
@@ -34,14 +34,14 @@ pub fn draft_click(app: &mut App, point: Pos2) {
 }
 
 pub fn finish_draft(app: &mut App) {
-    if app.s.editing_symbol().is_none() && !crate::bone_tool::geometry_editable(app, app.s.layer) { return; }
+    if !crate::bone_tool::geometry_editable(app, app.s.layer) { return; }
     let draft = std::mem::take(&mut app.native_draft);
     if draft.points.len() < 2 { return; }
     let mut fields = json!({"points":draft.points.iter().map(|p| [p.x,p.y]).collect::<Vec<_>>(), "closed":draft.closed});
     fields["appearance"] = json!(draft_appearance(app));
     fields["opacity"] = json!(app.native_last_opacity);
-    if let Some(symbol) = app.s.editing_symbol() { fields["symbol"] = json!(symbol.0); }
-    else { fields["layer"] = json!(app.s.layer.0); }
+    // The edited timeline owns the actual artwork layer, even inside a symbol.
+    fields["layer"] = json!(app.s.layer.0);
     if let Some(result) = app.run("native.create_curve", fields) {
         if let Some(native) = result["native"].as_u64() { app.native_pick = Some((native, 1, draft.points.len()-1)); app.native_selected = vec![native]; }
     }
@@ -89,6 +89,7 @@ pub fn activate_edit(app: &mut App) {
 }
 
 pub fn select_edit(app: &mut App, native: u64, curve: u64, shift: bool) {
+    if !shift {app.native_points.clear();}
     if app.s.doc.native_object(native).is_none_or(|obj| !obj.visible || !visible_in_editor(app, obj.owner)) { return; }
     let pair = (native, curve);
     if region_contours(app,native).is_some() && !shift {
@@ -365,8 +366,8 @@ pub fn draft_properties(app: &mut App, ui: &mut egui::Ui) {
         let enabled = paint_toggle(ui,"draft_stroke",&mut appearance.stroke.paint);
         if enabled && !was_stroke && appearance.stroke.width <= 0.0 { appearance.stroke.width=5.0; }
         solid_swatch(ui,&mut appearance.stroke.paint,tr!("Stroke colour"));
-        ui.add_enabled(enabled,egui::DragValue::new(&mut appearance.stroke.width).speed(0.25).range(0.0..=100_000.0).suffix(" px").max_decimals(1));
-        ui.add(egui::DragValue::new(&mut opacity).speed(0.01).range(0.0..=1.0).prefix("Opacity ").max_decimals(3));
+        ui.add_enabled(enabled,crate::numeric_drag::DragValue::new(&mut appearance.stroke.width).speed(0.25).range(0.0..=100_000.0).suffix(" px").max_decimals(1));
+        ui.add(crate::numeric_drag::DragValue::new(&mut opacity).speed(0.01).range(0.0..=1.0).prefix("Opacity ").max_decimals(3));
     });
     if let Some(error)=fill_error { app.status_err(error); }
     stroke_end_controls(ui,"draft_stroke_ends",&mut appearance.stroke,app.native_draft.closed);
@@ -429,7 +430,7 @@ fn stroke_end_controls(ui: &mut egui::Ui, id: impl Hash + std::fmt::Debug, strok
                 for (label,value) in [("Miter",LineJoin::Miter),("Round",LineJoin::Round),("Bevel",LineJoin::Bevel)] { ui.selectable_value(&mut stroke.join,value,label); }
             });
         if stroke.join == LineJoin::Miter {
-            ui.add(egui::DragValue::new(&mut stroke.miter_limit).speed(0.1).range(1.0..=1000.0).prefix("Miter ")).on_hover_text(tr!("Miter limit"));
+            ui.add(crate::numeric_drag::DragValue::new(&mut stroke.miter_limit).speed(0.1).range(1.0..=1000.0).prefix("Miter ")).on_hover_text(tr!("Miter limit"));
         }
         ui.label(tr!("End caps"));
         ui.add_enabled_ui(!stroke.paint.is_none() && !closed, |ui| {
@@ -504,6 +505,7 @@ fn native_active_on_frame(app: &App, object: &anicraft_engine::doc::NativeNurbsO
 /// Selection shares the standard Stage gestures; native geometry has its own IDs, so
 /// the existing `raw.select_rect` cannot own or clear this portion of the selection.
 pub fn clear_selection(app: &mut App) {
+    app.native_points.clear();
     app.native_selected.clear();
     app.native_edit_set.clear();
     app.native_pick = None;
@@ -514,7 +516,7 @@ pub fn clear_selection(app: &mut App) {
 /// the whole group (so dragging an existing multi-selection moves it together).
 pub fn select(app: &mut App, native: u64, curve: u64, shift: bool) -> bool {
     if app.s.doc.native_object(native).is_none_or(|obj| !obj.visible || !visible_in_editor(app, obj.owner) || !native_active_on_frame(app,obj)) { return false; }
-    if matches!(app.tool,Tool::Select|Tool::Transform) { app.native_edit_set.clear(); }
+    if matches!(app.tool,Tool::Select|Tool::Transform) { app.native_edit_set.clear(); app.native_points.clear(); }
     let existing = app.native_selected.iter().position(|id| *id == native);
     if shift || existing.is_none() { app.xf.native_point = None; }
     if shift {
@@ -744,7 +746,7 @@ pub fn paint(app: &App, painter: &Painter, to_screen: impl Fn(Vec2) -> Pos2) {
         let editing = app.native_edit_set.contains(&(group.native, group.curve)) || selected.is_some_and(|s| s.0 == group.native && s.1 == group.curve);
         for (index, (point, color)) in group.vertices.iter().enumerate() {
             let at = to_screen(*point);
-            let active = selected == Some((group.native, group.curve, index));
+            let active = if app.native_points.is_empty(){ selected == Some((group.native, group.curve, index)) }else{app.native_points.contains(&Source{native:group.native,target:AttachmentTarget::Curve(group.curve),index:Some(index as u32)})};
             let radius = if editing { HANDLE_RADIUS + if active { 2.0 } else { 0.0 } } else { INACTIVE_HANDLE_RADIUS };
             painter.circle_filled(at, radius, vertex_color(*color));
             painter.circle_stroke(at, radius, Stroke::new(if editing { 1.0 } else { 0.65 }, if active { Color32::from_rgb(255, 220, 70) } else { Color32::BLACK }));
@@ -860,6 +862,12 @@ fn selection_curves(app: &App, native: u64, file: &craft_nurbs::CurveFile) -> Ve
     if let Some((outer,_)) = region_contours(app,native) {
         return file.curve(craft_nurbs::NodeId(outer)).map(|c|vec![(outer,c.clone())]).unwrap_or_default();
     }
+    let mut masked;
+    let file=if app.s.doc.native_routing.transient_debris.contains_key(&native) {
+        masked=file.clone();
+        app.s.doc.hide_transient_debris(native,&mut masked);
+        &masked
+    }else{file};
     file.curves.iter().filter(|r|r.curve.visible && r.curve.opacity>0.0).map(|r|(r.id.0,r.curve.clone()))
         .chain(anicraft_engine::doc::native_debris_preview_records(file).filter(|(_,c)|c.visible && c.opacity>0.0).map(|(base,c)|(base.0,c))).collect()
 }
@@ -1096,7 +1104,7 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
                 let mut phase = ui.data_mut(|d| d.get_temp::<f32>(input_id)).unwrap_or(suggested);
                 ui.horizontal(|ui| {
                     ui.label(tr!("Phase"));
-                    if ui.add(egui::DragValue::new(&mut phase).speed(0.05).range(-1e7..=1e7).max_decimals(6)).changed() {
+                    if ui.add(crate::numeric_drag::DragValue::new(&mut phase).speed(0.05).range(-1e7..=1e7).max_decimals(6)).changed() {
                         ui.data_mut(|d| d.insert_temp(input_id,phase));
                     }
                 });
@@ -1165,7 +1173,7 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
                 let mut position = obj.stack_position.map_or(default, |slot| slot as usize).min(count) as u32;
                 ui.horizontal(|ui| {
                     ui.label(tr!("Stack position"));
-                    if ui.add(egui::DragValue::new(&mut position).range(0..=count as u32).speed(0.3)).on_hover_text(tr!("Ordering among symbols, Hydra objects and NURBS. Raw Shapes remain underneath.")).changed() {
+                    if ui.add(crate::numeric_drag::DragValue::new(&mut position).range(0..=count as u32).speed(0.3)).on_hover_text(tr!("Ordering among symbols, Hydra objects and NURBS. Raw Shapes remain underneath.")).changed() {
                         app.run("native.stack", json!({"native":native_id,"position":position}));
                     }
                 });
@@ -1175,8 +1183,8 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
         let (mut x, mut y) = (current.m[4], current.m[5]);
         ui.horizontal(|ui| {
             ui.label(tr!("Position"));
-            let changed_x = ui.add(egui::DragValue::new(&mut x).speed(0.5).prefix("X ")).changed();
-            let changed_y = ui.add(egui::DragValue::new(&mut y).speed(0.5).prefix("Y ")).changed();
+            let changed_x = ui.add(crate::numeric_drag::DragValue::new(&mut x).speed(0.5).prefix("X ")).changed();
+            let changed_y = ui.add(crate::numeric_drag::DragValue::new(&mut y).speed(0.5).prefix("Y ")).changed();
             crate::puppet_ui::native_menu(app,ui,native_id,[P::X,P::Y].map(F::Motion));
             if changed_x || changed_y {
                 app.run("native.translate", json!({"native":native_id,"frame":app.s.frame+1,"dx":x-current.m[4],"dy":y-current.m[5]}));
@@ -1187,8 +1195,8 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
         let (mut scale_x, mut scale_y) = (sx * 100.0, sy * 100.0);
         ui.horizontal(|ui| {
             ui.label(tr!("Scale"));
-            let changed_x = ui.add(egui::DragValue::new(&mut scale_x).range(1.0..=10_000.0).speed(0.5).prefix("X ").suffix(" %")).changed();
-            let changed_y = ui.add(egui::DragValue::new(&mut scale_y).range(1.0..=10_000.0).speed(0.5).prefix("Y ").suffix(" %")).changed();
+            let changed_x = ui.add(crate::numeric_drag::DragValue::new(&mut scale_x).range(1.0..=10_000.0).speed(0.5).prefix("X ").suffix(" %")).changed();
+            let changed_y = ui.add(crate::numeric_drag::DragValue::new(&mut scale_y).range(1.0..=10_000.0).speed(0.5).prefix("Y ").suffix(" %")).changed();
             crate::puppet_ui::native_menu(app,ui,native_id,[P::ScaleX,P::ScaleY].map(F::Motion));
             if (changed_x || changed_y) && sx > 1.0e-6 && sy > 1.0e-6 {
                 let mut target = current;
@@ -1199,18 +1207,11 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
                 apply_native_transform(app, native_id, current, target);
             }
         });
-        let angle = current.m[1].atan2(current.m[0]).to_degrees();
-        let mut rotation = angle;
+        let mut rotation = obj.rotation_at((app.s.frame + 1) as f32);
         ui.horizontal(|ui| {
             ui.label(tr!("Rotation"));
-            if ui.add(egui::DragValue::new(&mut rotation).speed(0.5).suffix("°")).changed() {
-                let (sin, cos) = (rotation - angle).to_radians().sin_cos();
-                let mut target = current;
-                target.m[0] = cos * current.m[0] - sin * current.m[1];
-                target.m[1] = sin * current.m[0] + cos * current.m[1];
-                target.m[2] = cos * current.m[2] - sin * current.m[3];
-                target.m[3] = sin * current.m[2] + cos * current.m[3];
-                apply_native_transform(app, native_id, current, target);
+            if ui.add(crate::numeric_drag::DragValue::new(&mut rotation).speed(0.5).suffix("°")).changed() && rotation.is_finite() {
+                app.run("native.transform",json!({"native":native_id,"frame":app.s.frame+1,"rotation":rotation}));
             }
             crate::puppet_ui::native(app,ui,native_id,F::Motion(P::Rotation));
         });
@@ -1262,6 +1263,10 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
     }
     if !is_region {
     attachment_properties(app, ui, native_id, chosen_curve, &evaluated, &file);
+    if app.native_points.len()>1 {
+        ui.label(format!("{} CVs · Drag to move · Alt to rotate · Alt+Shift to scale",app.native_points.len()));
+    }
+    if !attachments(ui.ctx(),native_id).is_empty() {return;}
     // Extract Debris or choose an attachment on a different base: do not
     // overwrite the selection with the previous object's CV later in this pass.
     if app.native_pick.is_some_and(|(id,curve,_)|id!=native_id || curve!=chosen_curve) { return; }
@@ -1289,8 +1294,8 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
         let has_stroke = paint_toggle(ui,("stroke",native_id,chosen_curve),&mut appearance.stroke.paint);
         if has_stroke && !was_stroke && appearance.stroke.width <= 0.0 { appearance.stroke.width=5.0; }
         solid_swatch(ui,&mut appearance.stroke.paint,tr!("Stroke colour"));
-        ui.add_enabled(has_stroke,egui::DragValue::new(&mut appearance.stroke.width).speed(0.25).range(0.0..=100_000.0).suffix(" px").max_decimals(1)).on_hover_text(tr!("Stroke width"));
-        ui.add(egui::DragValue::new(&mut opacity).speed(0.01).range(0.0..=1.0).prefix("Opacity ").max_decimals(3));
+        ui.add_enabled(has_stroke,crate::numeric_drag::DragValue::new(&mut appearance.stroke.width).speed(0.25).range(0.0..=100_000.0).suffix(" px").max_decimals(1)).on_hover_text(tr!("Stroke width"));
+        ui.add(crate::numeric_drag::DragValue::new(&mut opacity).speed(0.01).range(0.0..=1.0).prefix("Opacity ").max_decimals(3));
         if has_stroke { crate::puppet_ui::native(app,ui,native_id,F::NativeStrokeWidth(chosen_curve)); }
         crate::puppet_ui::native(app,ui,native_id,F::NativeCurveOpacity(chosen_curve));
     });
@@ -1336,13 +1341,13 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
         let mut max_error = obj.sampling.max_deviation_px;
         ui.horizontal(|ui| {
             ui.label(tr!("Max segment"));
-            if ui.add(egui::DragValue::new(&mut max_length).range(0.1..=64.0).speed(0.1).suffix(" px").max_decimals(2)).on_hover_text(tr!("Longest sampled centerline segment in native raster pixels")).changed() {
+            if ui.add(crate::numeric_drag::DragValue::new(&mut max_length).range(0.1..=64.0).speed(0.1).suffix(" px").max_decimals(2)).on_hover_text(tr!("Longest sampled centerline segment in native raster pixels")).changed() {
                 app.run("native.set", json!({"native":native_id,"max_segment_length_px":max_length}));
             }
         });
         ui.horizontal(|ui| {
             ui.label(tr!("Max deviation"));
-            if ui.add(egui::DragValue::new(&mut max_error).range(0.01..=4.0).speed(0.01).suffix(" px").max_decimals(2)).on_hover_text(tr!("Maximum NURBS-to-sampled-curve deviation in raster pixels")).changed() {
+            if ui.add(crate::numeric_drag::DragValue::new(&mut max_error).range(0.01..=4.0).speed(0.01).suffix(" px").max_decimals(2)).on_hover_text(tr!("Maximum NURBS-to-sampled-curve deviation in raster pixels")).changed() {
                 app.run("native.set", json!({"native":native_id,"max_deviation_px":max_error}));
             }
         });
@@ -1360,7 +1365,7 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
         let mut weight = cp.weight;
         let mut color = cp.color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
         let mut corner = path.is_corner(chosen_index);
-        if ui.add_enabled(!corner,egui::DragValue::new(&mut weight).speed(0.02).prefix("Weight ").range(0.0001..=100000.0)).changed() {
+        if ui.add_enabled(!corner,crate::numeric_drag::DragValue::new(&mut weight).speed(0.02).prefix("Weight ").range(0.0001..=100000.0)).changed() {
             app.run("native.edit_control", json!({"frame":app.s.frame+1,"native":native_id,"curve":chosen_curve,"index":chosen_index,"weight":weight}));
         }
         crate::puppet_ui::native(app,ui,native_id,F::NativeControl {curve:chosen_curve,index:chosen_index as u32,component:2});
@@ -1405,7 +1410,7 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
             let mut radius = ui.data(|data| data.get_temp::<f64>(radius_id)).unwrap_or((span * 0.5).clamp(1.0, 1_000_000.0));
             ui.horizontal(|ui| {
                 ui.label(tr!("Influence radius"));
-                if ui.add(egui::DragValue::new(&mut radius).range(0.01..=1_000_000.0).speed(0.5)).changed() {
+                if ui.add(crate::numeric_drag::DragValue::new(&mut radius).range(0.01..=1_000_000.0).speed(0.5)).changed() {
                     ui.data_mut(|data| data.insert_temp(radius_id, radius));
                 }
             });
@@ -1426,8 +1431,8 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
     let mut y = cp.position.y;
     ui.horizontal(|ui| {
         ui.label(tr!("Position"));
-        if ui.add(egui::DragValue::new(&mut x).speed(0.25).prefix("X ")).changed() { app.run("native.edit_control", json!({"frame":app.s.frame+1,"native":native_id,"curve":chosen_curve,"index":chosen_index,"x":x})); }
-        if ui.add(egui::DragValue::new(&mut y).speed(0.25).prefix("Y ")).changed() { app.run("native.edit_control", json!({"frame":app.s.frame+1,"native":native_id,"curve":chosen_curve,"index":chosen_index,"y":y})); }
+        if ui.add(crate::numeric_drag::DragValue::new(&mut x).speed(0.25).prefix("X ")).changed() { app.run("native.edit_control", json!({"frame":app.s.frame+1,"native":native_id,"curve":chosen_curve,"index":chosen_index,"x":x})); }
+        if ui.add(crate::numeric_drag::DragValue::new(&mut y).speed(0.25).prefix("Y ")).changed() { app.run("native.edit_control", json!({"frame":app.s.frame+1,"native":native_id,"curve":chosen_curve,"index":chosen_index,"y":y})); }
         crate::puppet_ui::native_menu(app,ui,native_id,(0..2).map(|component|F::NativeControl{curve:chosen_curve,index:chosen_index as u32,component}));
     });
 
@@ -1497,7 +1502,7 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
             ui.small(format!("Raster width follows Stroke: {authored_width:.1} px (including its Colored NURBS width profile)"));
         } else {
             let mut fallback_width = width;
-            if ui.add(egui::DragValue::new(&mut fallback_width).range(1..=8192).suffix(" px").prefix("Fallback width ")).changed() {
+            if ui.add(crate::numeric_drag::DragValue::new(&mut fallback_width).range(1..=8192).suffix(" px").prefix("Fallback width ")).changed() {
                 app.run("native.represent", json!({"native":native_id,"kind":"raster_on_path","curve":curve,"bitmap":bitmap,"width":fallback_width}));
             }
             ui.small("Set Stroke width above to bind raster thickness to the curve.");
@@ -1507,13 +1512,27 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
 
 /// The selected attachment is UI state only. Native IDs / paste names, not list
 /// indices, identify the authored target in every frame.
+use anicraft_engine::doc::puppet::AttachmentParam as AttachParam;
+
+fn expose_attachment(app:&mut App,ui:&mut egui::Ui,native:u64,target:AttachmentTarget,param:AttachParam) {
+    use anicraft_engine::doc::puppet::Field;
+    if matches!(param,AttachParam::Color(_)) {
+        crate::puppet_ui::native_menu(app,ui,native,(0..4).map(|i|Field::Attachment{target,param:AttachParam::Color(i)}));
+    } else {
+        crate::puppet_ui::native(app,ui,native,Field::Attachment{target,param});
+    }
+}
+
 type AttachmentTarget = anicraft_engine::doc::NativeTarget;
 fn attachment_selection_id(native: u64) -> egui::Id { egui::Id::unique(("native_attachment_selection", native)) }
-fn attachment_selection(ctx: &egui::Context, native: u64) -> Option<AttachmentTarget> {
-    ctx.data_mut(|d| d.get_temp::<AttachmentTarget>(attachment_selection_id(native)))
+fn attachments(ctx:&egui::Context,native:u64)->Vec<AttachmentTarget>{
+    ctx.data_mut(|d|d.get_temp::<Vec<AttachmentTarget>>(attachment_selection_id(native))).unwrap_or_default()
 }
-fn select_attachment(ctx: &egui::Context, native: u64, target: AttachmentTarget) {
-    ctx.data_mut(|d| d.insert_temp(attachment_selection_id(native), target));
+fn attachment_selection(ctx:&egui::Context,native:u64)->Option<AttachmentTarget>{
+    match attachments(ctx,native).as_slice(){[one]=>Some(*one),_=>None}
+}
+fn select_attachment(ctx:&egui::Context,native:u64,target:AttachmentTarget){
+    ctx.data_mut(|d|d.insert_temp(attachment_selection_id(native),vec![target]));
 }
 fn attachment_cv_mode(ctx: &egui::Context, native: u64, target: AttachmentTarget) -> bool {
     ctx.data_mut(|d| d.get_temp::<bool>(egui::Id::unique(("attachment_cv_mode",native,target)))).unwrap_or(true)
@@ -1553,7 +1572,7 @@ fn attachment_cv_properties(app: &mut App, ui: &mut egui::Ui, native: u64, targe
         if !mode || count==0 { return; }
         let Ok(path)=&path else { return; };
         ui.label(tr!("CV index"));
-        if ui.add(egui::DragValue::new(&mut index).range(0..=count-1)).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut index).range(0..=count-1)).changed() {
             select_attachment_handle(ui.ctx(),native,target,index+5);
         }
         ui.label(format!("/ {}",count-1));
@@ -1563,9 +1582,10 @@ fn attachment_cv_properties(app: &mut App, ui: &mut egui::Ui, native: u64, targe
         let mut corner=path.is_corner(index as usize);
         let can_weight=cv::valid_channel(file,control,NativeChannel::AttachmentControlWeight);
         let can_corner=cv::valid_channel(file,control,NativeChannel::AttachmentControlCorner);
-        if ui.add_enabled(can_weight && !corner,egui::DragValue::new(&mut weight).speed(0.02).range(0.0001..=100000.0).prefix("Weight ")).on_hover_text(tr!("Corner weights are locked by Craft NURBS.")).changed() {
+        if ui.add_enabled(can_weight && !corner,crate::numeric_drag::DragValue::new(&mut weight).speed(0.02).range(0.0001..=100000.0).prefix("Weight ")).on_hover_text(tr!("Corner weights are locked by Craft NURBS.")).changed() {
             fields["weight"]=json!(weight); changed=true;
         }
+        if can_weight && !corner { expose_attachment(app,ui,native,control,AttachParam::Weight); }
         if ui.add_enabled(can_corner,egui::Checkbox::new(&mut corner,tr!("Corner"))).changed() {
             fields["corner"]=json!(corner); changed=true;
         }
@@ -1590,9 +1610,12 @@ fn attachment_cv_properties(app: &mut App, ui: &mut egui::Ui, native: u64, targe
     let mut moved=false;
     if movable {
         compact_row(ui,("attachment_offsets",native,target),|ui| {
-            moved |= ui.add(egui::DragValue::new(&mut offsets[0]).speed(if length_mode {0.25} else {0.001}).max_decimals(6).prefix(if length_mode {"Δ Length "} else {"Δ U "})).changed();
-            moved |= ui.add(egui::DragValue::new(&mut offsets[1]).speed(0.25).max_decimals(5).prefix("Δ Tangent ")).changed();
-            moved |= ui.add(egui::DragValue::new(&mut offsets[2]).speed(0.25).max_decimals(5).prefix("Δ Normal ")).changed();
+            moved |= ui.add(crate::numeric_drag::DragValue::new(&mut offsets[0]).speed(if length_mode {0.25} else {0.001}).max_decimals(6).prefix(if length_mode {"Δ Length "} else {"Δ U "})).changed();
+            expose_attachment(app,ui,native,control,AttachParam::U);
+            moved |= ui.add(crate::numeric_drag::DragValue::new(&mut offsets[1]).speed(0.25).max_decimals(5).prefix("Δ Tangent ")).changed();
+            expose_attachment(app,ui,native,control,AttachParam::Tangent);
+            moved |= ui.add(crate::numeric_drag::DragValue::new(&mut offsets[2]).speed(0.25).max_decimals(5).prefix("Δ Normal ")).changed();
+            expose_attachment(app,ui,native,control,AttachParam::Normal);
         });
     }
     let keyed=shown.tracks.iter().any(|t|t.target==control && t.keys.iter().any(|k|k.frame==frame));
@@ -1640,62 +1663,126 @@ fn attachment_properties(app: &mut App, ui: &mut egui::Ui, native: u64, curve: u
     use anicraft_engine::doc::native_attachments as attach;
     let pastes: Vec<_> = file.curve(craft_nurbs::NodeId(curve)).into_iter().flat_map(|base| base.path.pastes()).filter(|p| p.enabled).map(|p| (AttachmentTarget::Paste { curve, name_id: attach::paste_id(&p.name) }, p.name.clone())).collect();
     let debris: Vec<_> = file.debris.iter().filter(|b| b.display != craft_nurbs::DebrisDisplay::Mute).map(|b| (AttachmentTarget::Debris(b.id.0), if b.name.is_empty() { format!("Debris {}", b.id.0) } else { b.name.clone() })).collect();
-    if pastes.is_empty() && debris.is_empty() { return; }
+    if pastes.is_empty() && debris.is_empty() {
+        ui.ctx().data_mut(|d|d.remove::<Vec<AttachmentTarget>>(attachment_selection_id(native)));
+        return;
+    }
     ui.separator();
     ui.strong(tr!("Attachments"));
-    let existing = attachment_selection(ui.ctx(), native);
-    let mut selected = existing.filter(|id| pastes.iter().chain(&debris).any(|(t,_)| t == id));
-    // A single explicit selection determines which attachment has Stage handles.
+    let existing=attachments(ui.ctx(),native);
+    let mut chosen=existing.clone();
+    chosen.retain(|id|pastes.iter().chain(&debris).any(|(t,_)|t==id));
     ui.horizontal(|ui| {
-        let width = ((ui.available_width() - 92.0) * 0.5).max(38.0);
-        for (title, choices) in [("Pasted", &pastes), ("Debris", &debris)] {
+        let width=((ui.available_width()-92.0)*0.5).max(38.0);
+        for (title, choices) in [("Pasted",&pastes),("Debris",&debris)] {
             ui.label(title);
-            let mut local = selected.filter(|id| choices.iter().any(|(t,_)| t == id));
-            let previous = local;
-            let label = choices.iter().find(|(id,_)| Some(*id) == local).map(|(_,name)| name.as_str()).unwrap_or("Select");
-            ui.add_enabled_ui(!choices.is_empty(), |ui| {
-                egui::ComboBox::from_id_salt(("attachment_picker",native,title)).width(width).selected_text(label).show_ui(ui, |ui| {
-                    ui.selectable_value(&mut local,None,"None");
-                    for (id,name) in choices { ui.selectable_value(&mut local,Some(*id),name); }
+            let names:Vec<_>=choices.iter().filter(|(id,_)|chosen.contains(id)).map(|(_,n)|n.as_str()).collect();
+            let label=match names.as_slice(){[]=>"Select".to_owned(),[n]=>n.to_string(),_=>format!("{} selected",names.len())};
+            ui.add_enabled_ui(!choices.is_empty(),|ui|{
+                egui::ComboBox::from_id_salt(("attachment_picker",native,title)).width(width).selected_text(label).show_ui(ui,|ui|{
+                    if ui.selectable_label(names.is_empty(),"None").clicked(){chosen.clear();}
+                    for (id,name) in choices {
+                        let mut on=chosen.contains(id);
+                        if ui.checkbox(&mut on,name.as_str()).changed(){
+                            if on {
+                                if ui.input(|i|i.modifiers.ctrl){chosen.clear();}
+                                chosen.push(*id);
+                            } else {chosen.retain(|v|v!=id);}
+                        }
+                    }
                 });
             });
-            if local != previous { selected = local; }
         }
     });
-    if selected != existing {
-        if let Some(target) = selected {
-            select_attachment(ui.ctx(), native, target);
-            // Choosing an attachment is an explicit editing selection. Bring
-            // its base into Native NURBS Edit even from the Selection tool.
-            if let Ok((base,_)) = attach::attachment_domain(file,target) {
-                app.native_pick = Some((native,base.0,0));
-                app.native_selected = vec![native];
-                app.native_edit_set.clear();
-                app.native_edit_set.push((native,base.0));
-                app.tool = Tool::NativeNurbsEdit;
-            }
+    if chosen!=existing {
+        ui.ctx().data_mut(|d|d.insert_temp(attachment_selection_id(native),chosen.clone()));
+        app.native_points.retain(|p| p.native==native && (matches!(p.target,AttachmentTarget::Curve(_)) || chosen.contains(&p.target)));
+        if let Some(target)=chosen.last() && let Ok((base,_))=attach::attachment_domain(file,*target){
+            app.native_pick=Some((native,base.0,0));
+            app.native_selected=vec![native];
+            app.native_edit_set=vec![(native,base.0)];
+            app.tool=Tool::NativeNurbsEdit;
         }
-        else { ui.ctx().data_mut(|d| d.remove::<AttachmentTarget>(attachment_selection_id(native))); }
     }
+    let selected=attachment_selection(ui.ctx(),native);
     let Some(target) = selected else { return; };
-    if let AttachmentTarget::Debris(id) = target {
-        if ui.button(tr!("Extract Debris")).on_hover_text(tr!("Copy the current evaluated Debris as an independent editable NURBS. Keep the original binding and animation.")).clicked() {
-            if let Some(result) = app.run("native.extract_debris",json!({"native":native,"debris":id})) {
-                if let Some(created) = result["native"].as_u64() {
-                    clear_selection(app);
-                    app.native_selected = vec![created];
-                    app.native_pick = Some((created,1,0));
-                    app.native_edit_set = vec![(created,1)];
-                    app.tool = Tool::NativeNurbsEdit;
+    let name=match target{
+        AttachmentTarget::Paste{curve,name_id}=>file.curve(craft_nurbs::NodeId(curve)).and_then(|base|attach::paste_name(&base.path,name_id)).unwrap_or("").to_owned(),
+        AttachmentTarget::Debris(id)=>file.debris.iter().find(|b|b.id.0==id).map(|b|b.name.clone()).unwrap_or_default(),
+        _=>String::new(),
+    };
+    let edit_id=ui.make_persistent_id(("attachment_rename",native,target));
+    let mut draft=ui.data(|d|d.get_temp::<String>(edit_id)).unwrap_or_else(||name.clone());
+    let mut rename=false;
+    ui.horizontal(|ui|{
+        ui.label(tr!("Name"));
+        crate::text_clipboard::prepare_text_keys(ui,edit_id,false);
+        let response=ui.add(egui::TextEdit::singleline(&mut draft).id(edit_id).desired_width(f32::INFINITY));
+        rename=response.lost_focus() && draft!=name;
+        if response.has_focus() || response.changed(){ui.data_mut(|d|d.insert_temp(edit_id,draft.clone()));}
+        else{ui.data_mut(|d|d.remove::<String>(edit_id));}
+    });
+    if rename{
+        ui.data_mut(|d|d.remove::<String>(edit_id));
+        if let Some(result)=app.run("native.rename_attachment",json!({"native":native,"target":target,"name":draft})){
+            if let Ok(next)=serde_json::from_value::<AttachmentTarget>(result["target"].clone()){
+                select_attachment(ui.ctx(),native,next);
+                for point in &mut app.native_points{
+                    if point.native==native{
+                        if point.target==target{point.target=next;}
+                        else if point.target.attachment_parent()==Some(target){
+                            if let Some(i)=point.target.attachment_control_index(){
+                                if let Some(t)=next.attachment_control(i as u32){point.target=t;}
+                            }
+                        }
+                    }
+                }
+                if target!=next{
+                    let mode=attachment_cv_mode(ui.ctx(),native,target);
+                    let pick=attachment_cv_pick(ui.ctx(),native,target);
+                    ui.data_mut(|d|{
+                        d.insert_temp(egui::Id::unique(("attachment_cv_mode",native,next)),mode);
+                        if let Some(i)=pick{d.insert_temp(egui::Id::unique(("attachment_cv_pick",native,next)),i);}
+                    });
                 }
             }
-            return;
         }
+        return;
     }
-    // Removal is structural (all frames); Undo restores the attachment and its keys.
-    if ui.button(tr!("Remove Attachment")).on_hover_text(tr!("Remove this attachment and its animation keys from all frames. Undo restores it.")).clicked() {
-        if app.run("native.remove_attachment", json!({"native":native,"target":target})).is_some() {
-            ui.ctx().data_mut(|d| d.remove::<AttachmentTarget>(attachment_selection_id(native)));
+    // Structural actions share one horizontal row, scrollable in narrow docks.
+    let mut extract=false;
+    let mut remove=false;
+    compact_row(ui,("attachment_actions",native,target),|ui|{
+        if let AttachmentTarget::Debris(id)=target{
+            if let Some(binding)=file.debris.iter().find(|b|b.id.0==id){
+                let mut cutout=binding.cutout;
+                if ui.checkbox(&mut cutout,"Cutout").on_hover_text("Remove the overlapping fill on a closed base. Keep both strokes.").changed(){
+                    app.run("native.debris_cutout",json!({"native":native,"debris":id,"enabled":cutout}));
+                }
+            }
+            let mut transient=app.s.doc.native_routing.transient_debris.get(&native).is_some_and(|ids|ids.contains(&id));
+            if ui.checkbox(&mut transient,"Transient").changed(){
+                app.run("native.transient",json!({"native":native,"debris":id,"enabled":transient}));
+            }
+            extract=ui.button(tr!("Extract Debris")).on_hover_text(tr!("Copy the current evaluated Debris as an independent editable NURBS. Keep the original binding and animation.")).clicked();
+        }
+        remove=ui.button(tr!("Remove Attachment")).on_hover_text(tr!("Remove this attachment and its animation keys from all frames. Undo restores it.")).clicked();
+    });
+    if extract && let AttachmentTarget::Debris(id)=target{
+        if let Some(result)=app.run("native.extract_debris",json!({"native":native,"debris":id})){
+            if let Some(created)=result["native"].as_u64(){
+                clear_selection(app);
+                app.native_selected=vec![created];
+                app.native_pick=Some((created,1,0));
+                app.native_edit_set=vec![(created,1)];
+                app.tool=Tool::NativeNurbsEdit;
+            }
+        }
+        return;
+    }
+    if remove{
+        if app.run("native.remove_attachment",json!({"native":native,"target":target})).is_some(){
+            ui.ctx().data_mut(|d|d.remove::<Vec<AttachmentTarget>>(attachment_selection_id(native)));
         }
         return;
     }
@@ -1742,15 +1829,19 @@ fn attachment_properties(app: &mut App, ui: &mut egui::Ui, native: u64, curve: u
     let mut scale=old_scale;
     compact_row(ui,("attachment_domain",native,target),|ui| {
         ui.label(tr!("Domain"));
-        let a=ui.add(egui::DragValue::new(&mut start).speed(0.001).max_decimals(6).prefix("From ")).changed();
-        let b=ui.add(egui::DragValue::new(&mut end).speed(0.001).max_decimals(6).prefix("To ")).changed();
+        let a=ui.add(crate::numeric_drag::DragValue::new(&mut start).speed(0.001).max_decimals(6).prefix("From ")).changed();
+        expose_attachment(app,ui,native,target,AttachParam::From);
+        let b=ui.add(crate::numeric_drag::DragValue::new(&mut end).speed(0.001).max_decimals(6).prefix("To ")).changed();
+        expose_attachment(app,ui,native,target,AttachParam::To);
         if a || b { edit_attachment(app,native,target,json!({"start":start,"end":end})); }
-        if ui.add(egui::DragValue::new(&mut position).speed(0.001).max_decimals(6).prefix("Position ")).on_hover_text(tr!("Move both domain endpoints together, preserving parameter width. On a closed base, position can pass through 0/1.")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut position).speed(0.001).max_decimals(6).prefix("Position ")).on_hover_text(tr!("Move both domain endpoints together, preserving parameter width. On a closed base, position can pass through 0/1.")).changed() {
             edit_attachment(app,native,target,json!({"position":position}));
         }
-        if ui.add(egui::DragValue::new(&mut scale).speed(0.01).range(-1_000_000.0..=1_000_000.0).prefix("Scale ")).changed() {
+        expose_attachment(app,ui,native,target,AttachParam::Position);
+        if ui.add(crate::numeric_drag::DragValue::new(&mut scale).speed(0.01).range(-1_000_000.0..=1_000_000.0).prefix("Scale ")).changed() {
             edit_attachment(app,native,target,json!({"scale":scale}));
         }
+        expose_attachment(app,ui,native,target,AttachParam::Scale);
     });
 
     if let AttachmentTarget::Paste {curve,name_id} = target {
@@ -1761,6 +1852,7 @@ fn attachment_properties(app: &mut App, ui: &mut egui::Ui, native: u64, curve: u
                 let mut rgba = cp.color.map(|c| (c.clamp(0.0,1.0)*255.0).round() as u8);
                 ui.horizontal(|ui| {
                     ui.label(tr!("Vertex color"));
+                    expose_attachment(app,ui,native,target,AttachParam::Color(0));
                     if crate::colour::button_alpha(ui,&mut rgba).changed() {
                         let c = rgba.map(|v| f32::from(v)/255.0);
                         edit_attachment(app,native,target,json!({"r":c[0],"g":c[1],"b":c[2],"a":c[3]}));
@@ -1775,15 +1867,18 @@ fn attachment_properties(app: &mut App, ui: &mut egui::Ui, native: u64, curve: u
         let first = binding.phases.first().map_or(0.0, |p| p.key);
         let last = binding.phases.last().map_or(first, |p| p.key);
         compact_row(ui,("debris_values",native,target),|ui| {
-        if ui.add_enabled(binding.phases.len() > 1, egui::DragValue::new(&mut phase).speed(0.01).range(first..=last).prefix("Phase ")).on_hover_text(tr!("Select the base then a new matching curve and choose Add Debris Phase to create more phases.")).changed() {
+        if ui.add_enabled(binding.phases.len() > 1, crate::numeric_drag::DragValue::new(&mut phase).speed(0.01).range(first..=last).prefix("Phase ")).on_hover_text(tr!("Select the base then a new matching curve and choose Add Debris Phase to create more phases.")).changed() {
             edit_attachment(app, native, target, json!({"phase":phase}));
         }
+        expose_attachment(app,ui,native,target,AttachParam::Phase);
         let mut offset = old_offset;
-        if ui.add(egui::DragValue::new(&mut offset).speed(0.25).range(-1_000_000.0..=1_000_000.0).prefix("Normal offset ")).changed() {
+        if ui.add(crate::numeric_drag::DragValue::new(&mut offset).speed(0.25).range(-1_000_000.0..=1_000_000.0).prefix("Normal offset ")).changed() {
             edit_attachment(app, native, target, json!({"offset":offset}));
         }
+        expose_attachment(app,ui,native,target,AttachParam::Offset);
         let mut rgba = shown.sampled_debris_colors.get(&id).copied().unwrap_or_else(|| attach::debris_color(file,binding)).map(|c| (c.clamp(0.0,1.0)*255.0).round() as u8);
         ui.label(tr!("Color"));
+        expose_attachment(app,ui,native,target,AttachParam::Color(0));
         if crate::colour::button_alpha(ui, &mut rgba).changed() {
             let c = rgba.map(|v| f32::from(v)/255.0);
             edit_attachment(app, native, target, json!({"r":c[0],"g":c[1],"b":c[2],"a":c[3]}));
@@ -1795,10 +1890,10 @@ fn attachment_properties(app: &mut App, ui: &mut egui::Ui, native: u64, curve: u
 // Distinct controls for range start/end, whole-domain position, scale, and normal offset.
 // All coordinates use the same base path and object affine as the native CV editor.
 const ATTACHMENT_SCALE_UNIT: f64 = 24.0;
-fn attachment_handles(app: &App, ctx: &egui::Context) -> Option<(u64, AttachmentTarget, Vec<(u32,Vec2)>, bool)> {
+fn attachment_handles(app: &App, ctx: &egui::Context, target:AttachmentTarget) -> Option<(u64, AttachmentTarget, Vec<(u32,Vec2)>, bool)> {
     if app.tool != Tool::NativeNurbsEdit { return None; }
     let (native,_,_) = app.native_pick?;
-    let target = attachment_selection(ctx,native)?;
+
     let obj = app.s.doc.native_object(native).filter(|o| o.visible && visible_in_editor(app,o.owner) && native_active_on_frame(app,o))?;
     let time = app.s.frame as f32+1.0;
     if attachment_cv_mode(ctx,native,target) {
@@ -1831,7 +1926,13 @@ fn attachment_handles(app: &App, ctx: &egui::Context) -> Option<(u64, Attachment
     }).collect(),false))
 }
 pub fn paint_attachments(app: &App, painter: &Painter, to_screen: impl Fn(Vec2)->Pos2) {
-    let Some((native,target,points,closed)) = attachment_handles(app,painter.ctx()) else { return; };
+    let Some((native,_,_))=app.native_pick else{return};
+    for target in attachments(painter.ctx(),native){
+        paint_attachment(app,painter,&to_screen,target);
+    }
+}
+fn paint_attachment(app:&App,painter:&Painter,to_screen:&impl Fn(Vec2)->Pos2,target:AttachmentTarget) {
+    let Some((native,target,points,closed)) = attachment_handles(app,painter.ctx(),target) else { return; };
     if attachment_cv_mode(painter.ctx(),native,target) {
         let points: Vec<_> = points.iter().map(|(kind,p)| (*kind,to_screen(*p))).collect();
         let color = Color32::LIGHT_GREEN;
@@ -1843,7 +1944,7 @@ pub fn paint_attachments(app: &App, painter: &Painter, to_screen: impl Fn(Vec2)-
         let open_paste = matches!(target,AttachmentTarget::Paste{..}) && !closed;
         for (kind,p) in points {
             let index = kind-5;
-            let active = index == selected;
+            let active = if app.native_points.is_empty(){attachment_selection(painter.ctx(),native)==Some(target) && index == selected} else {app.native_points.contains(&Source{native,target,index:Some(index)})};
             if open_paste && (index == 0 || Some(kind) == last) {
                 let r = if active {8.0} else {6.5};
                 let orange = Color32::from_rgb(255,145,45);
@@ -1870,9 +1971,11 @@ pub fn paint_attachments(app: &App, painter: &Painter, to_screen: impl Fn(Vec2)-
     }
 }
 pub fn hit_attachment(app: &App, ctx: &egui::Context, pos: Pos2, to_screen: impl Fn(Vec2)->Pos2) -> Option<(u64,AttachmentTarget,u32)> {
-    let (native,target,points,_)=attachment_handles(app,ctx)?;
-    let (kind,_) = points.iter().map(|(kind,p)| (*kind,to_screen(*p).distance_sq(pos))).filter(|(_,d)| *d<=100.0).min_by(|a,b|a.1.total_cmp(&b.1))?;
-    Some((native,target,kind))
+    let (native,_,_)=app.native_pick?;
+    attachments(ctx,native).into_iter().filter_map(|target|{
+        let (_,_,points,_)=attachment_handles(app,ctx,target)?;
+        points.into_iter().map(|(k,p)|(target,k,to_screen(p).distance_sq(pos))).filter(|v|v.2<=100.0).min_by(|a,b|a.2.total_cmp(&b.2))
+    }).min_by(|a,b|a.2.total_cmp(&b.2)).map(|(target,k,_)|(native,target,k))
 }
 pub fn drag_attachment(app: &mut App,native:u64,target:AttachmentTarget,mut kind:u32,point:Pos2) {
     let Some(obj)=app.s.doc.native_object(native).filter(|o|o.visible && visible_in_editor(app,o.owner) && native_active_on_frame(app,o)) else {return;};
@@ -1972,8 +2075,8 @@ fn load_json(app: &mut App, ctx: &egui::Context) {
     }).and_then(|text| craft_nurbs::CurveFile::from_json(&text).map_err(std::io::Error::other));
     match result {
         Ok(file) => {
-            let owner = app.s.editing_symbol().map(NativeOwner::Symbol).unwrap_or(NativeOwner::Layer(app.s.layer));
-            let selected_native = app.native_pick.and_then(|(id, _, _)| app.s.doc.native_object(id).filter(|object| object.owner == owner).map(|_| id));
+            let owner = NativeOwner::Layer(app.s.layer);
+            let selected_native = app.native_pick.and_then(|(id, _, _)| app.s.doc.native_object(id).filter(|object| object.owner == owner || matches!(object.owner,NativeOwner::Symbol(symbol) if app.s.editing_symbol()==Some(symbol))).map(|_| id));
             let has_keyframe = match owner {
                 NativeOwner::Layer(layer) => app.s.timeline().layer(layer).is_some_and(|layer| layer.keyframe_starting_at(app.s.frame).is_some()),
                 NativeOwner::Symbol(_) => true,
@@ -2370,7 +2473,7 @@ fn edit_profile(app: &mut App, ui: &mut egui::Ui, native: u64, curve: u64, key: 
         let changed = crate::fx_spline::edit_with_footer_mode(ui, native, &format!("nurbs_{curve}_{key}"), &mut value, &defaults, crate::fx_spline::SplineInterpolation::MonotoneCubic, |ui| {
             if let Some(mut amount) = offset_amount {
                 ui.label(tr!("Amount"));
-                if ui.add(egui::DragValue::new(&mut amount).speed(0.1)).changed() { new_offset_amount = Some(amount); }
+                if ui.add(crate::numeric_drag::DragValue::new(&mut amount).speed(0.1)).changed() { new_offset_amount = Some(amount); }
             }
             if let Some((field, selected)) = domain {
                 ui.label(tr!("Domain"));
@@ -2803,5 +2906,162 @@ mod native_selection_tests {
         let (app, first, _) = fixture();
         let found = hit_curve(&app, pos2(55.0,24.0), |point| pos2(point.x,point.y));
         assert!(found.is_some_and(|(native, _, _)| native == first));
+    }
+}
+
+use anicraft_engine::doc::native_pin::Source;
+
+pub fn pick_point(app:&mut App,native:u64,target:AttachmentTarget,index:u32,add:bool,drag:bool){
+    let point=Source{native,target,index:Some(index)};
+    if app.native_points.iter().any(|v|v.native!=native){app.native_points.clear();}
+    if let Some(i)=app.native_points.iter().position(|v|*v==point){
+        if drag {return;}
+        if add {app.native_points.remove(i);return;}
+    }
+    if !add {app.native_points.clear();}
+    app.native_points.push(point);
+}
+
+#[derive(Clone)]
+struct GroupDrag {
+    points:Vec<(Source,Vec2)>,
+    start:Vec2,
+    center:Vec2,
+    rotate:bool,
+    scale:bool,
+}
+fn cv_drag_id()->egui::Id {egui::Id::unique("native_cv_group_drag")}
+pub fn start_points(app:&App,ctx:&egui::Context,press:Pos2,alt:bool,shift:bool){
+    ctx.data_mut(|d|d.remove::<GroupDrag>(cv_drag_id()));
+    if app.native_points.len()<2{return;}
+    let Some(obj)=app.s.doc.native_object(app.native_points[0].native) else{return};
+    let Ok((shown,file))=obj.sampled(app.s.frame as f32+1.0,None) else{return};
+    let mut points=Vec::new();
+    let mut center=Vec2::ZERO;
+    for &src in &app.native_points {
+        let (base,path)=match src.target {
+            AttachmentTarget::Curve(id)=>{
+                let id=craft_nurbs::NodeId(id);
+                let Some(curve)=file.curve(id) else{return};
+                (id,curve.path.clone())
+            }
+            target=>{
+                let Ok(pair)=anicraft_engine::doc::native_attachment_controls::control_path(&file,target) else{return};
+                pair
+            }
+        };
+        let Some(cp)=path.controls().get(src.index.unwrap_or_default() as usize) else{return};
+        let Some(curve)=file.curve(base) else{return};
+        let p=curve.xf*cp.position;
+        let p=shown.transform.apply(Vec2::new(p.x as f32,p.y as f32));
+        center=center+p;
+        points.push((src,p));
+    }
+    center=center*(1.0/points.len() as f32);
+    ctx.data_mut(|d|d.insert_temp(cv_drag_id(),GroupDrag{points,start:Vec2::new(press.x,press.y),center,rotate:alt&&!shift,scale:alt&&shift}));
+}
+
+pub fn drag_points(app:&mut App,ctx:&egui::Context,c:Pos2)->bool {
+    let Some(group)=ctx.data_mut(|d|d.get_temp::<GroupDrag>(cv_drag_id())) else{return false};
+    let at=Vec2::new(c.x,c.y);
+    let a=group.start-group.center;
+    let b=at-group.center;
+    let angle=b.y.atan2(b.x)-a.y.atan2(a.x);
+    let factor=b.x.hypot(b.y)/a.x.hypot(a.y).max(1e-5);
+    let frame=app.s.frame+1;
+    let Some(obj)=app.s.doc.native_object(group.points[0].0.native) else{return true};
+    let Ok((shown,file))=obj.sampled_attachment_base(frame as f32,None) else{return true};
+    let Some(inv)=shown.transform.inverse() else{return true};
+    let mut rows=Vec::new();
+    let mut domains:Vec<(AttachmentTarget,[f64;2])>=Vec::new();
+    for (src,p) in group.points {
+        let next=if group.rotate { group.center+anicraft_engine::geom::Affine::rotate(angle).apply_vector(p-group.center) }
+            else if group.scale {group.center+(p-group.center)*factor}
+            else {p+(at-group.start)};
+        let base=match src.target {
+            AttachmentTarget::Curve(id)=>craft_nurbs::NodeId(id),
+            target=>{let Ok((base,_))=anicraft_engine::doc::native_attachments::attachment_domain(&file,target) else{return true};base}
+        };
+        let Some(curve)=file.curve(base) else{return true};
+        if curve.xf.determinant().abs()<1e-12{return true;}
+        let p=inv.apply(next);
+        let p=curve.xf.inverse()*craft_nurbs::geom::Point::new(f64::from(p.x),f64::from(p.y));
+        let index=src.index.unwrap_or_default();
+        let mut row=json!({"native":src.native,"frame":frame,"index":index,"x":p.x,"y":p.y});
+        if let AttachmentTarget::Curve(id)=src.target {row["curve"]=json!(id);}
+        else {
+            row["target"]=json!(src.target);
+            if let AttachmentTarget::Paste{name_id,..}=src.target
+                && let Some(child)=curve.path.pastes().iter().find(|v|anicraft_engine::doc::native_attachments::paste_id(&v.name)==name_id)
+                && !child.curve.is_periodic() && (index==0 || index as usize+1==child.anchors.len()){
+                let Ok(frames)=craft_nurbs::nurbs::debris::DebrisFrames::new(&curve.path) else{return true};
+                let Ok(mut u)=frames.nearest(p) else{return true};
+                let Ok((_,range))=anicraft_engine::doc::native_attachments::attachment_domain(&file,src.target) else{return true};
+                let forward=child.anchors.first().zip(child.anchors.last()).is_some_and(|(a,b)|a.coordinate<=b.coordinate);
+                let side=usize::from((index==0)!=forward);
+                if curve.path.is_periodic(){u+=(range[side]-u).round();}
+                if !domains.iter().any(|v|v.0==src.target){domains.push((src.target,range));}
+                if let Some(entry)=domains.iter_mut().find(|v|v.0==src.target){entry.1[side]=u;}
+                continue;
+            }
+        }
+        rows.push(row);
+    }
+    rows.sort_by_key(|r|r.get("curve").is_none());
+    let native=obj.id;
+    let mut index=rows.iter().take_while(|r|r.get("curve").is_some()).count();
+    for (target,range) in domains {
+        rows.insert(index,json!({"native":native,"frame":frame,"target":target,"start":range[0],"end":range[1]}));
+        index+=1;
+    }
+    app.run("native.edit_points",json!({"points":rows}));
+    true
+}
+
+pub fn paint_transient(app:&App,painter:&Painter,to_screen:impl Fn(Vec2)->Pos2){
+    if app.s.doc.native_routing.transient_debris.is_empty(){return;}
+    for native in selected_ids(app) {
+        let Some(ids)=app.s.doc.native_routing.transient_debris.get(&native) else{continue};
+        let Some(obj)=app.s.doc.native_object(native) else{continue};
+        let Ok((shown,file))=obj.sampled(app.s.frame as f32+1.0,None) else{continue};
+        for &id in ids {
+            let Ok(curve)=anicraft_engine::doc::native_debris_snapshot(&shown,&file,craft_nurbs::NodeId(id)) else{continue};
+            let points:Vec<_>=(0..=192).filter_map(|i|curve.path.evaluate(i as f64/192.0).ok()).map(|p|{
+                let p=curve.xf*p;
+                to_screen(shown.transform.apply(Vec2::new(p.x as f32,p.y as f32)))
+            }).collect();
+            if points.len()>1 {painter.add(egui::Shape::line(points,Stroke::new(1.25,Color32::LIGHT_GREEN)));}
+        }
+    }
+}
+
+#[derive(Clone)]
+struct PinMenu {layer:u64,element:u64,sources:Vec<Source>}
+fn menu_id()->egui::Id {egui::Id::unique("native_clip_pin_menu")}
+pub fn prepare_pin(app:&App,ctx:&egui::Context,under:Option<(anicraft_engine::doc::LayerId,anicraft_engine::doc::ElementId)>){
+    ctx.data_mut(|d|d.remove::<PinMenu>(menu_id()));
+    let Some((layer,element))=under else{return};
+    if !app.s.selectable(layer){return;}
+    if !app.s.elements_on(layer).iter().any(|el|el.id==element && matches!(&el.kind,anicraft_engine::doc::ElementKind::Symbol{symbol,..} if app.s.doc.symbol(*symbol).is_some_and(|s|s.kind==anicraft_engine::doc::SymbolKind::MovieClip))){return;}
+    let sources=if app.s.doc.native_routing.clip_pins.contains_key(&element.0){Vec::new()}
+        else if app.tool==Tool::NativeNurbsEdit && !app.native_points.is_empty(){
+            if !matches!(app.native_points.len(),2|3){return;}
+            app.native_points.clone()
+        }else{
+            let Some((native,curve,_))=app.native_pick else{return};
+            if selected_ids(app).len()!=1{return;}
+            let target=if app.tool==Tool::NativeNurbsEdit{
+                match attachments(ctx,native).as_slice(){[]=>AttachmentTarget::Curve(curve),[v]=>*v,_=>return}
+            }else{AttachmentTarget::Curve(curve)};
+            vec![Source{native,target,index:None}]
+        };
+    ctx.data_mut(|d|d.insert_temp(menu_id(),PinMenu{layer:layer.0,element:element.0,sources}));
+}
+pub fn pin_menu(app:&mut App,ui:&mut egui::Ui){
+    let Some(menu)=ui.ctx().data_mut(|d|d.get_temp::<PinMenu>(menu_id())) else{return};
+    let unpin=menu.sources.is_empty();
+    if ui.button(if unpin{"Unpin"}else{"Pin"}).clicked(){
+        app.run("native.clip_pin",json!({"layer":menu.layer,"element":menu.element,"sources":menu.sources,"unpin":unpin}));
+        ui.close();
     }
 }

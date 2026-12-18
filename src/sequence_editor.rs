@@ -195,19 +195,19 @@ impl SequenceEditor {
         changed |= field(ui, &mut clip.name, tr!("Name")).lost_focus();
         ui.horizontal_wrapped(|ui| {
             ui.label(tr!("Track"));
-            changed |= ui.add(egui::DragValue::new(&mut clip.track).range(0..=127)).named(tr!("Track")).changed();
+            changed |= ui.add(crate::numeric_drag::DragValue::new(&mut clip.track).range(0..=127)).named(tr!("Track")).changed();
             ui.label(tr!("Position"));
-            changed |= ui.add(egui::DragValue::new(&mut clip.start).range(0..=9_000_000)).named(tr!("Position")).changed();
+            changed |= ui.add(crate::numeric_drag::DragValue::new(&mut clip.start).range(0..=9_000_000)).named(tr!("Position")).changed();
             ui.label(tr!("Duration"));
-            changed |= ui.add(egui::DragValue::new(&mut clip.length).range(1..=1_000_000)).named(tr!("Duration")).changed();
+            changed |= ui.add(crate::numeric_drag::DragValue::new(&mut clip.length).range(1..=1_000_000)).named(tr!("Duration")).changed();
         });
         ui.horizontal_wrapped(|ui| {
             ui.label(tr!("Source in"));
-            changed |= ui.add(egui::DragValue::new(&mut clip.source_in).speed(0.25).range(0.0..=9_000_000.0)).named(tr!("Source in")).changed();
+            changed |= ui.add(crate::numeric_drag::DragValue::new(&mut clip.source_in).speed(0.25).range(0.0..=9_000_000.0)).named(tr!("Source in")).changed();
             ui.label(tr!("Source out"));
-            changed |= ui.add(egui::DragValue::new(&mut clip.source_out).speed(0.25).range(0.0..=9_000_000.0)).named(tr!("Source out")).changed();
+            changed |= ui.add(crate::numeric_drag::DragValue::new(&mut clip.source_out).speed(0.25).range(0.0..=9_000_000.0)).named(tr!("Source out")).changed();
             ui.label(tr!("Speed"));
-            changed |= ui.add(egui::DragValue::new(&mut clip.speed).speed(0.05).range(-100.0..=100.0)).named(tr!("Speed")).changed();
+            changed |= ui.add(crate::numeric_drag::DragValue::new(&mut clip.speed).speed(0.05).range(-100.0..=100.0)).named(tr!("Speed")).changed();
             ui.label(tr!("Opacity"));
             ui.spacing_mut().slider_width = 56.0;
             changed |= crate::a11y::slider(ui, &mut clip.opacity, 0.0..=1.0, tr!("Opacity"), Default::default()).changed();

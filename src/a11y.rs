@@ -127,7 +127,7 @@ pub fn slider<N: egui::emath::Numeric>(ui: &mut egui::Ui, value: &mut N, range: 
     let bar = ui.add(s).named(name);
     let (lo, hi) = (range.start().to_f64(), range.end().to_f64());
     let speed = look.step.unwrap_or(((hi - lo) / 200.0).abs().max(f64::EPSILON));
-    let mut field = egui::DragValue::new(value).range(range).suffix(look.suffix).speed(speed);
+    let mut field = crate::numeric_drag::DragValue::new(value).range(range).suffix(look.suffix).speed(speed);
     if let Some(d) = look.max_decimals {
         field = field.max_decimals(d);
     }

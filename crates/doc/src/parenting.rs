@@ -148,18 +148,28 @@ impl Timeline {
 
     /// The lead object's transform on the layer at `index` at `frame`: its first object as it
     /// shows there, in the layer's own space. The identity on an empty frame.
-    fn rig_lead(&self, index: usize, frame: u32, fps: f32) -> Affine {
+    fn rig_lead(&self, index: usize, frame: u32, fps: f32, scope: Option<crate::puppet::Scope<'_>>) -> Affine {
         let Some(layer) = self.layers.get(index).filter(|l| l.can_lead()) else { return Affine::IDENTITY };
         let walk = layer.parent.and_then(|p| self.layer(p)).filter(|g| g.kind == LayerKind::Guide).and_then(|g| eval::guide_walk(g, frame));
-        eval::evaluate_shown(layer, frame, walk.as_ref(), fps).and_then(|(_, els)| els.first().map(|e| e.transform)).filter(Affine::is_finite).unwrap_or(Affine::IDENTITY)
+        eval::evaluate_shown(layer, frame, walk.as_ref(), fps).and_then(|(_, els)| {
+            let mut lead = els.first()?.clone();
+            if let Some(scope) = scope && crate::puppet::element_layer(self, layer.id) {
+                scope.apply_elements(layer.id, std::slice::from_mut(&mut lead));
+            }
+            Some(lead.transform)
+        }).filter(Affine::is_finite).unwrap_or(Affine::IDENTITY)
     }
 
     /// Each layer's space at `frame`, by layer index: the transform from the layer's own
     /// coordinates to the timeline's (the identity for a layer without a parent layer). `fps`
     /// times an armature parent's springs, as the evaluator does.
     pub fn rig_spaces(&self, frame: u32, fps: f32) -> Vec<Affine> {
+        self.rig_spaces_scoped(frame, fps, None)
+    }
+
+    pub(crate) fn rig_spaces_scoped(&self, frame: u32, fps: f32, scope: Option<crate::puppet::Scope<'_>>) -> Vec<Affine> {
         let mut memo: Vec<Option<Affine>> = vec![None; self.layers.len()];
-        (0..self.layers.len()).map(|i| self.rig_resolve(i, frame, fps, &mut memo, 0)).collect()
+        (0..self.layers.len()).map(|i| self.rig_resolve(i, frame, fps, &mut memo, 0, scope)).collect()
     }
 
     /// The space a layer following `parent` has at `frame`: `parent`'s own space times its
@@ -167,28 +177,32 @@ impl Timeline {
     pub fn rig_child_space(&self, parent: LayerId, frame: u32, fps: f32) -> Affine {
         let Some(i) = self.layers.iter().position(|l| l.id == parent) else { return Affine::IDENTITY };
         let mut memo: Vec<Option<Affine>> = vec![None; self.layers.len()];
-        let w = self.rig_resolve(i, frame, fps, &mut memo, 0).mul(&self.rig_lead(i, frame, fps));
+        let w = self.rig_resolve(i, frame, fps, &mut memo, 0, None).mul(&self.rig_lead(i, frame, fps, None));
         if w.is_finite() { w } else { Affine::IDENTITY }
     }
 
     /// The space of layer `id` at `frame` (see [`Timeline::rig_spaces`]).
     pub fn rig_space(&self, id: LayerId, frame: u32, fps: f32) -> Affine {
+        self.rig_space_scoped(id, frame, fps, None)
+    }
+
+    pub(crate) fn rig_space_scoped(&self, id: LayerId, frame: u32, fps: f32, scope: Option<crate::puppet::Scope<'_>>) -> Affine {
         let Some(i) = self.layers.iter().position(|l| l.id == id) else { return Affine::IDENTITY };
         if self.layers.get(i).is_none_or(|l| l.rig_parent.is_none()) {
             return Affine::IDENTITY;
         }
         let mut memo: Vec<Option<Affine>> = vec![None; self.layers.len()];
-        self.rig_resolve(i, frame, fps, &mut memo, 0)
+        self.rig_resolve(i, frame, fps, &mut memo, 0, scope)
     }
 
-    fn rig_resolve(&self, i: usize, frame: u32, fps: f32, memo: &mut Vec<Option<Affine>>, depth: usize) -> Affine {
+    fn rig_resolve(&self, i: usize, frame: u32, fps: f32, memo: &mut Vec<Option<Affine>>, depth: usize, scope: Option<crate::puppet::Scope<'_>>) -> Affine {
         if let Some(Some(w)) = memo.get(i) {
             return *w;
         }
         let parent = self.layers.get(i).filter(|l| l.can_follow()).and_then(|l| l.rig_parent).and_then(|p| self.layers.iter().position(|l| l.id == p));
         let w = match parent {
             Some(p) if p != i && depth < MAX_RIG_DEPTH => {
-                let w = self.rig_resolve(p, frame, fps, memo, depth + 1).mul(&self.rig_lead(p, frame, fps));
+                let w = self.rig_resolve(p, frame, fps, memo, depth + 1, scope).mul(&self.rig_lead(p, frame, fps, scope));
                 if w.is_finite() { w } else { Affine::IDENTITY }
             }
             _ => Affine::IDENTITY,

@@ -65,3 +65,19 @@ See the [Python action protocol](puppet-json-layout.md#r231--python-modules-and-
 ## R233 — Interactive validation
 
 Exposed controls can be assigned a named `python:onChange` validator in the phase JSON layout. It is checked before interactive edits, including direct-child transforms, but not by animation evaluation or the scripting API. See [the callback contract](puppet-json-layout.md#r233--interactive-python-validation).
+
+
+## R245 — service-layer controllers
+
+Open the prepared local MovieClip, activate Puppet authoring on its named phase, and select a visible direct MovieClip on a normal, editor-only or Guide layer. Expose the required numeric fields with **P** (for a locator, usually Position X/Y and optionally Rotation). Enable **Selectable in Puppet mode** for that phase. On the parent timeline, select the placed Puppet. Opted-in service locators with at least one valid exposed field are drawn as editor-only outlines, including outside the character's painted bounds; click or drag a locator to manipulate exposed transforms. The same phase-local values appear in Puppet Controls and can be animated through the existing host timeline mechanisms. No change to source clips or the Library is required.
+
+Instance overrides are applied to clip-effector inputs and layer-parent lead transforms before the layer-rig pose is evaluated. Ordinary artwork and Native NURBS use the same scoped pose. The placed Puppet's normal movie display list excludes its direct service locator artwork. Selected-locator overlay evaluation visits only opted-in service layers, rather than rerasterizing the entire character for the guides. Hidden layers and undeclared targets remain unavailable. The existing exclusions for masked, independently bone-controlled and nine-slice children remain for direct manipulation. Recursive child exposure and external FX/native geometry routes are not expanded by this revision. No file format change.
+
+Regression cases cover exposing and selecting Normal editor-only and Guide MovieClips, picking outside the visible body, moving the locator without changing the Library source, excluding locator geometry from the movie, and independent instance values for IK and layer parenting. Windows compilation and GUI acceptance have not been run.
+
+
+R248: selectable effectors use the same evaluated parent/child placement and phase as the Puppet instance; color and ordinary filter/alpha grouping are retained in a separate editor-only overlay. Changing the containing layer transfers the original ID and remaps the phase's selectable/control addresses and placed instance overrides/tracks.
+
+## R257–R275 — current channel coverage and authoring
+
+Native attachment numeric and supported RGBA fields, LayerRig bone angle, joint X/Y/rotation, Pushup along/normal/scale, joint RGBA, constraint, effector and strength can be exposed with P. The [current handoff](developer-handoff-r276.md) specifies limits and external effector semantics. Use Copy channel address or Copy channel ID on a control label; both resolve in JSON and Python. Automatic groups follow Timeline order and are collapsed by default. Named clip headings omit IDs; shape and curve headings include layer context. Edit UI beside Phase opens the [phase layout editor](puppet-json-layout.md#r275--phase-ui-editor).

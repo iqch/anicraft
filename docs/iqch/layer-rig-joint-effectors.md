@@ -86,3 +86,16 @@ verification before a developer handoff.
 ## AC-R220: choosing the authoring system
 
 Preferences → Rigging → Bone system selects Legacy armature or LayerRig (new). The shared Bone and Bind tools switch behavior immediately; existing document rigs retain their representation and Selection can pose either. See [the preference contract](bone-system-preference.md) for the legacy controls, no-conversion policy and acceptance checklist.
+
+
+## R248: copied rigs and controller relocation
+
+The scene copy owns fresh document identities while preserving joint rest coordinates, keyed pose values, effectors and Native geometry links. It never replaces the source scene. New Native curves in an open symbol are created on its active layer so LayerRig can deform them. Existing direct-symbol Native objects remain readable. Copy a damaged legacy symbol again from its intact source if old references were lost; no destructive automatic repair is attempted.
+
+Select one controller or other compatible object and choose Stage → Move to Layer from its context menu. The destination must be an editable local artwork row with compatible layer parenting, without a separate rig. The command transfers the complete authored object stream and remaps exposed Puppet addresses, adding keys as needed and merging only identical unanimated source keys. It refuses incompatible tween merges; source and destination remain untouched on failure. A relocated generated effector stays editor-only even on a normal row (v16); an existing ordinary movie clip used for IK stays visible in output.
+
+Selectable controllers are composited in a separate transparent Stage overlay with their actual instance color, opacity, filters, and local phase placement. Their blend against the rest of the scene is limited by this overlay isolation.
+
+## R267–R272 — deformation and instance-local Puppet overrides
+
+The posed native CV array is applied with `with_control_positions` (Craft NURBS CN.016 API, corrected publication CN.017). Rest geometry/refinement and Delta Mush details are cached per worker; inactive Pushups are skipped, corner positions retained and degenerate tangent reconstruction skipped. See [current handoff](developer-handoff-r276.md) for the instance-local Bone/Joint/Pushup channels, stepped constraints and external effector replacement semantics. No new performance measurements or acceptance runs are available.

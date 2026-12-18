@@ -156,3 +156,28 @@ def validate_color(puppet, parameter, values):
 - No new serialized fields or format version: the binding remains in Description and its implementation in Frame Python source. Existing scripts, modules and animation tracks remain unchanged.
 
 Acceptance: test True/False/None and erroneous returns; unchanged values; scalar and grouped values including atomic components and Reset; reject without new keys/history; inspect the parameter object and module reuse with buttons; confirm All controls and direct-child Stage transform use the same contract; confirm script writes, F6, scrubbing, Undo/Redo and render do not call it; verify changed context/source, approval/revocation and no-Python build. `python scripts/tests/python_puppet_validation.py` exercises the actual embedded Python dispatcher using a mocked native host. Rust resolver, batch and pure-transform proposal regressions are included; Cargo and Windows GUI execution are pending.
+
+
+## R268 — Channel addresses
+
+Every exposed numeric channel has `id` (serialized Control) and `address` (readable path). Both can be used as the JSON `#` string and as a Python `puppet.channels[...]` key. `address` is `Layer.#ID.Property`, `#layerID.#ID.Property` for ambiguous or unsuitable layer names, or `#nativeID.Property` for Native NURBS, including Pasted and Debris. Use the exact returned address rather than constructing it. Right-click a Puppet Controls label to copy either identifier; compound controls list each component. A compound widget may use a component ID/address to select its group, provided all required components are exposed. Legacy `#shapeID` and `#clipID` paths remain supported. JSON layout and onChange resolve only exposed channels of the current phase. Renaming a layer can change its readable address; the serialized ID does not depend on its name.
+
+
+## R270 — Named addresses
+
+Readable addresses prefer authored element and curve names, with #ID for unnamed objects. Dots, percent signs and hash signs in names are percent-escaped. Duplicate addresses are ambiguous; use the stable ID or legacy numeric address. LayerRig bone and joint channels are supported from R271; see the following section.
+
+
+### AC-R271: LayerRig Puppet channels
+
+In Puppet authoring mode, select a bone or joint outside T-pose and use its Properties Puppet P menu. Bone Angle and joint X, Y, Rotation, Pushup along, Pushup normal and Pushup scale are exposed through the existing channel API and JSON address resolver. Positions are in rig-local pixels, angles in degrees, scale is a multiplier. Joint positions use IK and obey pins and constraints; clip effectors run afterwards. Named addresses use the authored rig layer and bone/joint name, with numeric fallback and stable serialized IDs. Rest Pushup radius/falloff and legacy armatures are not exposed by this revision.
+
+## R274 — Default object groups
+
+The automatic Puppet Controls list follows the timeline layer order and groups each object's parameters under a collapsed heading. Named symbol instances omit the numeric suffix. Shape and native curve headings include the owner layer. Explicit JSON layouts retain their authored ordering and grouping.
+
+## R275 — Phase UI editor
+
+Use Edit UI beside the Phase selector in Puppet Controls. The floating editor shows only the JSON controls array. Click a published channel in the left pane to insert its JSON address fragment at the text cursor; the right pane lists the supported fields and their allowed values. Save validates the actual layout parser and visible channel bindings, and updates the authored phase key's Description through the usual undoable command. No Python is executed during editing. Other JSON properties of Description are retained; existing plain-text notes are preserved in a description property when first creating a JSON layout. Malformed Description JSON must be corrected in the Description field before saving here.
+
+Opening another symbol or phase while editing prompts to save, discard or cancel. Closing a dirty window offers the same choices. A later opening loads the current authored controls. If outside edits changed the controls array while the window is open, reopen the editor before saving.

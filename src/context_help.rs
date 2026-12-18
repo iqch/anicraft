@@ -50,6 +50,7 @@ pub fn panel_topic(p: Panel) -> &'static str {
         Panel::MotionEditor => "tweens.md#the-motion-editor",
         Panel::SequenceEditor => "workspace.md#sequence-editor",
         Panel::PythonConsole => "workspace.md#python-console",
+        Panel::PuppetUiEditor => "workspace.md#python-console",
         Panel::Actions => "interactivity.md#the-actions-panel",
         Panel::Output => "workspace.md#colour-and-output",
         Panel::Swatches => "drawing.md#swatches",

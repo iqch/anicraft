@@ -217,6 +217,54 @@ mod tests {
     }
 
     #[test]
+    fn f8_converts_native_selection_in_scene_and_open_symbol() {
+        let mut s=Session::new(Document::default());
+        let layer=s.layer;
+        let id=s.execute("native.create_curve",&json!({"layer":layer.0,"points":[[40,40],[100,40],[100,100]],"closed":true})).unwrap()["native"].as_u64().unwrap();
+        let before=s.element_bounds_on(layer,anicraft_doc::ElementId(id));
+        let made=s.execute("modify.convert_to_symbol",&json!({"name":"Native Clip","kind":"movie_clip","native":[id]})).unwrap();
+        let symbol=SymbolId(made["symbol"].as_u64().unwrap());
+        assert!(s.doc.native_object(id).is_none());
+        assert!(!before.is_empty());
+        let after=s.element_bounds_on(layer,anicraft_doc::ElementId(made["instance"].as_u64().unwrap()));
+        assert!(before.center().distance(after.center())<0.1);
+        s.execute("symbol.edit",&json!({"symbol":symbol.0})).unwrap();
+        let inner=s.layer;
+        let id=s.execute("native.create_curve",&json!({"layer":inner.0,"points":[[0,0],[20,20]],"closed":false})).unwrap()["native"].as_u64().unwrap();
+        assert_eq!(s.doc.native_object(id).unwrap().owner,NativeOwner::Layer(inner));
+        s.execute("modify.convert_to_symbol",&json!({"name":"Nested","kind":"movie_clip","native":[id]})).unwrap();
+        s.doc.validate_native_objects().unwrap();
+    }
+
+    #[test]
+    fn scene_movieclip_copy_preserves_source_and_native_keys() {
+        let mut s = Session::new(Document::default());
+        let layer = s.doc.scenes[0].timeline.layers[0].id;
+        let original = s.execute("native.import_curve_file", &json!({"layer":layer.0,"curve_file":curve_file()})).unwrap()["native"].as_u64().unwrap();
+        s.execute("scene.set_duration", &json!({"frames":37})).unwrap();
+        let source = s.doc.scenes[0].clone();
+        let before_frame = s.frame;
+        let before_layer = s.layer;
+        let result = s.execute("scene.copy_to_movieclip", &json!({})).unwrap();
+        let id = anicraft_doc::SymbolId(result["symbol"].as_u64().unwrap());
+        let clip = s.doc.symbol(id).unwrap();
+        assert_eq!(clip.kind, anicraft_doc::SymbolKind::MovieClip);
+        assert_eq!(clip.timeline.frame_count(), 37);
+        assert_eq!(s.doc.scenes.len(), 1);
+        assert_eq!(s.doc.scenes[0], source);
+        assert_eq!((s.scene, s.frame, s.layer), (0, before_frame, before_layer));
+        let copied_layer = clip.timeline.layers[0].id;
+        assert_ne!(copied_layer, layer);
+        let copied = s.doc.native_objects.iter().find(|o| o.owner == NativeOwner::Layer(copied_layer)).unwrap();
+        assert_ne!(copied.id, original);
+        s.doc.validate_native_objects().unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert!(s.doc.symbol(id).is_none());
+        assert_eq!(s.doc.scenes[0], source);
+        assert_eq!(s.doc.native_objects.len(), 1);
+    }
+
+    #[test]
     fn native_file_cannot_be_written_as_old_document_format() {
         let mut s = Session::new(Document::default());
         let owner = s.doc.scenes[0].timeline.layers[0].id.0;

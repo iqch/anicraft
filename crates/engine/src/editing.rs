@@ -309,6 +309,7 @@ impl Session {
             tl.layers.push(placed(&mut doc, hit_timeline(&open), at, frame, ColorEffect::Advanced(hit_tint(tint, alpha))));
         }
         let layer = placed(&mut doc, open.clone(), at, self.frame, ColorEffect::default());
+        copy_direct_native_for_picture(&mut doc, self.editing_symbol(), &layer);
         let mut front = Front { layer: layer.id, timeline: open, frame: self.frame, at, parent: None };
         tl.layers.push(layer);
         // Around it, dimmed: each timeline below, without the instance opened from it.
@@ -319,6 +320,7 @@ impl Session {
                 let xf = parent.map_or(Affine::IDENTITY, |p| p.transform);
                 let around = without(below, l.instance);
                 let layer = placed(&mut doc, around.clone(), xf, l.frame, ColorEffect::opacity(DIM));
+                copy_direct_native_for_picture(&mut doc, parent.and_then(EditLevel::symbol), &layer);
                 // The timeline right under the open symbol is the one onion skin shows around it.
                 if front.parent.is_none() {
                     front.parent = Some(Around { layer: layer.id, timeline: around, frame: l.frame, at: xf, dim: DIM });
@@ -389,6 +391,21 @@ fn placed(doc: &mut Document, timeline: Timeline, transform: Affine, frame: u32,
     let mut layer = Layer::new(LayerId(doc.alloc_id()), "");
     layer.keyframes.push(Arc::new(k));
     Arc::new(layer)
+}
+
+/// The synthetic display-only symbol has a different id from the actual
+/// definition. Keep legacy symbol-owned Native artwork in the preview too.
+fn copy_direct_native_for_picture(doc: &mut Document, owner: Option<SymbolId>, layer: &Layer) {
+    let Some(owner) = owner else { return };
+    let Some(symbol) = layer.keyframes.iter().flat_map(|k|k.elements.iter()).find_map(|e|match e.kind {
+        ElementKind::Symbol { symbol,.. } => Some(symbol), _ => None,
+    }) else { return };
+    let native:Vec<_> = doc.native_objects.iter().filter(|o|o.owner==anicraft_doc::NativeOwner::Symbol(owner)).cloned().collect();
+    for mut obj in native {
+        obj.id=doc.alloc_id();
+        obj.owner=anicraft_doc::NativeOwner::Symbol(symbol);
+        Arc::make_mut(&mut doc.native_objects).push(obj);
+    }
 }
 
 impl Session {
@@ -520,7 +537,10 @@ pub fn opens(e: &Element) -> bool {
 
 /// The instance `id` on a layer at the playhead of the timeline being edited, and its layer.
 fn instance(s: &Session, id: ElementId) -> Option<(LayerId, Arc<Element>)> {
-    s.timeline().layers.iter().map(|l| l.id).find_map(|l| s.elements_on(l).into_iter().find(|e| e.id == id).map(|e| (l, e)))
+    s.timeline().layers.iter().map(|l| l.id).find_map(|l| {
+        let (_, elements) = anicraft_doc::evaluate_timeline_layer(&s.doc, s.timeline(), l, s.frame)?;
+        s.shown_on(l, elements.into_owned()).into_iter().find(|e| e.id == id).map(|e| (l, e))
+    })
 }
 
 pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -584,15 +604,24 @@ pub(crate) fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
         return Ok(editing_json(s));
     }
-    let ElementKind::Symbol { symbol, loop_mode, first_frame, .. } = el.kind else { return Err(EngineError::State("that is not a symbol instance, a group or a drawing object".into())) };
+    let ElementKind::Symbol { symbol, loop_mode, first_frame, ref playback, .. } = el.kind else { return Err(EngineError::State("that is not a symbol instance, a group or a drawing object".into())) };
     let sym = s.doc.symbol(symbol).ok_or_else(|| EngineError::State("that instance's symbol is missing from the Library".into()))?;
     if s.editing.iter().any(|l| l.symbol() == Some(symbol)) {
         return Err(EngineError::State("that symbol is open already".into()));
     }
-    // A graphic opens at the frame the instance shows; movie clips and buttons at their first.
+    // Graphics and MovieClips open at their displayed local frame; buttons at their first.
     let len = sym.timeline.frame_count();
     let start = s.timeline().layer(layer).and_then(|l| l.keyframe_at(s.frame)).map_or(s.frame, |k| k.start);
-    let frame = if sym.kind == SymbolKind::Graphic { loop_mode.local_frame(s.frame.saturating_sub(start), first_frame, len) } else { 0 };
+    let frame = match sym.kind {
+        SymbolKind::Graphic => loop_mode.local_frame(s.frame.saturating_sub(start), first_frame, len),
+        SymbolKind::MovieClip => {
+            let l = s.timeline().layer(layer).ok_or_else(|| EngineError::State("instance layer disappeared".into()))?;
+            let clock = l.display_clock(s.frame).unwrap_or(s.frame);
+            let elapsed = clock as f32 - anicraft_doc::instance_start(l, clock, id, symbol) as f32;
+            playback.sample(elapsed, len).map_or(0, |t| t.floor() as u32)
+        }
+        SymbolKind::Button => 0,
+    };
     s.enter_level(Opened::Symbol(symbol), Some((layer, id)), below.mul(&el.transform), frame);
     Ok(editing_json(s))
 }

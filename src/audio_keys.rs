@@ -512,7 +512,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         ui.horizontal(|ui| {
             ui.label(text(Type::Label, tr!("Frame")));
             let mut f = d.frame + 1;
-            if with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut f).range(src.from + 1..=src.to + 1).speed(0.2))).named(tr!("Frame shown on the stage")).changed() {
+            if with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut f).range(src.from + 1..=src.to + 1).speed(0.2))).named(tr!("Frame shown on the stage")).changed() {
                 d.frame = f.saturating_sub(1).clamp(src.from, src.to);
             }
             ui.add_space(8.0);
@@ -626,7 +626,7 @@ fn key_settings(ui: &mut egui::Ui, d: &mut Dialog, stereo: bool, symbol_frames: 
     ] {
         form_row(ui, FORM_LABEL_DIALOG, label, |ui| {
             let mut shown = *v + shift;
-            if with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut shown).range(lo..=hi).speed(speed).max_decimals(decimals).suffix(unit.clone()))).named(name).on_hover_text(tip).changed() {
+            if with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut shown).range(lo..=hi).speed(speed).max_decimals(decimals).suffix(unit.clone()))).named(name).on_hover_text(tip).changed() {
                 *v = shown - shift;
                 changed = true;
             }
@@ -659,7 +659,7 @@ fn key_settings(ui: &mut egui::Ui, d: &mut Dialog, stereo: bool, symbol_frames: 
         });
     }
     form_row(ui, FORM_LABEL_DIALOG, tr!("Key every"), |ui| {
-        let r = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut d.set.step).range(1..=MAX_STEP).speed(0.1).suffix(" f"))).named(tr!("Frames between keys"));
+        let r = with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut d.set.step).range(1..=MAX_STEP).speed(0.1).suffix(" f"))).named(tr!("Frames between keys"));
         changed |= r.on_hover_text(tr!("1 keys every frame that changes; 2 animates on twos, and so on")).changed();
     });
     form_row(ui, FORM_LABEL_DIALOG, tr!("Write"), |ui| {
@@ -688,7 +688,7 @@ fn lip_settings(ui: &mut egui::Ui, d: &mut Dialog, symbol: Option<&Symbol>, answ
         }
     });
     form_row(ui, FORM_LABEL_DIALOG, tr!("Hold each mouth"), |ui| {
-        let r = with_type(ui, Type::Data, |ui| ui.add(egui::DragValue::new(&mut d.set.hold).range(1..=MAX_HOLD).speed(0.1).suffix(" f"))).named(tr!("Fewest frames a mouth is held"));
+        let r = with_type(ui, Type::Data, |ui| ui.add(crate::numeric_drag::DragValue::new(&mut d.set.hold).range(1..=MAX_HOLD).speed(0.1).suffix(" f"))).named(tr!("Fewest frames a mouth is held"));
         changed |= r.on_hover_text(tr!("The fewest frames a mouth is held, so it doesn't flicker; lips together are kept however short")).changed();
     });
     // Each mouth's frame of the symbol: by its frame labels until one is changed.

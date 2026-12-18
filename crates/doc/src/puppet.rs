@@ -4,42 +4,136 @@ use crate::{ColorStyle, Document, Element, ElementId, ElementKind, Keyframe, Lay
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, sync::Arc};
 
+use crate::{NativeTarget as N, NativeChannel as C, native_attachments as att, native_attachment_controls as cv};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum AttachmentParam { From, To, Position, Scale, Phase, Offset, Color(u8), Weight, U, Tangent, Normal }
+
+impl AttachmentParam {
+    fn channel(self, target: N) -> Option<C> {
+        use AttachmentParam::*;
+        Some(match (target,self) {
+            (N::Paste{..}|N::Debris(_), From) => C::AttachmentStart,
+            (N::Paste{..}|N::Debris(_), To) => C::AttachmentEnd,
+            (N::Paste{..}, Scale) => C::PasteScale,
+            (N::Debris(_), Scale) => C::DebrisScale,
+            (N::Debris(_), Phase) => C::DebrisBlend,
+            (N::Debris(_), Offset) => C::DebrisOffset,
+            (N::Debris(_), Color(i)) => *[C::DebrisRed,C::DebrisGreen,C::DebrisBlue,C::DebrisAlpha].get(i as usize)?,
+            (N::Paste{..}, Color(i)) => *[C::Red,C::Green,C::Blue,C::Alpha].get(i as usize)?,
+            (N::PasteControl{..}|N::DebrisControl{..}, Weight) => C::AttachmentControlWeight,
+            (N::PasteControl{..}|N::DebrisControl{..}, U) => C::AttachmentControlU,
+            (N::PasteControl{..}|N::DebrisControl{..}, Tangent) => C::AttachmentControlTangent,
+            (N::PasteControl{..}|N::DebrisControl{..}, Normal) => C::AttachmentControlNormal,
+            _ => return None,
+        })
+    }
+}
+
+fn attachment_value(obj:&NativeNurbsObject, file:&craft_nurbs::CurveFile, time:f32, target:N, param:AttachmentParam) -> Option<f32> {
+    use AttachmentParam::*;
+    if target.attachment_parent().is_some() {
+        let channel = param.channel(target)?;
+        if !cv::valid_channel(file,target,channel) { return None; }
+        if param == Weight { return cv::style_value(file,target,channel).ok(); }
+        let i = cv::CHANNELS.iter().position(|c| *c == channel)?;
+        return Some(cv::sampled_offsets(obj,time,None,target)[i] as f32);
+    }
+    if matches!(param,From|To|Position) {
+        let (_, [a,b]) = att::attachment_domain(file,target).ok()?;
+        return Some((if param == From {a} else if param == To {b} else {(a+b)*0.5}) as f32);
+    }
+    match target {
+        N::Paste{curve,name_id} => {
+            let path = &file.curve(craft_nurbs::NodeId(curve))?.path;
+            let child = path.pastes().iter().find(|p|p.enabled && att::paste_id(&p.name)==name_id)?;
+            match param {
+                Scale => Some(child.scale as f32),
+                Color(i) => Some(*child.curve.controls().first()?.color.get(i as usize)? as f32),
+                _ => None,
+            }
+        }
+        N::Debris(id) => {
+            let b=file.debris.iter().find(|b|b.id.0==id && b.display!=craft_nurbs::DebrisDisplay::Mute)?;
+            match param {
+                Scale => Some(b.scale as f32), Offset => Some(b.offset as f32), Phase => Some(b.blend as f32),
+                Color(i) => obj.sampled_debris_colors.get(&id).copied().unwrap_or_else(||att::debris_color(file,b)).get(i as usize).copied(),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 pub const MAX_CONTROLS: usize = 4096;
 pub const MAX_VALUES: usize = 16384;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Target { Element { layer: LayerId, id: ElementId }, Native { id: u64 } }
+pub enum Target { Element { layer: LayerId, id: ElementId }, Native { id: u64 }, Bone { layer: LayerId, id: crate::armature::BoneId }, Joint { layer: LayerId, id: ElementId } }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Field {
+    RigAngle, JointX, JointY, JointRotation, JointColor(u8), JointConstraint, JointEffector, EffectorStrength, PushAlong, PushNormal, PushScale,
     Motion(Property), StrokeWidth, FillComponent(u8), StrokeComponent(u8),
     NativeStrokeWidth(u64), NativeCurveOpacity(u64), NativeMiter(u64),
+    Attachment { target: N, param: AttachmentParam },
     NativeControl { curve: u64, index: u32, component: u8 },
 }
 
 impl Field {
     pub fn label(self) -> String {
         match self {
+            Self::JointColor(i) => format!("Joint color {}",component_name(i)),
+            Self::JointConstraint => "Joint constraint".into(),
+            Self::JointEffector => "Effector".into(),
+            Self::EffectorStrength => "Effector strength".into(),
+            Self::RigAngle => "Angle".into(), Self::JointX => "X".into(), Self::JointY => "Y".into(), Self::JointRotation => "Rotation".into(), Self::PushAlong => "Pushup along".into(), Self::PushNormal => "Pushup normal".into(), Self::PushScale => "Pushup scale".into(),
             Self::Motion(p) => match p.filter() { Some(f) => format!("Filter {} · {}", f.slot + 1, p.label()), None => p.label().to_owned() },
             Self::StrokeWidth => "Stroke width".into(),
             Self::FillComponent(i) => format!("Fill {}", component_name(i)),
             Self::StrokeComponent(i) => format!("Stroke {}", component_name(i)),
             Self::NativeStrokeWidth(c) => format!("Curve {c} · Stroke width"),
             Self::NativeCurveOpacity(c) => format!("Curve {c} · Opacity"),
+            Self::Attachment{target,param} => {
+                let name=match target.attachment_parent().unwrap_or(target) {
+                    N::Paste{curve,name_id} => format!("Pasted {curve}/{name_id:x}"),
+                    N::Debris(id) => format!("Debris {id}"),
+                    _ => "Attachment".to_owned(),
+                };
+                let point=target.attachment_control_index().map(|i|format!(" · CV {}",i+1)).unwrap_or_default();
+                let label=match param {
+                    AttachmentParam::Color(i)=>component_name(i).to_owned(),
+                    AttachmentParam::Offset=>"Normal offset".to_owned(),
+                    AttachmentParam::U=>"Δ U / Length".to_owned(),
+                    AttachmentParam::Normal=>"Δ Normal".to_owned(),
+                    AttachmentParam::Tangent=>"Δ Tangent".to_owned(),
+                    other=>format!("{other:?}"),
+                };
+                format!("{name}{point} · {label}")
+            }
             Self::NativeMiter(c) => format!("Curve {c} · Miter limit"),
             Self::NativeControl {curve,index,component} => format!("Curve {curve} · CV {} · {}",index+1,["X","Y","Weight","R","G","B","A"].get(component as usize).copied().unwrap_or("?")),
         }
     }
     pub fn unit(self) -> &'static str {
-        match self { Self::Motion(p) => p.unit(), Self::StrokeWidth | Self::NativeStrokeWidth(_) => "px", _ => "" }
+        match self { Self::RigAngle | Self::JointRotation => "°", Self::JointX | Self::JointY | Self::PushAlong | Self::PushNormal => "px", Self::Motion(p) => p.unit(), Self::StrokeWidth | Self::NativeStrokeWidth(_) => "px", _ => "" }
     }
     pub fn range(self) -> std::ops::RangeInclusive<f32> {
         match self {
+            Self::RigAngle | Self::JointRotation | Self::JointX | Self::JointY | Self::PushAlong | Self::PushNormal => -1_000_000.0..=1_000_000.0,
+            Self::JointConstraint => 0.0..=2.0,
+            Self::JointEffector => -1.0..=16_777_216.0,
+            Self::JointColor(_) | Self::EffectorStrength => 0.0..=1.0,
+            Self::PushScale => 0.001..=1000.0,
             Self::Motion(p) => p.range(),
             Self::StrokeWidth | Self::NativeStrokeWidth(_) => 0.0..=100_000.0,
             Self::FillComponent(_) | Self::StrokeComponent(_) | Self::NativeCurveOpacity(_) => 0.0..=1.0,
+            Self::Attachment{param:AttachmentParam::Color(_),..} => 0.0..=1.0,
+            Self::Attachment{param:AttachmentParam::Weight,..} => 0.0001..=100_000.0,
+            Self::Attachment{..} => -1_000_000.0..=1_000_000.0,
             Self::NativeMiter(_) => 1.0..=1000.0,
             Self::NativeControl {component:0|1,..} => -1_000_000.0..=1_000_000.0,
             Self::NativeControl {component:2,..} => 0.0001..=100_000.0,
@@ -48,7 +142,9 @@ impl Field {
     }
     pub fn accepts(self, v: f32) -> bool {
         v.is_finite() && self.range().contains(&v) && match self {
-            Self::FillComponent(i) | Self::StrokeComponent(i) => i < 4,
+            Self::JointConstraint | Self::JointEffector => v.fract()==0.0,
+            Self::JointColor(i) | Self::FillComponent(i) | Self::StrokeComponent(i) => i < 4,
+            Self::Attachment{target,param} => param.channel(target).is_some() || (param == AttachmentParam::Position && matches!(target,N::Debris(_)|N::Paste{..})),
             Self::NativeControl {component,..} => component < 7,
             Self::Motion(p) if p.is_stepped() => v.fract() == 0.0,
             Self::Motion(Property::ScaleX | Property::ScaleY) => v.abs() >= 0.1,
@@ -82,6 +178,14 @@ pub(crate) fn visible_layer(tl: &Timeline, id: LayerId) -> bool {
     tl.layers.iter().position(|l| l.id == id).is_some_and(|i| {
         let l = &tl.layers[i];
         l.visible && !l.editor_only && !l.puppet_labels && !matches!(l.kind, LayerKind::Folder | LayerKind::Camera | LayerKind::Guide) && !tl.hidden_by_folder(i)
+    })
+}
+
+/// Controller layers are valid element targets but remain excluded from native artwork exposure.
+pub(crate) fn element_layer(tl: &Timeline, id: LayerId) -> bool {
+    tl.layers.iter().position(|l| l.id == id).is_some_and(|i| {
+        let l = &tl.layers[i];
+        l.visible && !l.puppet_labels && !matches!(l.kind, LayerKind::Folder | LayerKind::Camera) && !tl.hidden_by_folder(i)
     })
 }
 
@@ -122,16 +226,119 @@ fn native_value(obj: &NativeNurbsObject, file: &craft_nurbs::CurveFile, field: F
     })
 }
 
+/// Human-readable address, with a numeric layer fallback for ambiguous names.
+pub fn legacy_channel_address(sym: &Symbol, control: Control) -> String {
+    let prefix = match control.target {
+        Target::Bone { layer,id } => format!("#layer{}.#bone{}",layer.0,id.0),
+        Target::Joint { layer,id } => format!("#layer{}.#joint{}",layer.0,id.0),
+        Target::Native { id } => format!("#native{id}"),
+        Target::Element { layer, id } => {
+            let name = sym.timeline.layer(layer).map(|l| l.name.as_str()).unwrap_or("");
+            let normalize = |s: &str| s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect::<String>();
+            let unique = !name.is_empty() && !name.contains('.') && !name.starts_with('#') && sym.timeline.layers.iter().filter(|l| normalize(&l.name) == normalize(name)).count() == 1;
+            let layer_name = if unique { name.to_owned() } else { format!("#layer{}", layer.0) };
+            format!("{layer_name}.#{}", id.0)
+        }
+    };
+    format!("{prefix}.{}", control.field.label())
+}
+
+/// Names are presentation addresses; the serialized Control remains the stable identity.
+pub fn channel_address(doc: &Document, sym: &Symbol, frame: u32, control: Control) -> String {
+    channel_address_impl(doc,sym,frame,control,2)
+}
+/// Pre-R285 readable address, retained for existing layouts.
+pub fn previous_channel_address(doc:&Document,sym:&Symbol,frame:u32,control:Control)->String {
+    channel_address_impl(doc,sym,frame,control,0)
+}
+pub fn r285_channel_address(doc:&Document,sym:&Symbol,frame:u32,control:Control)->String {
+    channel_address_impl(doc,sym,frame,control,1)
+}
+fn channel_address_impl(doc:&Document,sym:&Symbol,frame:u32,control:Control,address_version:u8)->String {
+    let legacy = legacy_channel_address(sym, control);
+    // Escape delimiters without losing authored names or confusing them with numeric IDs.
+    let segment = |name: &str| name.replace('%', "%25").replace('.', "%2E").replace('#', "%23");
+    match control.target {
+        Target::Bone { layer,.. } | Target::Joint { layer,.. } => {
+            let Some(l)=sym.timeline.layer(layer) else {return legacy};
+            let Some(arm)=l.bone_data() else {return legacy};
+            let (name,fallback)=match control.target {
+                Target::Bone{id,..} => (arm.bone(id).map(|b|b.name.as_str()).unwrap_or(""),format!("#bone{}",id.0)),
+                Target::Joint{id,..} => (arm.joint_style(id).map(|j|j.name.as_str()).unwrap_or(""),format!("#joint{}",id.0)),
+                _=>unreachable!(),
+            };
+            format!("{}.{}.{}",segment(&l.name),if name.trim().is_empty(){fallback}else{segment(name)},control.field.label())
+        }
+        Target::Element { .. } => {
+            let Some(el) = source_element(doc, sym, frame, control.target) else { return legacy; };
+            if el.name.trim().is_empty() { return legacy; }
+            let layer = legacy.split('.').next().unwrap_or("");
+            format!("{layer}.{}.{}", segment(&el.name), control.field.label())
+        }
+        Target::Native { id } => {
+            let Some(obj) = doc.native_object(id) else { return legacy; };
+            let Ok(file) = obj.typed_curve_file_at(frame + 1) else { return legacy; };
+            let curve_id = match control.field {
+                Field::NativeStrokeWidth(c) | Field::NativeCurveOpacity(c) | Field::NativeMiter(c) | Field::NativeControl { curve: c, .. } => c,
+                _ => file.root.0,
+            };
+            let Some(curve) = file.curves.iter().find(|c| c.id.0 == curve_id) else { return legacy; };
+            let name = if curve.name.trim().is_empty() { format!("#{}", curve_id) } else { segment(&curve.name) };
+            let layer = match obj.owner {
+                NativeOwner::Layer(l) => sym.timeline.layer(l).map(|l| segment(&l.name)).unwrap_or_else(|| format!("#layer{}", l.0)),
+                _ => format!("#native{id}"),
+            };
+            let mut label = control.field.label();
+            if address_version != 0 {
+                if let Field::Attachment{target,..}=control.field {
+                    let attachment=match target.attachment_parent().unwrap_or(target) {
+                        N::Paste{curve,name_id}=>file.curve(craft_nurbs::NodeId(curve)).and_then(|base|att::paste_name(&base.path,name_id)).filter(|n|!n.trim().is_empty()).map(|n|format!("Pasted {}",segment(n))),
+                        N::Debris(id)=>file.debris.iter().find(|b|b.id.0==id&&!b.name.trim().is_empty()).map(|b|format!("Debris {}",segment(&b.name))),
+                        _=>None,
+                    };
+                    if let (Some(name),Some((_,tail)))=(attachment,label.split_once(" · ")) {label=format!("{name} · {tail}");}
+                }
+            }
+            if address_version == 2 {
+                if let Field::Attachment{target,..}=control.field {
+                    let (kind, attachment_name)=match target.attachment_parent().unwrap_or(target) {
+                        N::Paste{curve,name_id} => ("pasted", file.curve(craft_nurbs::NodeId(curve)).and_then(|base|att::paste_name(&base.path,name_id)).filter(|n|!n.trim().is_empty()).map(|n|segment(n)).unwrap_or_else(||format!("#{curve}/{name_id:x}"))),
+                        N::Debris(id) => ("debris",file.debris.iter().find(|b|b.id.0==id&&!b.name.trim().is_empty()).map(|b|segment(&b.name)).unwrap_or_else(||format!("#{id}"))),
+                        _ => return legacy,
+                    };
+                    let field_label=control.field.label();
+                    if let Some((_,tail))=field_label.split_once(" · ") {
+                        return format!("{layer}.{name}.{kind}.{attachment_name}.{}",tail.replace(" · ","."));
+                    }
+                }
+            }
+            let curve_prefix = format!("Curve {curve_id} · ");
+            format!("{layer}.{name}.{}", label.strip_prefix(&curve_prefix).unwrap_or(&label))
+        }
+    }
+}
+
 /// Source value as evaluated on this phase, and the target's name. Ignore missing or hidden
 /// targets rather than accidentally binding a different element after a source edit.
 pub fn source_value(doc: &Document, sym: &Symbol, frame: u32, control: Control) -> Option<(String, f32)> {
-    let tl = &sym.timeline;
+    let posed = sym.timeline.posed_instance();
+    let tl = posed.as_ref();
     match control.target {
+        Target::Bone { layer,.. } | Target::Joint { layer,.. } => {
+            let l=tl.layer(layer)?; let arm=l.bone_data()?;
+            if !l.is_layer_rig() {return None;}
+            let pose=crate::armature::pose_at(l,l.displayed_frame(frame)?).unwrap_or_default();
+            let address=channel_address(doc,sym,frame,control);
+            let name=address.rsplit_once('.').map_or(address.as_str(),|(prefix,_)|prefix).to_owned();
+            Some((name,rig_value(arm,&pose,control,l.color)?))
+        }
         Target::Element { layer, id: _ } => {
             let el = source_element(doc,sym,frame,control.target)?;
             let l = tl.layer(layer)?;
             let id = el.id;
-            let name = if el.name.trim().is_empty() { format!("{} / #{}", l.name,id.0) } else { format!("{} / {} #{}",l.name,el.name,id.0) };
+            let name = if el.name.trim().is_empty() { format!("{} / #{}", l.name,id.0) }
+                else if matches!(&el.kind,ElementKind::Symbol{..}) {el.name.clone()}
+                else { format!("{} / {}",l.name,el.name) };
             Some((name, element_value(&el,control.field)?))
         }
         Target::Native { id } => {
@@ -145,9 +352,23 @@ pub fn source_value(doc: &Document, sym: &Symbol, frame: u32, control: Control) 
                 }
                 _ => return None,
             }
+            let layer_name=match obj.owner {
+                NativeOwner::Layer(id)=>tl.layer(id).map(|l|l.name.clone()).unwrap_or_else(||format!("#layer{}",id.0)),
+                NativeOwner::Symbol(_)=>sym.name.clone(),
+            };
+            let display_name=|file:&craft_nurbs::CurveFile|{
+                let name=file.curves.iter().find(|c|c.id==file.root).map(|c|c.name.as_str()).unwrap_or("");
+                if name.trim().is_empty(){format!("{layer_name} / #native{id}")}else{format!("{layer_name} / {name}")}
+            };
+            if let Field::Attachment{target,param}=control.field {
+                let time=frame as f32+1.0;
+                let (sampled,file)=if param==AttachmentParam::Weight {obj.sampled(time,None)} else {obj.sampled_attachment_base(time,None)}.ok()?;
+                if !sampled.visible {return None;}
+                return Some((display_name(&file),attachment_value(&sampled,&file,time,target,param)?));
+            }
             let (sampled,file) = obj.sampled(frame as f32 + 1.0,None).ok()?;
             if !sampled.visible { return None; }
-            Some((obj.name_at(frame+1).to_owned(),native_value(&sampled,&file,control.field)?))
+            Some((display_name(&file),native_value(&sampled,&file,control.field)?))
         }
     }.filter(|(_,v)| v.is_finite())
 }
@@ -155,18 +376,22 @@ pub fn source_value(doc: &Document, sym: &Symbol, frame: u32, control: Control) 
 /// Sample a direct child without mutating its definition.
 pub fn source_element(doc:&Document,sym:&Symbol,frame:u32,target:Target)->Option<Arc<Element>> {
     let Target::Element {layer,id}=target else{return None};
-    let tl=&sym.timeline;
-    if !visible_layer(tl,layer){return None;}
-    let l=tl.layer(layer)?;
-    let walk=l.parent.and_then(|p|tl.layer(p)).filter(|l|l.kind==LayerKind::Guide).and_then(|l|crate::guide_walk(l,frame));
-    let (_,elements)=crate::evaluate_shown(l,frame,walk.as_ref(),doc.stage.fps)?;
-    doc.bound_elements(elements,frame).iter().find(|e|e.id==id).cloned()
+    let posed=sym.timeline.posed_instance();
+    let tl=posed.as_ref();
+    if !element_layer(tl,layer){return None;}
+    let (_,elements)=crate::evaluate_timeline_layer(doc,tl,layer,frame)?;
+    elements.iter().find(|e|e.id==id).cloned()
 }
 pub fn child_movieclip(doc:&Document,sym:&Symbol,frame:u32,target:Target)->Option<Arc<Element>> {
     let el=source_element(doc,sym,frame,target)?;
     let ElementKind::Symbol {symbol,..}=&el.kind else{return None};
     (doc.symbol(*symbol)?.kind==SymbolKind::MovieClip).then_some(el)
 }
+/// Placement of a child layer with the current instance's exposed lead-object values.
+pub fn child_layer_space(doc: &Document, sym: &Symbol, timing: &MovieClipTiming, frame: u32, layer: LayerId) -> anicraft_geom::Affine {
+    sym.timeline.posed_instance().rig_space_scoped(layer, frame, doc.stage.fps, Scope::new(sym, timing, frame))
+}
+
 pub fn evaluated_child(doc:&Document,sym:&Symbol,timing:&MovieClipTiming,frame:u32,target:Target)->Option<Arc<Element>> {
     let mut el=child_movieclip(doc,sym,frame,target)?;
     let Target::Element {layer,..}=target else{return None};
@@ -203,7 +428,7 @@ impl PuppetTrack {
     }
 }
 fn blend_value(field:Field,a:f32,b:f32,t:f32)->f32{
-    if matches!(field,Field::Motion(p) if p.is_stepped()){return a;}
+    if matches!(field,Field::JointConstraint|Field::JointEffector) || matches!(field,Field::Motion(p) if p.is_stepped()){return a;}
     let v=(a+(b-a)*t).clamp(*field.range().start(),*field.range().end());
     if field.accepts(v){v}else if t<0.5{a}else{b}
 }
@@ -218,12 +443,18 @@ pub fn sample_tracks(el:&mut Element,tracks:&[PuppetTrack],frame:f32){
 }
 fn classic_progress(field:Field,pr:crate::eval::Progress)->f32 {
     match field {
+        Field::Attachment{param:AttachmentParam::Color(_),..}=>pr.color,
+        Field::Attachment{param:AttachmentParam::Scale,..}=>pr.scale,
+        Field::Attachment{param:AttachmentParam::Position|AttachmentParam::From|AttachmentParam::To|AttachmentParam::Offset|AttachmentParam::U|AttachmentParam::Normal|AttachmentParam::Tangent,..}=>pr.position,
+        Field::JointX|Field::JointY|Field::PushAlong|Field::PushNormal=>pr.position,
+        Field::RigAngle|Field::JointRotation=>pr.rotation,
+        Field::PushScale=>pr.scale,
         Field::Motion(Property::X|Property::Y)=>pr.position,
         Field::Motion(Property::ScaleX|Property::ScaleY)=>pr.scale,
         Field::Motion(Property::Rotation|Property::Skew)=>pr.rotation,
         Field::Motion(p) if p.is_filter()=>pr.filters,
         Field::Motion(p) if p.style().is_some()=>pr.color,
-        Field::FillComponent(_)|Field::StrokeComponent(_)|Field::NativeCurveOpacity(_)|Field::NativeControl{component:3..=6,..}=>pr.color,
+        Field::JointColor(_)|Field::FillComponent(_)|Field::StrokeComponent(_)|Field::NativeCurveOpacity(_)|Field::NativeControl{component:3..=6,..}=>pr.color,
         _=>pr.main,
     }
 }
@@ -261,19 +492,152 @@ fn classic_values_resolved(a:&MovieClipTiming,b:&MovieClipTiming,pr:crate::eval:
     values
 }
 
+fn joint_point(arm:&crate::armature::Armature,pose:&crate::armature::Pose,id:ElementId)->Option<anicraft_geom::Vec2>{
+    crate::armature::bones_at(arm,&[],pose).iter().find_map(|at|{let b=arm.bone(at.id)?;if b.parent==id{Some(at.head)}else if b.child==id{Some(at.tail)}else{None}})
+}
+fn push_driver(arm:&crate::armature::Armature,id:ElementId)->Option<crate::armature::BoneId>{
+    arm.bones.iter().find(|b|b.parent==id).or_else(||arm.bone_into(id)).map(|b|b.id)
+}
+fn rig_value(arm:&crate::armature::Armature,pose:&crate::armature::Pose,c:Control,color:Rgba)->Option<f32>{
+    match c.target {
+        Target::Bone{id,..} if c.field==Field::RigAngle => Some(arm.bone(id)?.allow(pose.angle(id)).to_degrees()),
+        Target::Joint{id,..} if arm.contains(id) => Some(match c.field {
+            Field::JointColor(i)=>component(arm.joint_color(id).unwrap_or(color),i)?,
+            Field::JointConstraint=>if arm.joint_pinned(id){1.0}else if arm.joint_stickiness(id).is_some(){2.0}else{0.0},
+            Field::JointEffector=>if arm.joint_effector(id).is_some(){-1.0}else{0.0},
+            Field::EffectorStrength=>arm.joint_effector(id).map_or(1.0,|e|e.strength),
+            Field::JointX=>joint_point(arm,pose,id)?.x, Field::JointY=>joint_point(arm,pose,id)?.y,
+            Field::JointRotation=>pose.joint_rotation(arm,id).to_degrees(),
+            Field::PushAlong=>pose.pushup(push_driver(arm,id)?).0, Field::PushNormal=>pose.pushup(push_driver(arm,id)?).1, Field::PushScale=>pose.pushup(push_driver(arm,id)?).2,
+            _=>return None,
+        }), _=>None,
+    }
+}
+
+/// Positive values identify named host instances. Keep integer IDs exact on float tracks.
+pub fn effector_choices(doc:&Document,tl:&Timeline,frame:u32,parent:ElementId)->Vec<(ElementId,String)>{
+    let mut result=Vec::new();
+    for layer in &tl.layers{
+        let shown=crate::evaluate_layer_elements(layer,frame).or_else(||{
+            let last=layer.end_frame().checked_sub(1)?;
+            (frame>last).then(||crate::evaluate_layer_elements(layer,last)).flatten()
+        });
+        if let Some((_,els))=shown{
+            for el in els.iter(){
+                let ElementKind::Symbol{symbol,..}=&el.kind else{continue};
+                if el.id!=parent && (1..=16_777_216).contains(&el.id.0) && !el.name.trim().is_empty()
+                    && doc.symbol(*symbol).is_some_and(|s|s.kind==SymbolKind::MovieClip){
+                    result.push((el.id,format!("{} / {}",layer.name,el.name)));
+                }
+            }
+        }
+    }
+    result
+}
+
 /// Borrowed phase-local evaluation context. It is replaced, not inherited, at nested MovieClips.
 #[derive(Clone, Copy)]
-pub(crate) struct Scope<'a> { key: &'a Keyframe, values: &'a [Override] }
+pub(crate) struct Scope<'a> { key: &'a Keyframe, values: &'a [Override], pub(crate) external: &'a [(ElementId,anicraft_geom::Affine)] }
 impl<'a> Scope<'a> {
     pub(crate) fn new(sym: &'a Symbol, timing: &'a MovieClipTiming, frame: u32) -> Option<Self> {
         if timing.puppet_phase != Some(frame) || timing.puppet_values.is_empty() || !ready(sym) { return None; }
-        Some(Self { key: phase(&sym.timeline,frame)?, values: &timing.puppet_values })
+        Some(Self { key: phase(&sym.timeline,frame)?, values: &timing.puppet_values, external:&[] })
     }
     fn values(self, target: Target) -> impl Iterator<Item=(Field,f32)> + 'a {
         self.key.puppet_controls.iter().filter(move |c| c.target == target).filter_map(move |c| {
             let v = self.values.iter().rev().find(|v| v.phase == self.key.label && v.control == *c)?.value;
             c.field.accepts(v).then_some((c.field,v))
         })
+    }
+    pub(crate) fn with_external(self,external:&'a [(ElementId,anicraft_geom::Affine)])->Self{
+        Self{external,..self}
+    }
+    pub(crate) fn drivers(self) -> impl Iterator<Item=(LayerId,ElementId,ElementId)> + 'a {
+        self.key.puppet_controls.iter().filter_map(move |c| {
+            let Target::Joint{layer,id}=c.target else{return None};
+            if c.field!=Field::JointEffector{return None;}
+            let (_,v)=self.values(c.target).find(|(f,_)|*f==Field::JointEffector)?;
+            (v>=0.0).then_some((layer,id,ElementId(v as u64)))
+        })
+    }
+    pub(crate) fn driver_axes(self,clip:ElementId)->(bool,bool,bool){
+        let mut axes=(false,false,false);
+        for c in &self.key.puppet_controls{
+            if !matches!(c.target,Target::Element{id,..} if id==clip){continue;}
+            match c.field{
+                Field::Motion(Property::X)=>axes.0=true,
+                Field::Motion(Property::Y)=>axes.1=true,
+                Field::Motion(Property::Rotation)=>axes.2=true,
+                _=>{}
+            }
+        }
+        if axes==(false,false,false){(true,true,true)}else{axes}
+    }
+    pub(crate) fn hidden(self,tl:&Timeline,clip:ElementId)->bool {
+        self.drivers().any(|(layer,joint,_)|tl.layer(layer).and_then(Layer::bone_data)
+            .and_then(|arm|arm.joint_effector(joint)).is_some_and(|e|e.clip==clip))
+    }
+    pub(crate) fn instance_arm(self,layer:&Layer,source:&crate::armature::Armature)->Option<crate::armature::Armature>{
+        if source.t_pose{return None;}
+        let mut copy=None;
+        for id in source.members(){
+            let target=Target::Joint{layer:layer.id,id};
+            let mut driver=source.joint_effector(id);
+            let mut strength=driver.map_or(1.0,|e|e.strength);
+            let mut changed=false;
+            for (field,v) in self.values(target){
+                match field {
+                    Field::JointColor(i)=>{
+                        let arm=copy.get_or_insert_with(||source.clone());
+                        set_component(arm.joint_style_mut(id).color.get_or_insert(layer.color),i,v);
+                    }
+                    Field::JointConstraint=>{
+                        let arm=copy.get_or_insert_with(||source.clone());
+                        arm.set_joint_pin(id,v==1.0);
+                        arm.set_joint_sticky(id,(v==2.0).then(||source.joint_stickiness(id).unwrap_or(0.9)));
+                    }
+                    Field::EffectorStrength=>{strength=v;changed=true;}
+                    Field::JointEffector if v>=0.0=>{
+                        changed=true;
+                        if v==0.0 {driver=None;}
+                        else if driver.is_none(){
+                            driver=Some(crate::armature::JointEffector{joint:id,clip:ElementId(v as u64),strength,rotation_offset:Some(0.0),editor_only:false});
+                        }
+                    }
+                    _=>{}
+                }
+            }
+            if changed {
+                let arm=copy.get_or_insert_with(||source.clone());
+                if let Some(mut e)=driver{
+                    e.strength=strength;
+                    if let Some(old)=arm.joint_effectors.iter_mut().find(|x|x.joint==id){*old=e;}else{arm.joint_effectors.push(e);}
+                }else{arm.joint_effectors.retain(|e|e.joint!=id);}
+            }
+        }
+        copy
+    }
+    pub(crate) fn apply_rig(self,layer:LayerId,arm:&crate::armature::Armature,pose:&mut crate::armature::Pose){
+        if arm.t_pose || !arm.is_layer_rig() || !self.key.puppet_controls.iter().any(|c|matches!(c.target,Target::Bone{layer:l,..}|Target::Joint{layer:l,..} if l==layer)){return;}
+        for b in &arm.bones {for (f,v) in self.values(Target::Bone{layer,id:b.id}) {if f==Field::RigAngle {pose.set(b.id,b.allow(v.to_radians()));}}}
+        for id in arm.members(){
+            for (f,v) in self.values(Target::Joint{layer,id}) {
+                match f {
+                    Field::JointRotation=>{pose.set_joint_rotation(arm,id,v.to_radians());},
+                    Field::PushAlong|Field::PushNormal|Field::PushScale=>if let Some(b)=push_driver(arm,id){let (mut a,mut n,mut s)=pose.pushup(b);match f{Field::PushAlong=>a=v,Field::PushNormal=>n=v,_=>s=v};pose.set_pushup(b,a,n,s);},
+                    _=>{},
+                }
+            }
+        }
+        for id in arm.members(){
+            let values:Vec<_>=self.values(Target::Joint{layer,id}).filter(|(f,_)|matches!(f,Field::JointX|Field::JointY)).collect();
+            if values.is_empty(){continue;}
+            let Some(mut point)=joint_point(arm,pose,id) else {continue};let current=point;
+            for (f,v) in values{match f{Field::JointX=>point.x=v,Field::JointY=>point.y=v,_=>{}}}
+            if point==current || arm.joint_pinned(id){continue;}
+            if let Some(b)=arm.bone_into(id){if let Some(solved)=crate::armature::solve_effector_target(arm,&[],pose,b.id,b.tail,point,28,true){*pose=solved.pose;}}
+            else {for b in arm.bones.iter().filter(|b|b.parent==id){pose.set_slide(b.id,b.allow_slide(pose.slide(b.id)+point-current));}}
+        }
     }
     pub(crate) fn apply_elements(self, layer: LayerId, els: &mut [Arc<Element>]) {
         for slot in els {
@@ -301,10 +665,50 @@ impl<'a> Scope<'a> {
                     },
                 }
             }
-            if transform { let m = props.transform(); let m=if position {m} else {el.about_pivot(m)}; if m.is_finite() { el.transform = m; } }
+            if transform { let m = props.transform(); let m=if position {m} else {el.about_pivot(m)}; if m.is_finite() { el.transform = m; el.record_rotation(props.get(Property::Rotation)); } }
             if !styles.is_empty() { if el.color.style() != ColorStyle::None && !styles.contains(&el.color.style()) { styles.push(el.color.style()); } el.color = props.color_effect(&styles); }
             if let Some(a) = alpha { el.color = el.color.with_alpha(a); }
         }
+    }
+    pub(crate) fn sample_native(self, obj:&NativeNurbsObject, time:f32, instance:Option<u64>) -> Result<(NativeNurbsObject,craft_nurbs::CurveFile),String> {
+        use AttachmentParam::*;
+        let fields:Vec<_> = self.values(Target::Native{id:obj.id}).filter_map(|(field,v)| {
+            if let Field::Attachment{target,param}=field { Some((target,param,v)) } else { None }
+        }).collect();
+        let (mut shown,mut file) = if fields.is_empty() {
+            obj.sampled(time,instance)?
+        } else {
+            let (_,nominal)=obj.sampled_attachment_base(time,instance)?;
+            let mut local=obj.clone();
+            let mut set=|target:N,channel:C,value:f32| {
+                let key=crate::PropertyKey{frame:1,value,ease:crate::Easing::Linear};
+                let track=crate::NativeTrack{target,channel,keys:vec![key]};
+                if track.validate(&nominal).is_err() { return; }
+                if let Some(overrides)=instance.and_then(|id|local.instance_overrides.get_mut(&id)) {
+                    overrides.retain(|t|t.target!=target || t.channel!=channel);
+                }
+                if let Some(t)=local.tracks.iter_mut().find(|t|t.target==target && t.channel==channel) { *t=track; }
+                else {local.tracks.push(track);}
+            };
+            for &(target,param,value) in &fields {
+                if let Some(channel)=param.channel(target) { set(target,channel,value); }
+            }
+            for &(target,param,value) in &fields {
+                if param!=Position { continue; }
+                let Ok((base,mut range))=att::attachment_domain(&nominal,target) else {continue};
+                let Some(curve)=nominal.curve(base) else {continue};
+                for &(other,field,v) in &fields {
+                    if other==target && matches!(field,From|To) {range[usize::from(field==To)]=f64::from(v);}
+                }
+                if let Ok([a,b])=att::move_domain(range,value.into(),curve.path.is_periodic()) {
+                    set(target,C::AttachmentStart,a as f32);
+                    set(target,C::AttachmentEnd,b as f32);
+                }
+            }
+            local.sampled(time,instance).or_else(|_|obj.sampled(time,instance))?
+        };
+        self.apply_native(&mut shown,&mut file);
+        Ok((shown,file))
     }
     pub(crate) fn apply_native(self, obj: &mut NativeNurbsObject, file: &mut craft_nurbs::CurveFile) {
         let values: Vec<_> = self.values(Target::Native { id:obj.id }).filter(|(f,_)| native_value(obj,file,*f).is_some()).collect();

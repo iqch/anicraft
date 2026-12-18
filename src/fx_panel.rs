@@ -6,7 +6,7 @@ use crate::app::App;
 use crate::gpu_fx::{self, FxPackage, ParamKind, Parameter};
 use crate::theme::{text, Type};
 use anicraft_engine::doc::{LayerFx, MAX_LAYER_FX, COMPOSECRAFT_CONTEXT_PARAM, validate_composecraft_context};
-use egui::{self, DragValue};
+use egui;
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, VecDeque};
 use web_time::Instant;
@@ -192,7 +192,7 @@ fn parameter(ui: &mut egui::Ui, entry: &mut LayerFx, descriptor: &Parameter, bit
         match descriptor.kind {
             ParamKind::Float => {
                 let mut n = item.as_f64().unwrap_or_else(|| descriptor.default.as_f64().unwrap_or(0.0));
-                let drag = DragValue::new(&mut n).speed(if descriptor.name == "amount" { 0.005 } else { 0.05 });
+                let drag = crate::numeric_drag::DragValue::new(&mut n).speed(if descriptor.name == "amount" { 0.005 } else { 0.05 });
                 let drag = match descriptor.name.as_str() {
                     "amount" => drag.range(0.0..=1.0),
                     "width" => drag.range(0.0..=100000.0),

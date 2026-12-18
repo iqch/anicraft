@@ -44,7 +44,10 @@ pub fn remembered(doc: &Document, last: Last) -> Option<FolderId> {
 
 /// Opens the dialog for the selection, with the next free "Symbol n" in the remembered folder.
 pub fn open(app: &mut App) {
-    if app.s.selection.is_empty() {
+    if app.tool == crate::app::Tool::NativeNurbs && app.native_draft.points.len() >= 2 {
+        crate::native_tool::finish_draft(app);
+    }
+    if app.s.selection.is_empty() && crate::native_tool::selected_ids(app).is_empty() {
         // The engine says why ("select something to convert").
         app.request("modify.convert_to_symbol", json!({}));
         return;
@@ -154,7 +157,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
 fn accept(app: &mut App) {
     let Some(d) = app.convert.take() else { return };
     let name = d.name.trim();
-    let mut params = json!({"kind": kind_key(d.kind), "folder": d.folder.map(|f| f.0)});
+    let mut params = json!({"kind": kind_key(d.kind), "folder": d.folder.map(|f| f.0), "native":crate::native_tool::selected_ids(app)});
     if !name.is_empty() {
         params["name"] = json!(name);
     }

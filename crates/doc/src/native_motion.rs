@@ -14,7 +14,7 @@ const MAX_TRACK_KEYS: usize = 10_000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NativeChannel {
-    Opacity, X, Y, Visible,
+    Opacity, X, Y, Visible, Rotation,
     TransformA, TransformB, TransformC, TransformD,
     CurveOpacity, CurveVisible, Red, Green, Blue, Alpha,
     ControlX, ControlY, ControlWeight, ControlRed, ControlGreen, ControlBlue, ControlAlpha,
@@ -67,7 +67,7 @@ impl NativeTrack {
             return Err("native track keys must be strictly ordered and finite".into());
         }
         let valid_target = match self.target {
-            NativeTarget::Object => matches!(self.channel, NativeChannel::Opacity | NativeChannel::X | NativeChannel::Y | NativeChannel::Visible | NativeChannel::TransformA | NativeChannel::TransformB | NativeChannel::TransformC | NativeChannel::TransformD),
+            NativeTarget::Object => matches!(self.channel, NativeChannel::Rotation | NativeChannel::Opacity | NativeChannel::X | NativeChannel::Y | NativeChannel::Visible | NativeChannel::TransformA | NativeChannel::TransformB | NativeChannel::TransformC | NativeChannel::TransformD),
             NativeTarget::Curve(id) => geometry.curve(NodeId(id)).is_some() && matches!(self.channel, NativeChannel::CurveOpacity | NativeChannel::CurveVisible | NativeChannel::Red | NativeChannel::Green | NativeChannel::Blue | NativeChannel::Alpha),
             NativeTarget::Control { curve, index } => geometry.curve(NodeId(curve)).is_some_and(|r| (index as usize) < r.path.controls().len()) && matches!(self.channel, NativeChannel::ControlX | NativeChannel::ControlY | NativeChannel::ControlWeight | NativeChannel::ControlRed | NativeChannel::ControlGreen | NativeChannel::ControlBlue | NativeChannel::ControlAlpha),
             NativeTarget::Debris(id) => geometry.debris.iter().any(|d| d.id.0 == id) && matches!(self.channel, NativeChannel::DebrisBlend | NativeChannel::DebrisScale | NativeChannel::DebrisOffset | NativeChannel::AttachmentStart | NativeChannel::AttachmentEnd | NativeChannel::DebrisRed | NativeChannel::DebrisGreen | NativeChannel::DebrisBlue | NativeChannel::DebrisAlpha),
@@ -78,6 +78,7 @@ impl NativeTrack {
         for key in &self.keys {
             let value = key.value;
             let allowed = match self.channel {
+                NativeChannel::Rotation => value.is_finite(),
                 NativeChannel::Opacity | NativeChannel::CurveOpacity | NativeChannel::Red | NativeChannel::Green | NativeChannel::Blue | NativeChannel::Alpha | NativeChannel::ControlRed | NativeChannel::ControlGreen | NativeChannel::ControlBlue | NativeChannel::ControlAlpha | NativeChannel::DebrisRed | NativeChannel::DebrisGreen | NativeChannel::DebrisBlue | NativeChannel::DebrisAlpha => (0.0..=1.0).contains(&value),
                 NativeChannel::Visible | NativeChannel::CurveVisible | NativeChannel::AttachmentControlCorner => value == 0.0 || value == 1.0,
                 NativeChannel::X | NativeChannel::Y | NativeChannel::ControlX | NativeChannel::ControlY | NativeChannel::DebrisOffset => value.abs() <= 1_000_000.0,
@@ -104,6 +105,9 @@ impl NativeTrack {
         if matches!(self.channel, NativeChannel::Visible | NativeChannel::CurveVisible | NativeChannel::AttachmentControlCorner) { return Some(left.value); }
         let width = (next.frame - left.frame).max(1) as f32;
         let t = left.ease.apply(((time - left.frame as f32) / width).clamp(0.0, 1.0));
+        if self.channel == NativeChannel::Rotation {
+            return Some(lerp32(left.value, next.value, f64::from(t)));
+        }
         Some(left.value + (next.value - left.value) * t)
     }
 }
@@ -238,6 +242,44 @@ fn lerp_pastes(left: &craft_nurbs::NurbsPath, right: &craft_nurbs::NurbsPath, t:
 }
 
 impl NativeNurbsObject {
+    /// Legacy keys have no turn count. Decode their endpoint orientations
+    /// only, never the orientation of an interpolated matrix.
+    fn linear_at(&self, time: f32, instance: Option<u64>) -> (anicraft_geom::Decomposed, f32) {
+        let overrides = instance.and_then(|id| self.instance_overrides.get(&id));
+        let find = |channel| overrides.into_iter().flatten().filter(|t| t.keys.first().is_some_and(|k| k.frame as f32 <= time))
+            .chain(self.tracks.iter()).find(|t| t.target == NativeTarget::Object && t.channel == channel);
+        let channels = [NativeChannel::TransformA, NativeChannel::TransformB, NativeChannel::TransformC, NativeChannel::TransformD].map(find);
+        let endpoint = |at: f32| {
+            let mut xf = self.transform;
+            for (i, track) in channels.iter().enumerate() {
+                if let Some(value) = track.and_then(|t| t.at(at)) { xf.m[i] = value; }
+            }
+            xf.decompose()
+        };
+        let mut d = self.transform.decompose();
+        let mut degrees = d.rotation.to_degrees();
+        if let Some(track) = channels.iter().flatten().next() {
+            let right = track.keys.partition_point(|k| k.frame as f32 <= time);
+            if let Some(left) = right.checked_sub(1).and_then(|i| track.keys.get(i)) {
+                d = endpoint(left.frame as f32);
+                degrees = d.rotation.to_degrees();
+                if let Some(next) = track.keys.get(right) {
+                    let t = left.ease.apply((time - left.frame as f32) / (next.frame - left.frame) as f32);
+                    let end = endpoint(next.frame as f32);
+                    degrees = lerp32(degrees, end.rotation.to_degrees(), f64::from(t));
+                    d.sx += (end.sx - d.sx) * t;
+                    d.sy += (end.sy - d.sy) * t;
+                    d.skew += (end.skew - d.skew) * t;
+                }
+            }
+        }
+        let rotation = find(NativeChannel::Rotation).and_then(|t| t.at(time)).unwrap_or(degrees);
+        d.rotation = (rotation % 360.0).to_radians();
+        (d, rotation)
+    }
+
+    pub fn rotation_at(&self, time: f32) -> f32 { self.linear_at(time, None).1 }
+
     pub fn validate_dynamic(&self, geometry: &CurveFile) -> Result<(), String> {
         if self.tracks.len() > MAX_TRACKS || self.anchors.len() > MAX_ANCHORS || self.instance_overrides.len() > 1024 {
             return Err("too many native tracks/anchors/instance overrides".into());
@@ -357,8 +399,13 @@ impl NativeNurbsObject {
         // Range endpoints are evaluated together: never create an invalid temporary
         // interval while applying one animated endpoint before the other.
         let mut attachment_values = Vec::<(NativeTarget, Vec<(NativeChannel, f32)>)>::new();
+        let mut linear_keys = false;
         for track in self.tracks.iter().chain(instance.and_then(|id| self.instance_overrides.get(&id)).into_iter().flatten()) {
             if track.target.attachment_parent().is_some() { continue; }
+            if track.target == NativeTarget::Object && matches!(track.channel, NativeChannel::Rotation | NativeChannel::TransformA | NativeChannel::TransformB | NativeChannel::TransformC | NativeChannel::TransformD) {
+                linear_keys = true;
+                continue;
+            }
             let Some(value) = track.at(time) else { continue };
             if matches!(track.target, NativeTarget::Debris(_) | NativeTarget::Paste { .. }) {
                 let index = match attachment_values.iter().position(|(target, _)| *target == track.target) {
@@ -376,10 +423,6 @@ impl NativeNurbsObject {
                     NativeChannel::Visible => object.visible = value >= 0.5,
                     NativeChannel::X => object.transform.m[4] = value,
                     NativeChannel::Y => object.transform.m[5] = value,
-                    NativeChannel::TransformA => object.transform.m[0] = value,
-                    NativeChannel::TransformB => object.transform.m[1] = value,
-                    NativeChannel::TransformC => object.transform.m[2] = value,
-                    NativeChannel::TransformD => object.transform.m[3] = value,
                     _ => return Err("invalid object native property".into()),
                 },
                 NativeTarget::Curve(id) => {
@@ -415,6 +458,12 @@ impl NativeNurbsObject {
                 }
                 NativeTarget::Debris(_) | NativeTarget::Paste { .. } | NativeTarget::PasteControl { .. } | NativeTarget::DebrisControl { .. } => return Err("unexpected attachment dispatch".into()),
             }
+        }
+        if linear_keys {
+            let mut d = self.linear_at(time, instance).0;
+            d.tx = object.transform.m[4];
+            d.ty = object.transform.m[5];
+            object.transform = d.compose();
         }
         // Evaluate all children of a base together. An intermediate move can
         // overlap a sibling's OLD domain even when their final domains are disjoint.
@@ -593,20 +642,110 @@ pub fn layer_curve_geodesic_sites_and_bindings_with_capture(curve: &craft_nurbs:
     layer_curve_sites_and_bindings_with_capture(curve, object, segments, captures, armature::SkinningMethod::Geodesic, armature::HARMONIC_DEFAULT_ITERATIONS, armature::HARMONIC_DEFAULT_OPEN_WIDTH)
 }
 
+type RigPoint = anicraft_geom::Vec2;
+type PreparedSites = (Vec<RigPoint>, Vec<RigPoint>);
+
+struct RigEntry<T> {
+    path: craft_nurbs::NurbsPath,
+    xf: craft_nurbs::geom::Affine,
+    transform: anicraft_geom::Affine,
+    sampling: crate::NativeSampling,
+    boundary: bool,
+    data: std::rc::Rc<T>,
+}
+
+type RigCache<T> = std::cell::RefCell<std::collections::VecDeque<RigEntry<T>>>;
+thread_local! {
+    static REFINED: RigCache<craft_nurbs::NurbsPath> = Default::default();
+    static SITES: RigCache<PreparedSites> = Default::default();
+}
+
+// Only cache geometry. Pose and capture changes still reach the weight solver.
+fn prepared<T: 'static>(
+    cache: &'static std::thread::LocalKey<RigCache<T>>,
+    curve: &craft_nurbs::model::Curve, object: &NativeNurbsObject, boundary: bool,
+    build: impl FnOnce() -> Result<T, String>,
+) -> Result<std::rc::Rc<T>, String> {
+    cache.with(|cell| {
+        let mut entries = cell.borrow_mut();
+        if let Some(i) = entries.iter().position(|e| e.boundary == boundary &&
+            e.transform == object.transform && e.xf == curve.xf &&
+            e.sampling == object.sampling && e.path == curve.path) {
+            let entry = entries.remove(i).expect("matched rig entry");
+            let data = entry.data.clone();
+            entries.push_front(entry);
+            return Ok(data);
+        }
+        let data = std::rc::Rc::new(build()?);
+        entries.truncate(11);
+        entries.push_front(RigEntry { path: curve.path.clone(), xf: curve.xf,
+            transform: object.transform, sampling: object.sampling, boundary, data: data.clone() });
+        Ok(data)
+    })
+}
+
+fn rig_boundary(curve: &craft_nurbs::model::Curve, object: &NativeNurbsObject) -> Result<Vec<RigPoint>, String> {
+    let params = curve.path.control_parameters();
+    let mut corners: Vec<_> = curve.path.corners().iter().map(|&i| params[i]).collect();
+    corners.sort_by(f64::total_cmp);
+    let metric = craft_nurbs::geom::Affine::new(object.transform.m.map(f64::from)) * curve.xf;
+    let samples = curve.path.sample_by_length_with_parameters(metric, object.sampling.options(), &corners)
+        .map_err(|e| format!("native rig boundary: {e}"))?;
+    let points: Vec<_> = samples.iter().map(|s| {
+        let p = curve.xf * s.point;
+        object.transform.apply(RigPoint::new(p.x as f32, p.y as f32))
+    }).collect();
+    if points.len() < 3 { return Ok(points); }
+    // Split independently at exact corner landmarks. Bound the work on
+    // adversarial zigzags by retaining all remaining samples at depth 24.
+    let mut keep = vec![false; points.len()];
+    let mut stack = Vec::new();
+    let mut start = 0;
+    keep[0] = true;
+    for (i, sample) in samples.iter().enumerate().skip(1) {
+        if i + 1 == points.len() || corners.binary_search_by(|u| u.total_cmp(&sample.u)).is_ok() {
+            keep[i] = true;
+            stack.push((start, i, 0));
+            start = i;
+        }
+    }
+    let tol = (object.sampling.max_deviation_px as f32 * 0.25).min(0.1);
+    while let Some((a, b, depth)) = stack.pop() {
+        if b <= a + 1 { continue; }
+        if depth >= 24 { keep[a..=b].fill(true); continue; }
+        let axis = points[b] - points[a];
+        let length2 = axis.dot(axis).max(f32::MIN_POSITIVE);
+        let mut worst = tol * tol;
+        let mut split = None;
+        for i in a + 1..b {
+            let v = points[i] - points[a];
+            let d = v - axis * (v.dot(axis) / length2).clamp(0.0, 1.0);
+            if d.dot(d) > worst { worst = d.dot(d); split = Some(i); }
+        }
+        if let Some(i) = split {
+            keep[i] = true;
+            stack.push((a, i, depth + 1));
+            stack.push((i, b, depth + 1));
+        }
+    }
+    let mut result: Vec<_> = points.iter().zip(keep).filter_map(|(&p, k)| k.then_some(p)).collect();
+    result.dedup_by(|a, b| a.distance(*b) < 1e-5);
+    if curve.path.is_periodic() && result.len() < 4 { return Ok(points); }
+    Ok(result)
+}
+
 /// A single authoritative binding implementation for evaluated NURBS and the
 /// asynchronous T-pose diagnostic, including the envelope of open curves.
 pub fn layer_curve_sites_and_bindings_with_capture(curve: &craft_nurbs::model::Curve, object: &NativeNurbsObject, segments: &[(armature::BoneId, anicraft_geom::Vec2, anicraft_geom::Vec2)], captures: &[crate::skin::Capture], method: armature::SkinningMethod, iterations: u16, open_width: f32) -> Result<(Vec<anicraft_geom::Vec2>, Vec<crate::skin::Binding>), String> {
-    let sites = owned_spline_attachments(curve, object)?;
-    if sites.is_empty() { return Ok((sites, Vec::new())); }
     let closed = curve.path.is_periodic();
-    let samples = curve.path.sample_by_length(curve.xf, object.sampling.options())
-        .map_err(|error| format!("native geodesic curve sampling failed: {error}"))?;
-    let stride = (samples.len() / 2_048).max(1);
-    let mut boundary: Vec<anicraft_geom::Vec2> = samples.iter().enumerate().filter(|(i, _)| i % stride == 0 || *i + 1 == samples.len()).map(|(_, sample)| {
-        let local = curve.xf * sample.point;
-        object.transform.apply(anicraft_geom::Vec2::new(local.x as f32, local.y as f32))
-    }).collect();
-    boundary.dedup_by(|a, b| a.distance(*b) < 1e-5);
+    let need_boundary = closed || method == armature::SkinningMethod::Harmonic;
+    let data = prepared(&SITES, curve, object, need_boundary, || {
+        let sites = owned_spline_attachments(curve, object)?;
+        let boundary = if need_boundary && !sites.is_empty() { rig_boundary(curve, object)? } else { Vec::new() };
+        Ok((sites, boundary))
+    })?;
+    let (sites, mut boundary) = data.as_ref().clone();
+    if sites.is_empty() { return Ok((sites, Vec::new())); }
     if !closed || boundary.len() < 3 {
         let bindings = if method == armature::SkinningMethod::Harmonic {
             crate::skin::open_curve_binding_domain(&boundary, open_width)
@@ -687,6 +826,13 @@ fn uniform_rig_parameters(samples: &[craft_nurbs::CurveSample], budget: usize) -
 /// curve, stable CV indices (used by property keys), Debris records and pasted
 /// subtrees are never changed. Call before geodesic weight evaluation.
 pub fn layer_curve_bind_geometry(curve: &craft_nurbs::model::Curve, object: &NativeNurbsObject) -> Result<craft_nurbs::model::Curve, String> {
+    let path = prepared(&REFINED, curve, object, false, || refine_for_rig(curve, object).map(|c| c.path))?;
+    let mut result = curve.clone();
+    result.path = path.as_ref().clone();
+    Ok(result)
+}
+
+fn refine_for_rig(curve: &craft_nurbs::model::Curve, object: &NativeNurbsObject) -> Result<craft_nurbs::model::Curve, String> {
     let source = &curve.path;
     let capacity = MAX_RIG_CONTROLS.saturating_sub(source.controls().len()).min(MAX_RIG_EXTRA_CONTROLS);
     if capacity < 4 { return Ok(curve.clone()); }
@@ -759,11 +905,11 @@ pub fn layer_root_bind_geometry(file: &CurveFile, object: &NativeNurbsObject) ->
 /// must retain their original CVs and must not receive independent bone weights.
 /// Debris instances are materialized after the deformed base has been evaluated.
 /// No per-object Bone binding or Shape proxy is stored.
-fn apply_layer_skeleton(file: &mut CurveFile, object: &NativeNurbsObject, document: &Document, timeline: &Timeline, frame: u32) -> Result<(), String> {
-    let crate::NativeOwner::Layer(layer_id) = object.owner else { return Ok(()) };
-    if timeline.layer(layer_id).is_none() { return Ok(()) }
-    let Some(bones) = timeline.bone_sublayer(layer_id) else { return Ok(()) };
-    let Some(arm) = bones.bone_data() else { return Ok(()) };
+pub(crate) fn apply_layer_skeleton(file: &mut CurveFile, object: &NativeNurbsObject, arm: &armature::Armature, pose: &armature::Pose) -> Result<(), String> {
+    apply_pin_skeleton(file,object,arm,pose,false)
+}
+
+pub(crate) fn apply_pin_skeleton(file: &mut CurveFile, object: &NativeNurbsObject, arm: &armature::Armature, pose: &armature::Pose, authored_indices: bool) -> Result<(), String> {
     // In T-pose the live editor must display authored NURBS immediately;
     // only the off-thread diagnostics recalculate rest-space bindings.
     if arm.t_pose { return Ok(()); }
@@ -772,22 +918,17 @@ fn apply_layer_skeleton(file: &mut CurveFile, object: &NativeNurbsObject, docume
     if segments.is_empty() { return Ok(()) }
     // Shape instances, Native NURBS and FX exports must all use the same
     // scene-evaluated pose, including keyed motion, springs and clip effectors.
-    let sampled = bones.displayed_frame(frame).unwrap_or(frame);
-    let base_pose = crate::spring::sprung_pose(bones, sampled, document.stage.fps)
-        .unwrap_or_else(|| armature::pose_at(bones, sampled).unwrap_or_default());
-    let pose = if arm.joint_effectors.is_empty() { base_pose }
-        else { crate::eval::scene_effectored_pose(document, timeline, arm, &base_pose, layer_id, frame) };
-    let placed = armature::place(arm, &[], &pose);
+    let placed = armature::place(arm, &[], pose);
     let matrices: std::collections::HashMap<armature::BoneId, anicraft_geom::Affine> = arm.bones.iter().filter(|b| b.layer_joint)
         .filter_map(|b| placed.get(&b.child).copied().map(|m| (b.id, m))).collect();
-    let circles = armature::pushup_circles(arm, &[], &pose);
-    let active_pushups = circles.iter().any(|b| b.pushup_enabled && (b.pushup_center != b.head || (b.pushup_radius - b.pushup_base).abs() > 1e-6));
+    let circles = armature::active_layer_pushups(arm, pose);
+    let active_pushups = !circles.is_empty();
     if matrices.values().all(|m| *m == anicraft_geom::Affine::IDENTITY) && !active_pushups { return Ok(()) }
     let inv_object = object.transform.inverse().ok_or("non-invertible native object in layer rig")?;
     // Only the root curve is the layer-rig target. Additional CurveRecords are
     // source geometry (e.g. hidden Debris phases), not separate skin members.
     let root = file.root;
-    let refined_root = layer_root_bind_geometry(file, object)?;
+    let refined_root = if authored_indices { file.curve(root).ok_or("missing root")?.clone() } else { layer_root_bind_geometry(file, object)? };
     for rec in file.curves.iter_mut().filter(|record| record.id == root) {
         // The evaluated CurveFile is transient: enhance only the root's skin
         // geometry before computing weights; authored CV indices are untouched.
@@ -795,11 +936,6 @@ fn apply_layer_skeleton(file: &mut CurveFile, object: &NativeNurbsObject, docume
         let inv_curve = rec.curve.xf.inverse();
         if !inv_curve.as_coeffs().iter().all(|v| v.is_finite()) { return Err("non-invertible native curve in layer rig".into()); }
         let (_, bindings) = layer_curve_sites_and_bindings_with_capture(&rec.curve, object, &segments, &captures, arm.skinning_method, arm.harmonic_iterations, arm.harmonic_open_width)?;
-        // Apply all positions to the bare rational base and reattach the exact
-        // saved pastes only after the final pose. A partial CV update must not
-        // revalidate/relocate nested pasted anchors hundreds of times.
-        let pasted = rec.curve.path.pastes().to_vec();
-        if !pasted.is_empty() { rec.curve.path = rec.curve.path.clone().with_pastes(Vec::new()).map_err(|e| e.to_string())?; }
         // Evaluate every original control in stage space, then refine the transient
         // contour as one object. A point-by-point edit would hide neighbourhood
         // information from the rest-relative Delta Mush pass.
@@ -807,7 +943,11 @@ fn apply_layer_skeleton(file: &mut CurveFile, object: &NativeNurbsObject, docume
             let control = rec.curve.xf * cp.position;
             object.transform.apply(anicraft_geom::Vec2::new(control.x as f32, control.y as f32))
         }).collect();
-        let bound: Vec<bool> = bindings.iter().map(|binding| !binding.bones.is_empty()).collect();
+        let mut bound: Vec<bool> = bindings.iter().map(|binding| !binding.bones.is_empty()).collect();
+        // Corners follow the rig and Pushup exactly, separating smoothing spans.
+        for &i in rec.curve.path.corners() {
+            if let Some(flag) = bound.get_mut(i) { *flag = false; }
+        }
         let posed: Vec<anicraft_geom::Vec2> = rest.iter().enumerate().map(|(index, &point)| {
             let mut offset = anicraft_geom::Vec2::ZERO;
             if let Some(binding) = bindings.get(index) {
@@ -819,26 +959,39 @@ fn apply_layer_skeleton(file: &mut CurveFile, object: &NativeNurbsObject, docume
             moved + armature::pushup_displacement(&circles, moved)
         }).collect();
         let smoothed = crate::skin::delta_mush_contour(&rest, &posed, &bound, rec.curve.path.is_periodic());
-        for (index, moved) in smoothed.into_iter().enumerate() {
-            if moved == rest[index] { continue; }
-            let mut cp = rec.curve.path.controls()[index].clone();
-            let moved_local = inv_object.apply(moved);
-            cp.position = inv_curve * Point::new(f64::from(moved_local.x), f64::from(moved_local.y));
-            rec.curve.path = rec.curve.path.set_control(index, cp).map_err(|e| e.to_string())?;
+        if smoothed != rest {
+            let positions: Vec<_> = smoothed.into_iter().enumerate().map(|(i, moved)| {
+                if moved == rest[i] { return rec.curve.path.controls()[i].position; }
+                let local = inv_object.apply(moved);
+                inv_curve * Point::new(f64::from(local.x), f64::from(local.y))
+            }).collect();
+            rec.curve.path = rec.curve.path.with_control_positions(&positions).map_err(|e| e.to_string())?;
         }
-        if !pasted.is_empty() { rec.curve.path = rec.curve.path.clone().with_pastes(pasted).map_err(|e| e.to_string())?; }
     }
     file.validate().map_err(|e| e.to_string())
 }
 
-/// Resolve only named main anchors against the existing armature pose; all other CVs are
-/// influenced geometrically by nearby anchor displacements, never directly bone-bound.
-/// Debris is resolved *after* deformation from the resulting transient base curves.
+/// Evaluate the modern host rig, or (only without a LayerRig) the old named
+/// anchor deformation. Debris is resolved after the transient base curve.
 pub(crate) fn apply_bone_anchors(file: &mut CurveFile, object: &NativeNurbsObject, document: &Document, timeline: &Timeline, frame: u32) -> Result<(), String> {
-    apply_layer_skeleton(file, object, document, timeline, frame)?;
+    if let crate::NativeOwner::Layer(host) = object.owner {
+        if let Some(bones) = timeline.bone_sublayer(host) {
+            if let Some(arm) = bones.bone_data() {
+                let pose = crate::eval::layer_rig_pose(document, timeline, bones, host, frame);
+                return apply_layer_skeleton(file, object, arm, &pose);
+            }
+        }
+    }
+    apply_legacy_bone_anchors(file, object, timeline, frame)
+}
+
+/// Legacy anchors are not membership data for a LayerRig. A modern host owns
+/// all of its artwork and exclusively uses the evaluated layer skeleton.
+pub(crate) fn apply_legacy_bone_anchors(file: &mut CurveFile, object: &NativeNurbsObject, timeline: &Timeline, frame: u32) -> Result<(), String> {
     if object.anchors.is_empty() { return Ok(()); }
     let mut shifts = BTreeMap::<u64, Vec<([f64; 2], [f64; 2], f64)>>::new();
     for layer in &timeline.layers {
+        if layer.is_layer_rig() { continue; }
         let Some(arm) = layer.bone_data() else { continue };
         if !object.anchors.iter().any(|a| arm.bone(a.bone).is_some()) { continue; }
         let Some((_, elements)) = crate::eval::evaluate_tweened(layer, frame, None) else { continue; };
@@ -975,7 +1128,7 @@ mod tests {
         let mut file = object.typed_curve_file().unwrap();
         let source = file.curves[0].curve.clone();
         file.curves.push(CurveRecord {id:NodeId(2),name:"source".into(),curve:source.clone()});
-        file.debris.push(DebrisBinding {id:NodeId(3),name:"debris".into(),base:file.root,phases:vec![DebrisPhase {key:0.0,source:NodeId(2),reference:source.path.clone(),bind_scale:1.0,bind_offset:0.0,bind_map:[0.0,1.0],anchors:[0.2,0.4].map(|u| DebrisAnchor{u,tangent:0.0,normal:5.0}).to_vec(),signature:0}],blend:0.0,scale:1.0,offset:0.0,map:[0.0,1.0],display:DebrisDisplay::Normal});
+        file.debris.push(DebrisBinding { cutout: false, id:NodeId(3),name:"debris".into(),base:file.root,phases:vec![DebrisPhase {key:0.0,source:NodeId(2),reference:source.path.clone(),bind_scale:1.0,bind_offset:0.0,bind_map:[0.0,1.0],anchors:[0.2,0.4].map(|u| DebrisAnchor{u,tangent:0.0,normal:5.0}).to_vec(),signature:0}],blend:0.0,scale:1.0,offset:0.0,map:[0.0,1.0],display:DebrisDisplay::Normal});
         object.curve_file = serde_json::to_value(&file).unwrap();
         let target=NativeTarget::Debris(3);
         object.tracks=vec![attachment_track(target,NativeChannel::AttachmentStart,0.2,0.5),attachment_track(target,NativeChannel::AttachmentEnd,0.4,0.8),attachment_track(target,NativeChannel::DebrisBlend,0.0,1.0),attachment_track(target,NativeChannel::DebrisScale,1.0,3.0),attachment_track(target,NativeChannel::DebrisOffset,0.0,10.0),attachment_track(target,NativeChannel::DebrisRed,0.0,1.0),attachment_track(target,NativeChannel::DebrisAlpha,1.0,0.0)];
@@ -1195,7 +1348,7 @@ mod tests {
             ControlPoint::new(Point::new(24.0, 30.0), 1.0),
         ]).expect("source path");
         file.curves.push(CurveRecord { id: NodeId(2), name: "hidden Debris source".into(), curve: source.clone() });
-        file.debris.push(DebrisBinding { id: NodeId(3), name: "materialized Debris".into(), base: file.root,
+        file.debris.push(DebrisBinding { cutout: false, id: NodeId(3), name: "materialized Debris".into(), base: file.root,
             phases: vec![DebrisPhase { key: 0.0, source: NodeId(2), reference: root.path.clone(),
                 bind_scale: 1.0, bind_offset: 0.0, bind_map: [0.0, 1.0], anchors: Vec::new(), signature: 0 }],
             blend: 0.0, scale: 1.0, offset: 0.0, map: [0.0, 1.0], display: DebrisDisplay::Normal });
@@ -1218,7 +1371,7 @@ mod tests {
             std::sync::Arc::new(crate::Layer::new(LayerId(19), "Artwork")),
             std::sync::Arc::new(rig),
         ] };
-        apply_layer_skeleton(&mut file, &object, &timeline, 0).expect("evaluated frame");
+        apply_bone_anchors(&mut file, &object, &Document::default(), &timeline, 0).expect("evaluated frame");
         assert!(file.curve(file.root).expect("deformed base").path.controls().len() > before_base.len(),
             "a posed long NURBS must acquire transient render/bind controls");
         assert!(file.curve(file.root).expect("deformed base").path.controls().iter()
@@ -1241,7 +1394,7 @@ mod tests {
         ]).expect("long root");
         let source = file.curve(file.root).expect("source").clone();
         let anchors = [0.0, 1.0].map(|u| craft_nurbs::nurbs::debris::DebrisAnchor { u, tangent: 0.0, normal: 0.0 }).to_vec();
-        file.debris.push(DebrisBinding { id: NodeId(3), name: "root-phase".into(), base: file.root,
+        file.debris.push(DebrisBinding { cutout: false, id: NodeId(3), name: "root-phase".into(), base: file.root,
             phases: vec![DebrisPhase { key: 0.0, source: file.root, reference: source.path.clone(),
                 bind_scale: 1.0, bind_offset: 0.0, bind_map: [0.0, 1.0], anchors, signature: 0 }],
             blend: 0.0, scale: 1.0, offset: 0.0, map: [0.0, 1.0], display: DebrisDisplay::Normal });
@@ -1257,7 +1410,7 @@ mod tests {
         let timeline = Timeline { layers: vec![
             std::sync::Arc::new(crate::Layer::new(LayerId(19), "Artwork")), std::sync::Arc::new(rig),
         ] };
-        apply_layer_skeleton(&mut file, &object, &timeline, 0).expect("deformed root with saved source anchors");
+        apply_bone_anchors(&mut file, &object, &Document::default(), &timeline, 0).expect("deformed root with saved source anchors");
         assert_eq!(file.curve(file.root).unwrap().path.controls().len(), source.path.controls().len());
         assert_eq!(file.debris[0].phases[0].anchors.len(), source.path.controls().len());
         file.validate().expect("Debris links survive layer rig");

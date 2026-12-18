@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 /// The newest envelope version this build reads (v1 inline paths; v2 shared path table; v3
 /// named scene timelines; v4 mixed armatures, ADR 0098; v5 authored native NURBS; v6 animated native bindings).
-pub const FORMAT_VERSION: u32 = 15;
+pub const FORMAT_VERSION: u32 = 18;
+pub const RELOCATED_EFFECTOR_VERSION: u32 = 16;
 pub const NATIVE_REGION_STYLE_VERSION: u32 = 15;
 pub const FRAME_PYTHON_VERSION: u32 = 14;
 pub const FRAME_SYMBOL_DESCRIPTION_VERSION: u32 = 13;
@@ -37,6 +38,9 @@ pub const MIXED_ARMATURES_VERSION: u32 = 4;
 /// that uses nothing new still opens in earlier builds, and one that does is refused by them
 /// with a message naming the version instead of opening with parts missing.
 pub fn version_for(doc: &Document) -> u32 {
+    if has_rotation_keys(doc) { return 18; }
+    if !doc.native_routing.clip_pins.is_empty() || !doc.native_routing.transient_debris.is_empty() { return 17; }
+    if has_relocated_effectors(doc) { return RELOCATED_EFFECTOR_VERSION; }
     if doc.native_objects.iter().any(|o| !o.region_styles.is_empty()) { return NATIVE_REGION_STYLE_VERSION; }
     if has_frame_python(doc) { return FRAME_PYTHON_VERSION; }
     if has_frame_symbol_descriptions(doc) { return FRAME_SYMBOL_DESCRIPTION_VERSION; }
@@ -49,6 +53,10 @@ pub fn version_for(doc: &Document) -> u32 {
     if doc.native_objects.iter().any(|o| !o.tracks.is_empty() || !o.anchors.is_empty() || !o.instance_overrides.is_empty() || o.representation != anicraft_doc::NativeRepresentation::ColoredNurbs || !o.components.is_empty() || !o.inactive_colored.is_empty()) { NATIVE_DYNAMIC_VERSION }
     else if !doc.native_objects.is_empty() { NATIVE_NURBS_VERSION }
     else if doc.has_mixed_armatures() { MIXED_ARMATURES_VERSION } else { BASE_VERSION }
+}
+
+fn has_relocated_effectors(doc: &Document) -> bool {
+    doc.timelines().any(|tl|tl.layers.iter().any(|l|l.bone_data().is_some_and(|arm|arm.joint_effectors.iter().any(|e|e.editor_only))))
 }
 
 fn has_frame_python(doc: &Document) -> bool {
@@ -65,6 +73,13 @@ fn has_puppet_animation(doc:&Document)->bool{
         tl.layers.iter().any(|l|l.keyframes.iter().any(|k|!k.puppet_selectable.is_empty()||k.motion.as_ref().is_some_and(|m|!m.puppet_tracks.is_empty())||k.elements.iter().any(|e|match &e.kind{anicraft_doc::ElementKind::Group{members}=>scan(members),_=>false})))
     }
     doc.timelines().any(scan)
+}
+
+fn has_rotation_keys(doc: &Document) -> bool {
+    doc.native_objects.iter().any(|o| o.tracks.iter().chain(o.instance_overrides.values().flatten())
+        .any(|t| t.channel == anicraft_doc::NativeChannel::Rotation))
+        || doc.timelines().any(|tl| tl.layers.iter().any(|l| l.keyframes.iter().any(|k|
+            k.elements.iter().any(|e| e.authored_rotation().is_some()))))
 }
 
 fn has_puppet_controls(doc: &Document) -> bool {
@@ -363,6 +378,15 @@ pub fn from_json(text: &str) -> Result<Document, EngineError> {
         return Err(EngineError::Format(format!("file version {} is newer than this AniCraft (supports {FORMAT_VERSION}): open it with the AniCraft that saved it, or a newer one", env.version)));
     }
     let mut doc = env.document.ok_or_else(|| EngineError::Format("the file has no document".into()))?;
+    if env.version < 18 && has_rotation_keys(&doc) {
+        return Err(EngineError::Format("Authored rotation values require .anicraft format version 18".into()));
+    }
+    if env.version<17 && (!doc.native_routing.clip_pins.is_empty() || !doc.native_routing.transient_debris.is_empty()){
+        return Err(EngineError::Format("NURBS pins and transient Debris require version 17".into()));
+    }
+    if env.version < RELOCATED_EFFECTOR_VERSION && has_relocated_effectors(&doc) {
+        return Err(EngineError::Format("relocated editor-only effectors require .anicraft format version 16".into()));
+    }
     if env.version < NATIVE_REGION_STYLE_VERSION && doc.native_objects.iter().any(|o| !o.region_styles.is_empty()) {
         return Err(EngineError::Format("native Region material keys require .anicraft format version 15".into()));
     }

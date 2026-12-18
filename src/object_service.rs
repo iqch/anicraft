@@ -122,6 +122,40 @@ fn ui_state(app: &App) -> Value {
 }
 
 
+// Resolve the selection against the authored exposure, not an interpolated render copy.
+fn ui_selection(app: &App) -> Value {
+    let Some(tab) = tabs::api_infos(app).into_iter().find(|t| t.active) else { return json!([]); };
+    if app.reference_scene.is_some() { return json!([]); }
+    let s = &app.s;
+    let timeline = s.timeline();
+    let tree = object_api::tree_with_keys(timeline, false);
+    fn node(tree: &Value, id: u64) -> Option<&Value> {
+        for row in tree.as_array()? {
+            if row["parameters"]["id"].as_u64() == Some(id) { return Some(row); }
+            if let Some(found) = node(&row["children"], id) { return Some(found); }
+        }
+        None
+    }
+    let mut rows = Vec::new();
+    for (layer_id, element_id) in s.selection.iter() {
+        let Some(layer) = timeline.layer(layer_id) else { continue; };
+        let Some(frame) = layer.displayed_frame(s.frame) else { continue; };
+        let Some(key) = layer.keyframe_at(frame) else { continue; };
+        let Some(element) = key.elements.iter().find(|e| e.id == element_id) else { continue; };
+        let local = s.editing.is_empty() && s.doc.scenes.get(s.scene)
+            .and_then(|scene| scene.timeline.layer(layer_id))
+            .and_then(|l| l.keyframe_at(frame))
+            .is_some_and(|k| k.start == key.start && k.elements.iter().any(|e| e.id == element_id));
+        let Some(layer_node) = node(&tree, layer_id.0) else { continue; };
+        let mut layer_node = layer_node.clone();
+        if !local { layer_node["keyframes"] = json!(layer.keyframes); }
+        rows.push(json!({"document":tab.id,"revision":s.revision,"scene":s.scene,
+            "live":local,"layer":layer_node,
+            "key":key,"element":element}));
+    }
+    json!(rows)
+}
+
 pub(crate) fn call(app: &mut App, operation: &str, p: &Value) -> ApiResult<Value> {
     if !p.is_object() { return Err(param("Expected an object")); }
         let v = match operation {
@@ -174,6 +208,7 @@ pub(crate) fn call(app: &mut App, operation: &str, p: &Value) -> ApiResult<Value
                 object_api::templates(folder.as_deref())
             },
             "ui" => ui_state(app),
+            "ui.selection" => ui_selection(app),
             _ => return Err(param(format!("Unknown object API operation: {operation}"))),
         };
     Ok(v)

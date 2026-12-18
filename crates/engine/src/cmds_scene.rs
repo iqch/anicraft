@@ -15,6 +15,7 @@ pub fn specs() -> Vec<CommandSpec> {
         c("scene.inherit_override", "Override Inherited Layer", "Modify/Scene", None, "{layer,visible?|fx?|motion_blur?|instance?,enabled?}: source remains read only", true, inherit_override),
         c("scene.insert_local_layer", "Position Local Layer in Extended Scene", "Modify/Scene", None, "{layer,before?: inherited layer id|null}", true, position_overlay),
         c("scene.duplicate", "Duplicate Scene", "Modify/Scene", None, "{scene?}", true, duplicate_scene),
+        c("scene.copy_to_movieclip", "Copy Scene to MovieClip", "Modify/Scene", None, "{scene?,name?}: create an independent editable Library symbol without replacing the scene", true, copy_to_movieclip),
         c("scene.rename", "Rename Scene", "Modify/Scene", None, "{name, scene?}", true, rename_scene),
         c("scene.set_duration", "Set Scene Duration", "Modify/Scene", None, "{frames: positive integer (1..100000) | 0 (automatic), scene?}: minimum movie length independent of layers' last authored frame", true, set_duration),
         c("scene.delete", "Delete Scene", "Modify/Scene", None, "{scene?}", true, delete_scene),
@@ -176,28 +177,20 @@ pub(crate) fn reid(s: &mut Session, tl: &Timeline) -> Timeline {
     use anicraft_doc::{BoneId, ElementKind};
     use std::collections::BTreeMap;
     let mut layer_ids = BTreeMap::new();
+    let mut element_ids = BTreeMap::new();
+    // Allocate once for the entire timeline, not independently for each row.
+    // A joint can reference artwork in a different row; its identity must be
+    // identical to the identity carried by that artwork in the copy.
     for layer in &tl.layers {
         layer_ids.insert(layer.id, LayerId(s.doc.alloc_id()));
-    }
-    let mut result = Vec::with_capacity(tl.layers.len());
-    for layer in &tl.layers {
-        let mut cloned = (**layer).clone();
-        cloned.id = layer_ids.get(&layer.id).copied().unwrap_or(layer.id);
-        cloned.parent = layer.parent.and_then(|p| layer_ids.get(&p).copied());
-        // A copied rig follows the copied parent, not the source layer. A link
-        // outside the copied block is document-local and cannot be carried safely.
-        cloned.rig_parent = layer.rig_parent.and_then(|p| layer_ids.get(&p).copied());
-        // One ID across a sequence of tweened keyframes must stay one ID in the copy.
-        let mut element_ids = BTreeMap::new();
         for key in &layer.keyframes {
             for element in &key.elements {
                 element_ids.entry(element.id).or_insert_with(|| ElementId(s.doc.alloc_id()));
             }
         }
-        let mut bone_ids = BTreeMap::<BoneId, BoneId>::new();
+    }
+    for layer in &tl.layers {
         if let Some(armature) = layer.bone_data() {
-            // Shape-rig joints have element-sized IDs that do not necessarily
-            // correspond to visible keyframe elements. They still need fresh IDs.
             for bone in &armature.bones {
                 element_ids.entry(bone.parent).or_insert_with(|| ElementId(s.doc.alloc_id()));
                 element_ids.entry(bone.child).or_insert_with(|| ElementId(s.doc.alloc_id()));
@@ -208,6 +201,16 @@ pub(crate) fn reid(s: &mut Session, tl: &Timeline) -> Timeline {
             for skin in &armature.skins {
                 element_ids.entry(skin.shape).or_insert_with(|| ElementId(s.doc.alloc_id()));
             }
+        }
+    }
+    let mut result = Vec::with_capacity(tl.layers.len());
+    for layer in &tl.layers {
+        let mut cloned = (**layer).clone();
+        cloned.id = layer_ids[&layer.id];
+        cloned.parent = layer.parent.and_then(|p| layer_ids.get(&p).copied());
+        cloned.rig_parent = layer.rig_parent.and_then(|p| layer_ids.get(&p).copied());
+        let mut bone_ids = BTreeMap::<BoneId, BoneId>::new();
+        if let Some(armature) = layer.bone_data() {
             let mut armature = armature.clone();
             for bone in &armature.bones {
                 bone_ids.insert(bone.id, BoneId(s.doc.alloc_id()));
@@ -299,6 +302,18 @@ pub(crate) fn copy_native_for_reid(s: &mut Session, before: &Timeline, after: &m
     let mut remap = std::collections::HashMap::new();
     for (new_id, mut object) in copies {
         let old_id = object.id;
+        // Legacy implicit stacking is based on creation IDs. New native IDs
+        // follow all new element IDs, so materialize the original slot first.
+        if object.stack_position.is_none() && object.placement == anicraft_doc::NativePlacement::AboveTimeline {
+            if let anicraft_doc::NativeOwner::Layer(old_layer) = object.owner {
+                if let Some(row) = before.layer(old_layer) {
+                    if let Some(key) = row.keyframes.iter().find(|key| !object.keyed || key.native_ids.contains(&old_id)) {
+                        object.stack_position = Some(key.elements.iter().filter(|el| !matches!(el.kind, anicraft_doc::ElementKind::Shape(_)) && el.id.0 < old_id).count() as u32);
+                    }
+                }
+            }
+        }
+        for anchor in &mut object.anchors { anchor.id = s.doc.alloc_id(); }
         object.id = s.doc.alloc_id();
         object.owner = anicraft_doc::NativeOwner::Layer(new_id);
         remap.insert(old_id, object.id);
@@ -327,11 +342,243 @@ fn duplicate_scene(s: &mut Session, p: &Value) -> Result<Value> {
     let Some(src) = s.doc.scenes.get(i).cloned() else { return Err(EngineError::State("no such scene".into())) };
     let mut timeline = reid(s, &src.timeline);
     copy_native_for_reid(s, &src.timeline, &mut timeline)?;
+    finish_movieclip_links(s, &src.timeline, &mut timeline)?;
     let name = unused_name(s, &format!("{} copy", src.name));
     s.doc.scenes.insert(i + 1, Arc::new(Scene { name, description: src.description.clone(), duration_frames: src.duration_frames, timeline, extension: None, resolved_timeline: None, inherited_source: None, guides: src.guides.clone() }));
     shift_source_indices(s, i + 1, true);
     open_scene(s, i + 1);
     Ok(scene_json(s))
+}
+
+/// Map document-owned references across the copied scene, including links that
+/// cross layer boundaries. Curve-file IDs and FX instance IDs are local to their
+/// respective owners and must not be renumbered.
+fn finish_movieclip_links(s: &mut Session, before: &Timeline, after: &mut Timeline) -> Result<()> {
+    use std::collections::HashMap;
+    use anicraft_doc::{BoneId, ElementKind, NativeOwner, puppet::Target};
+    #[derive(Default)]
+    struct Ids {
+        layers: HashMap<LayerId, LayerId>,
+        elements: HashMap<ElementId, ElementId>,
+        bones: HashMap<BoneId, BoneId>,
+        natives: HashMap<u64, u64>,
+    }
+    fn collect(a: &Timeline, b: &Timeline, ids: &mut Ids) {
+        for (old, new) in a.layers.iter().zip(&b.layers) {
+            ids.layers.insert(old.id, new.id);
+            if let (Some(a), Some(b)) = (old.bone_data(), new.bone_data()) {
+                for (a, b) in a.bones.iter().zip(&b.bones) {
+                    ids.bones.insert(a.id, b.id);
+                    ids.elements.insert(a.parent, b.parent);
+                    ids.elements.insert(a.child, b.child);
+                    if let (Some(a), Some(b)) = (a.shape,b.shape) { ids.elements.insert(a,b); }
+                }
+            }
+            for (a, b) in old.keyframes.iter().zip(&new.keyframes) {
+                for (a, b) in a.native_ids.iter().zip(&b.native_ids) { ids.natives.insert(*a, *b); }
+                for (a, b) in a.elements.iter().zip(&b.elements) {
+                    ids.elements.insert(a.id, b.id);
+                    if let (ElementKind::Group { members: a }, ElementKind::Group { members: b }) = (&a.kind, &b.kind) {
+                        collect(a, b, ids);
+                    }
+                }
+            }
+        }
+    }
+    let mut ids = Ids::default();
+    collect(before, after, &mut ids);
+    // Include legacy always-visible Native objects as well as keyed geometry.
+    for (old, new) in &ids.layers {
+        let a = s.doc.native_objects.iter().filter(|o| o.owner == NativeOwner::Layer(*old));
+        let b = s.doc.native_objects.iter().filter(|o| o.owner == NativeOwner::Layer(*new));
+        for (a, b) in a.zip(b) { ids.natives.insert(a.id, b.id); }
+    }
+    fn target(t: &mut Target, ids: &Ids) {
+        match t {
+            Target::Element { layer, id } => {
+                if let Some(new) = ids.layers.get(layer) { *layer = *new; }
+                if let Some(new) = ids.elements.get(id) { *id = *new; }
+            }
+            Target::Bone { layer,id } => {if let Some(new)=ids.layers.get(layer){*layer=*new;} if let Some(new)=ids.bones.get(id){*id=*new;}},
+            Target::Joint { layer,id } => {if let Some(new)=ids.layers.get(layer){*layer=*new;} if let Some(new)=ids.elements.get(id){*id=*new;}},
+            Target::Native { id } => if let Some(new) = ids.natives.get(id) { *id = *new; },
+        }
+    }
+    fn remap_effector(value:&mut f32,ids:&Ids){
+        if *value>0.0 {
+            *value=ids.elements.get(&ElementId(*value as u64)).filter(|id|id.0<=16_777_216).map_or(0.0,|id|id.0 as f32);
+        }
+    }
+    fn fix(s: &mut Session, a: &Timeline, b: &mut Timeline, ids: &Ids) {
+        for (old, new) in a.layers.iter().zip(&mut b.layers) {
+            let new = Arc::make_mut(new);
+            if let (Some(old), Some(new_arm)) = (old.bone_data(), new.bone_data()) {
+                let mut arm = new_arm.clone();
+                for bone in &mut arm.bones {
+                    if let Some(id) = bone.native { bone.native = ids.natives.get(&id).copied(); }
+                }
+                for item in &mut arm.sticky_joints {
+                    if let Some(id) = ids.elements.get(&item.joint) { item.joint = *id; }
+                }
+                for item in &mut arm.joint_styles {
+                    if let Some(id) = ids.elements.get(&item.joint) { item.joint = *id; }
+                }
+                arm.joint_effectors = old.joint_effectors.iter().filter_map(|e| {
+                    Some(anicraft_doc::armature::JointEffector { joint: *ids.elements.get(&e.joint)?, clip: *ids.elements.get(&e.clip)?, ..*e })
+                }).collect();
+                arm.angle_links = old.angle_links.iter().filter_map(|link| {
+                    let mut link = link.clone();
+                    link.joint = *ids.elements.get(&link.joint)?;
+                    link.first = *ids.bones.get(&link.first)?;
+                    link.second = *ids.bones.get(&link.second)?;
+                    link.id = s.doc.alloc_id();
+                    Some(link)
+                }).collect();
+                new.set_bone_data(arm);
+            }
+            for (a, b) in old.keyframes.iter().zip(&mut new.keyframes) {
+                let b = Arc::make_mut(b);
+                if let Some(motion)=&mut b.motion {
+                    for track in &mut motion.puppet_tracks {
+                        if track.control.field==anicraft_doc::puppet::Field::JointEffector {
+                            for key in &mut track.keys {remap_effector(&mut key.value,ids);}
+                        }
+                    }
+                }
+                for control in &mut b.puppet_controls { target(&mut control.target, ids); }
+                for item in &mut b.puppet_selectable { target(item, ids); }
+                for (a, b) in a.elements.iter().zip(&mut b.elements) {
+                    if let ElementKind::Symbol{playback,..}=&mut Arc::make_mut(b).kind {
+                        for item in &mut playback.puppet_values {
+                            if item.control.field==anicraft_doc::puppet::Field::JointEffector {remap_effector(&mut item.value,ids);}
+                        }
+                    }
+                    if let (ElementKind::Group { members: a }, ElementKind::Group { members: b }) = (&a.kind, &mut Arc::make_mut(b).kind) {
+                        fix(s, a, b, ids);
+                    }
+                }
+            }
+        }
+    }
+    fix(s, before, after, &ids);
+    // Check the actual remapped references instead of accepting a character
+    // whose bones exist but whose controller or Native geometry still points
+    // to the source scene. A failure rolls back the entire undoable command.
+    fn check(a: &Timeline, b: &Timeline, ids: &Ids) -> Result<()> {
+        for (old,new) in a.layers.iter().zip(&b.layers) {
+            if let (Some(old_arm), Some(new_arm)) = (old.bone_data(),new.bone_data()) {
+                if old_arm.bones.len()!=new_arm.bones.len()
+                    || old_arm.joint_effectors.len()!=new_arm.joint_effectors.len()
+                    || old_arm.angle_links.len()!=new_arm.angle_links.len()
+                    || old_arm.bones.iter().zip(&new_arm.bones).any(|(a,b)| a.id==b.id || a.parent==b.parent || a.child==b.child || a.native.is_some_and(|id|ids.natives.get(&id).copied()!=b.native))
+                { return Err(EngineError::State("The copied rig has unresolved bone, native or controller references".into())); }
+            }
+            for (ak,bk) in old.keyframes.iter().zip(&new.keyframes) {
+                for (ae,be) in ak.elements.iter().zip(&bk.elements) {
+                    if let (ElementKind::Group { members:a }, ElementKind::Group { members:b }) = (&ae.kind,&be.kind) { check(a,b,ids)?; }
+                }
+            }
+        }
+        Ok(())
+    }
+    check(before, after, &ids)?;
+    for (old,new) in &ids.natives {
+        if let Some(flags)=s.doc.native_routing.transient_debris.get(old).cloned(){
+            s.doc.native_routing.transient_debris.insert(*new,flags);
+        }
+    }
+    for (old,new) in &ids.elements {
+        if let Some(mut pin)=s.doc.native_routing.clip_pins.get(&old.0).cloned(){
+            for src in &mut pin.sources {
+                if let Some(id)=ids.natives.get(&src.native){src.native=*id;}
+            }
+            s.doc.native_routing.clip_pins.insert(new.0,pin);
+        }
+    }
+    let copied_native: std::collections::HashSet<_> = ids.natives.values().copied().collect();
+    for object in Arc::make_mut(&mut s.doc.native_objects) {
+        if copied_native.contains(&object.id) {
+            object.anchors.retain_mut(|anchor| {
+                if let Some(id) = ids.bones.get(&anchor.bone) { anchor.bone = *id; true } else { false }
+            });
+            object.instance_overrides = object.instance_overrides.iter().filter_map(|(id, tracks)| {
+                ids.elements.get(&ElementId(*id)).map(|new| (new.0, tracks.clone()))
+            }).collect();
+        } else if matches!(object.owner, NativeOwner::Symbol(_)) {
+            // The nested library asset stays shared, but its placed instances are new.
+            let overrides: Vec<_> = object.instance_overrides.iter().filter_map(|(id, tracks)| {
+                ids.elements.get(&ElementId(*id)).map(|new| (new.0, tracks.clone()))
+            }).collect();
+            object.instance_overrides.extend(overrides);
+        }
+    }
+    let bindings: Vec<_> = s.doc.data.bindings.iter().filter_map(|b| {
+        let mut b = b.clone();
+        b.element = *ids.elements.get(&b.element)?;
+        Some(b)
+    }).collect();
+    for binding in bindings {
+        if !Arc::make_mut(&mut s.doc.data).bind(binding) { return Err(EngineError::State("too many data bindings to copy scene".into())); }
+    }
+    let routes: Vec<_> = s.doc.native_routing.routes.iter().filter_map(|route| {
+        let mut route = route.clone();
+        route.destination_layer = *ids.layers.get(&route.destination_layer)?;
+        // A shared Library source remains shared; a source in this scene is copied.
+        route.source = ids.natives.get(&route.source).copied().unwrap_or(route.source);
+        if let Some(instance) = route.instance {
+            route.instance = Some(ids.elements.get(&ElementId(instance)).map_or(instance, |id| id.0));
+        }
+        Some(route)
+    }).collect();
+    if s.doc.native_routing.routes.len() + routes.len() > anicraft_doc::MAX_NATIVE_ROUTES {
+        return Err(EngineError::State("too many native FX routes to copy scene".into()));
+    }
+    for mut route in routes {
+        route.id = s.doc.alloc_id();
+        s.doc.native_routing.routes.push(route);
+    }
+    for (old, new) in ids.layers {
+        if let Some(mode) = s.doc.native_routing.owner_overrides.get(&old.0).copied() {
+            s.doc.native_routing.owner_overrides.insert(new.0, mode);
+        }
+    }
+    Ok(())
+}
+
+/// Copy the authored scene into a regular library symbol, leaving the scene and
+/// its view untouched. Nested library assets retain their normal shared identity.
+fn copy_to_movieclip(s: &mut Session, p: &Value) -> Result<Value> {
+    let i = target_scene(s, p)?;
+    let src = s.doc.scenes.get(i).cloned().ok_or_else(|| EngineError::State("no such scene".into()))?;
+    if src.extension.is_some() {
+        return Err(EngineError::State("Copying an extended scene to a MovieClip requires materializing inherited assets first".into()));
+    }
+    if src.timeline.layers.iter().any(|l| l.kind == anicraft_doc::LayerKind::Camera) {
+        return Err(EngineError::State("A scene camera cannot be copied into a regular MovieClip".into()));
+    }
+    let name = match opt_str(p, "name")? {
+        Some(n) => s.doc.check_name(None, &n.replace(':', "_"), None).map_err(|e| EngineError::Param(e.to_string()))?,
+        None => s.doc.unique_name(None, &src.name.replace(':', "_")),
+    };
+    let mut timeline = reid(s, &src.timeline);
+    copy_native_for_reid(s, &src.timeline, &mut timeline)?;
+    finish_movieclip_links(s, &src.timeline, &mut timeline)?;
+    // Symbols derive duration from their layers; a blank guide carries any
+    // additional scene duration without changing existing spans or Hold/Continue.
+    let frames = src.frame_count();
+    if timeline.layers.is_empty() || timeline.frame_count() < frames {
+        let mut layer = Layer::new(LayerId(s.doc.alloc_id()), "Scene duration");
+        layer.kind = anicraft_doc::LayerKind::Guide;
+        layer.keyframes = vec![Arc::new(anicraft_doc::Keyframe::new(0, frames))];
+        timeline.layers.push(Arc::new(layer));
+    }
+    let id = anicraft_doc::SymbolId(s.doc.alloc_id());
+    s.doc.library.push(Arc::new(anicraft_doc::Symbol {
+        id, name: name.clone(), description: src.description.clone(),
+        kind: anicraft_doc::SymbolKind::MovieClip, linkage: None,
+        scale_grid: None, scale_grid_kept: None, timeline, usd: None,
+    }));
+    Ok(json!({"symbol":id.0,"name":name,"scene":i,"frames":frames}))
 }
 
 fn rename_scene(s: &mut Session, p: &Value) -> Result<Value> {

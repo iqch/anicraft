@@ -136,8 +136,8 @@ fn exposure_curve(ui: &mut egui::Ui, blur: &mut MotionBlur) {
             ui.label(text(Type::Data, format!("{}", i + 1)));
             let lower = if i > 0 { phases[i - 1] + 0.001 } else { 0.0 };
             let upper = if i + 1 < n { phases[i + 1] - 0.001 } else { 1.0 };
-            ui.add_enabled(i > 0 && i + 1 < n, egui::DragValue::new(&mut point.phase).speed(0.01).range(lower.min(upper)..=upper.max(lower)).prefix("t "));
-            ui.add(egui::DragValue::new(&mut point.visibility).speed(0.01).range(0.0..=1.0).prefix("w "));
+            ui.add_enabled(i > 0 && i + 1 < n, crate::numeric_drag::DragValue::new(&mut point.phase).speed(0.01).range(lower.min(upper)..=upper.max(lower)).prefix("t "));
+            ui.add(crate::numeric_drag::DragValue::new(&mut point.visibility).speed(0.01).range(0.0..=1.0).prefix("w "));
             if i > 0 && i + 1 < n && ui.small_button(tr!("Remove")).clicked() { remove = Some(i); }
         });
     }
@@ -341,10 +341,10 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     }
                     if method == SkinningMethod::Harmonic {
                         form_row(ui, FORM_LABEL_DIALOG, tr!("Solver iterations"), |ui| {
-                            ui.add(egui::DragValue::new(&mut iterations).range(8..=256).speed(1.0)).named(tr!("Harmonic iterations"));
+                            ui.add(crate::numeric_drag::DragValue::new(&mut iterations).range(8..=256).speed(1.0)).named(tr!("Harmonic iterations"));
                         });
                         form_row(ui, FORM_LABEL_DIALOG, tr!("Open curve width"), |ui| {
-                            ui.add(egui::DragValue::new(&mut width).suffix(" px").range(1.0..=512.0).speed(0.5)).named(tr!("Open curve skinning width"));
+                            ui.add(crate::numeric_drag::DragValue::new(&mut width).suffix(" px").range(1.0..=512.0).speed(0.5)).named(tr!("Open curve skinning width"));
                         });
                         if iterations != u32::from(saved_iterations) || (width - saved_width).abs() > f32::EPSILON {
                             if app.run("bone.skinning", json!({"layer":d.layer.0,"iterations":iterations,"open_width":width})).is_some() {
@@ -394,7 +394,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                         let tip = tr!("How strongly the layer shows, in the movie and every export. Its artwork fades together, so overlapping parts don't show through each other; a folder fades the layers in it");
                         // A slider to drag and a field to type in, each with its own name.
                         ui.add(egui::Slider::new(&mut d.opacity, 0.0..=100.0).show_value(false)).on_hover_text(tip).set_name(tr!("Layer opacity"));
-                        ui.add(egui::DragValue::new(&mut d.opacity).range(0.0..=100.0).suffix(" %").speed(1.0).max_decimals(0)).on_hover_text(tip).set_name(tr!("Layer opacity (percent)"));
+                        ui.add(crate::numeric_drag::DragValue::new(&mut d.opacity).range(0.0..=100.0).suffix(" %").speed(1.0).max_decimals(0)).on_hover_text(tip).set_name(tr!("Layer opacity (percent)"));
                     });
                 }
                 if let Some((path, missing)) = &video {
@@ -434,10 +434,10 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     if d.motion_blur.enabled {
                         ui.indent("layer_motion_blur_controls", |ui| {
                             form_row(ui, FORM_LABEL_DIALOG, tr!("Shutter (frames)"), |ui| {
-                                ui.add(egui::DragValue::new(&mut d.motion_blur.shutter).speed(0.05).range(0.0..=8.0));
+                                ui.add(crate::numeric_drag::DragValue::new(&mut d.motion_blur.shutter).speed(0.05).range(0.0..=8.0));
                             });
                             form_row(ui, FORM_LABEL_DIALOG, tr!("Samples"), |ui| {
-                                ui.add(egui::DragValue::new(&mut d.motion_blur.samples).range(2..=32));
+                                ui.add(crate::numeric_drag::DragValue::new(&mut d.motion_blur.samples).range(2..=32));
                             });
                             form_row(ui, FORM_LABEL_DIALOG, tr!("Sampling"), |ui| {
                                 egui::ComboBox::from_id_salt("layer_motion_blur_sampling")
@@ -472,9 +472,9 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                             }
                             let max_subpixel = if d.motion_blur.sampling == SamplingMode::Grid { 4 } else { 15 };
                             form_row(ui, FORM_LABEL_DIALOG, tr!("Subpixel X / Y"), |ui| {
-                                ui.add(egui::DragValue::new(&mut d.motion_blur.subpixel_x).range(1..=max_subpixel));
+                                ui.add(crate::numeric_drag::DragValue::new(&mut d.motion_blur.subpixel_x).range(1..=max_subpixel));
                                 ui.label("×");
-                                ui.add(egui::DragValue::new(&mut d.motion_blur.subpixel_y).range(1..=max_subpixel));
+                                ui.add(crate::numeric_drag::DragValue::new(&mut d.motion_blur.subpixel_y).range(1..=max_subpixel));
                             });
                             ui.label(text(Type::Label, tr!("Shutter visibility spline")));
                             exposure_curve(ui, &mut d.motion_blur);

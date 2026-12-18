@@ -1390,7 +1390,7 @@ fn animated_clip_effector_follows_every_frame_even_past_original_reach() {
     bone.layer_joint = true;
     let rig = crate::armature::Armature {
         bones: vec![bone],
-        joint_effectors: vec![crate::armature::JointEffector { joint: ElementId(9914), clip: ElementId(9911), strength: 1.0, rotation_offset: None }],
+        joint_effectors: vec![crate::armature::JointEffector { joint: ElementId(9914), clip: ElementId(9911), strength: 1.0, rotation_offset: None, editor_only: false }],
         ..Default::default()
     };
     for frame in [0, 2, 5, 8, 10, 20] {
@@ -1424,8 +1424,8 @@ fn parent_effector_rotation_precedes_child_effector_position_solving() {
     let rig = crate::armature::Armature {
         bones: vec![a, b],
         joint_effectors: vec![
-            crate::armature::JointEffector { joint: ElementId(9924), clip: ElementId(9921), strength: 1.0, rotation_offset: Some(0.0) },
-            crate::armature::JointEffector { joint: ElementId(9927), clip: ElementId(9922), strength: 1.0, rotation_offset: None },
+            crate::armature::JointEffector { joint: ElementId(9924), clip: ElementId(9921), strength: 1.0, rotation_offset: Some(0.0), editor_only: false },
+            crate::armature::JointEffector { joint: ElementId(9927), clip: ElementId(9922), strength: 1.0, rotation_offset: None, editor_only: false },
         ],
         ..Default::default()
     };
@@ -1433,4 +1433,54 @@ fn parent_effector_rotation_precedes_child_effector_position_solving() {
     let tip = crate::armature::bones_at(&rig, &[], &pose).iter().find(|b| b.id == crate::armature::BoneId(9926)).unwrap().tail;
     assert!(tip.distance(Vec2::new(90.0, 90.0)) < 3.0, "rotating the root effector displaced the child from its controller: {tip:?}");
     assert!((pose.joint_rotation(&rig, ElementId(9924)) - std::f32::consts::FRAC_PI_2).abs() < 0.01);
+}
+
+
+#[test]
+fn puppet_controller_overrides_drive_ik_and_layer_parenting_per_instance() {
+    use crate::puppet::{Control, Field, Target, Scope, set_override};
+    let mut doc = Document::default();
+    let host = LayerId(9940);
+    let controller_layer = LayerId(9941);
+    let controller_id = ElementId(9942);
+    let follower_id = LayerId(9943);
+    let mut controllers = Layer::new(controller_layer, "Effectors");
+    controllers.editor_only = true;
+    controllers.keyframe_mut(0).unwrap().elements.push(effector_test_clip(controller_id, Vec2::new(60.0, 0.0), 0.0));
+    let mut follower = Layer::new(follower_id, "Follower");
+    follower.rig_parent = Some(controller_layer);
+    let target = Target::Element { layer: controller_layer, id: controller_id };
+    let x = Control { target, field: Field::Motion(crate::Property::X) };
+    let y = Control { target, field: Field::Motion(crate::Property::Y) };
+    let mut labels = Layer::new(LayerId(9944), "Phases");
+    labels.puppet_labels = true;
+    let key = labels.keyframe_mut(0).unwrap();
+    key.label = "BASE".into();
+    key.puppet_controls = vec![x,y];
+    let sym = Symbol { id: SymbolId(9945), name: "Character".into(), description: String::new(), kind: SymbolKind::MovieClip,
+        linkage: None, scale_grid: None, scale_grid_kept: None, usd: None,
+        timeline: Timeline { layers: vec![Arc::new(labels), Arc::new(controllers), Arc::new(Layer::new(host, "Artwork")), Arc::new(follower)] } };
+    let locator = Symbol { id: SymbolId(9900), name: "Locator".into(), description: String::new(), kind: SymbolKind::MovieClip,
+        linkage: None, scale_grid: None, scale_grid_kept: None, usd: None, timeline: Timeline::default() };
+    doc.library.push(Arc::new(locator));
+    doc.library.push(Arc::new(sym));
+    let sym = doc.symbol(SymbolId(9945)).unwrap();
+    assert_eq!(crate::puppet::source_value(&doc,sym,0,x).unwrap().1,60.0);
+    let mut bone = crate::armature::Bone::new(crate::armature::BoneId(9946), ElementId(9947), ElementId(9948), Vec2::ZERO, Vec2::new(60.0, 0.0), Affine::IDENTITY);
+    bone.layer_joint = true;
+    let rig = crate::armature::Armature { bones: vec![bone], joint_effectors: vec![crate::armature::JointEffector { joint: ElementId(9948), clip: controller_id, strength: 1.0, rotation_offset: None, editor_only: false }], ..Default::default() };
+    for pos in [Vec2::new(80.0, 20.0), Vec2::new(100.0, -30.0)] {
+        let mut timing = crate::MovieClipTiming { puppet_phase: Some(0), ..Default::default() };
+        set_override(&mut timing, "BASE", x, Some(pos.x));
+        set_override(&mut timing, "BASE", y, Some(pos.y));
+        let scope = Scope::new(sym, &timing, 0);
+        let pose = scene_effectored_pose_scoped(&doc, &sym.timeline, &rig, &crate::armature::Pose::default(), host, 0, scope);
+        let tip = crate::armature::bones_at(&rig, &[], &pose)[0].tail;
+        assert!(tip.distance(pos) < 0.75, "Puppet effector pose did not follow the instance");
+        let follower = crate::puppet::child_layer_space(&doc, sym, &timing, 0, follower_id);
+        assert!(follower.translation().distance(pos) < 0.001);
+    }
+    let tip = crate::armature::bones_at(&rig, &[], &scene_effectored_pose(&doc, &sym.timeline, &rig, &crate::armature::Pose::default(), host, 0))[0].tail;
+    assert!(tip.distance(Vec2::new(60.0,0.0)) < 0.75);
+    assert_eq!(crate::puppet::source_value(&doc,sym,0,x).unwrap().1,60.0);
 }

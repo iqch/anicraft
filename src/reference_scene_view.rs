@@ -292,7 +292,7 @@ fn scene_dropdown_impl(app: &mut App, ui: &mut egui::Ui, salt: &str, width: Opti
         }
         if app.reference_scene.is_none() {
             ui.separator();
-            for id in ["scene.new", "scene.duplicate", "scene.rename", "scene.delete", "scene.move_up", "scene.move_down"] {
+            for id in ["scene.new", "scene.duplicate", "scene.copy_to_movieclip", "scene.rename", "scene.delete", "scene.move_up", "scene.move_down"] {
                 crate::menus::cmd_item(app, ui, id);
             }
         }

@@ -381,6 +381,14 @@ class Object(_Properties):
 		return self._data['id']
 
 	@property
+	def puppet(self):
+		context = _json.loads(_puppet_context())
+		identity = context['identity']
+		if getattr(self, '_puppet_identity', None) != identity:
+			raise ReferenceError('Reacquire the single selected Puppet clip from anicraft.ui.selection')
+		return Puppet(context)
+
+	@property
 	def keyframe(self):
 		return self._keyframe
 
@@ -778,6 +786,31 @@ class UI:
 	def active_document(self):
 		return m.documents.active
 
+	@property
+	def selection(self):
+		"""Selected authored objects in selection order; empty tuple when none."""
+		out = []
+		bindings = {}
+		for row in _object_call('ui.selection'):
+			binding = None
+			if row['live']:
+				identity = (row['document'], row['revision'])
+				if identity not in bindings:
+					bindings[identity] = _Binding(*identity)
+				binding = bindings[identity]
+			layer = _layer(row['layer'], not row['live'], binding, row['scene'])
+			key = Keyframe(layer, row['key'])
+			item = row['element']
+			out.append(Object(key, {'id':item['id'], 'children':[]}, item))
+		if len(out) == 1:
+			try:
+				context = _json.loads(_puppet_context())
+				if context['identity']['id'] == out[0].id:
+					out[0]._puppet_identity = context['identity']
+			except RuntimeError:
+				pass
+		return tuple(out)
+
 	def activate_document(self, document):
 		if not isinstance(document, Document):
 			raise TypeError('Expected an anicraft.Document object')
@@ -853,6 +886,10 @@ class Puppet:
 	def controls(self):
 		return self._current()['controls']
 
+	@property
+	def channels(self):
+		return PuppetChannels(self)
+
 	def get_value(self, control):
 		for row in self.controls:
 			if row['control'] == control:
@@ -866,6 +903,77 @@ class Puppet:
 	def set_value(self, control, value):
 		self.set_values([{'control':control, 'value':value}])
 		return
+
+
+class PuppetChannel:
+	def __init__(self, puppet, row):
+		self._puppet = puppet
+		self._control = _copy.deepcopy(row['control'])
+		return
+
+	def _row(self):
+		for row in self._puppet.controls:
+			if row['control'] == self._control:
+				return row
+		raise ReferenceError('Puppet channel is no longer exposed')
+
+	@property
+	def id(self):
+		return _json.dumps(self._control, sort_keys=True, separators=(',', ':'))
+
+	@property
+	def address(self):
+		return self._row()['address']
+
+	@property
+	def name(self):
+		return self._row()['property']
+
+	@property
+	def target(self):
+		return self._row()['name']
+
+	@property
+	def type(self):
+		return 'number'
+
+	@property
+	def default(self):
+		return self._row()['default']
+
+	@property
+	def choices(self):
+		return dict(self._row().get('choices', ()))
+
+	@property
+	def animated(self):
+		return self._row()['animated']
+
+	@property
+	def value(self):
+		return self._row()['value']
+
+	@value.setter
+	def value(self, value):
+		self._puppet.set_value(self._control, value)
+		return
+
+
+class PuppetChannels(tuple):
+	def __new__(cls, puppet):
+		return super().__new__(cls, (PuppetChannel(puppet, row) for row in puppet.controls))
+
+	def __getitem__(self, key):
+		if not isinstance(key, str):
+			return super().__getitem__(key)
+		try:
+			control = _json.loads(key) if key.lstrip().startswith('{') else None
+		except ValueError:
+			control = None
+		matches = [c for c in self if control == c._control or key in (c.id, c.address, c._row().get("legacy_address"), c.name, c.target + ' / ' + c.name)]
+		if len(matches) != 1:
+			raise KeyError(key if not matches else 'Ambiguous Puppet channel: ' + key)
+		return matches[0]
 
 
 def _discard_puppet_module(module):
@@ -994,3 +1102,7 @@ m._validate_puppet_change = _validate_puppet_change
 Puppet.__module__ = 'anicraft'
 m.Puppet = Puppet
 m._call_puppet = _call_puppet
+
+for _type in (PuppetChannel, PuppetChannels):
+	_type.__module__ = "anicraft"
+	setattr(m, _type.__name__, _type)

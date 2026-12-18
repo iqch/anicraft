@@ -302,15 +302,15 @@ fn body(app: &mut App, ed: &mut EnvelopeEditor, ui: &mut egui::Ui, t: &Target) {
                 with_type(ui, Type::Data, |ui| {
                     if ed.frames {
                         let mut f = q.at * f64::from(fps);
-                        edit |= ui.add(egui::DragValue::new(&mut f).range(lo * f64::from(fps)..=hi * f64::from(fps)).speed(0.1).max_decimals(1).suffix(" f")).named(tr!("Point time")).changed();
+                        edit |= ui.add(crate::numeric_drag::DragValue::new(&mut f).range(lo * f64::from(fps)..=hi * f64::from(fps)).speed(0.1).max_decimals(1).suffix(" f")).named(tr!("Point time")).changed();
                         q.at = f / f64::from(fps);
                     } else {
-                        edit |= ui.add(egui::DragValue::new(&mut q.at).range(lo..=hi).speed(0.005).max_decimals(3).suffix(" s")).named(tr!("Point time")).changed();
+                        edit |= ui.add(crate::numeric_drag::DragValue::new(&mut q.at).range(lo..=hi).speed(0.005).max_decimals(3).suffix(" s")).named(tr!("Point time")).changed();
                     }
                     for (left, v) in [(true, &mut q.left), (false, &mut q.right)] {
                         ui.label(text(Type::Label, if left { tr!("Left") } else { tr!("Right") }));
                         let mut pct = f64::from(*v) * 100.0;
-                        if ui.add(egui::DragValue::new(&mut pct).range(0.0..=100.0).speed(0.5).max_decimals(0).suffix(" %")).named(if left { tr!("Left channel volume") } else { tr!("Right channel volume") }).changed() {
+                        if ui.add(crate::numeric_drag::DragValue::new(&mut pct).range(0.0..=100.0).speed(0.5).max_decimals(0).suffix(" %")).named(if left { tr!("Left channel volume") } else { tr!("Right channel volume") }).changed() {
                             *v = (pct / 100.0) as f32;
                             edit = true;
                         }
