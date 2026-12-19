@@ -240,7 +240,7 @@ pub fn save_window(app: &mut App, ctx: &egui::Context) {
         d.picture = Some(picture_png(doc).and_then(|png| texture(ctx, "save-preview", &png)));
     }
     let (mut submit, mut cancel) = (false, false);
-    crate::windows::new(ctx, tr!("Save as Template")).id(egui::Id::unique("save_template")).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, -60.0]).show(ctx, |ui| {
+    crate::windows::new(ctx, tr!("Save as Template")).modal().id(egui::Id::unique("save_template")).collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER, [0.0, -60.0]).show(ctx, |ui| {
         ui.set_min_width(420.0);
         if let Some(Some(tex)) = &d.picture {
             let s = tex.size_vec2();
@@ -285,7 +285,7 @@ pub fn save_window(app: &mut App, ctx: &egui::Context) {
             if ui.add_enabled(target.is_ok(), egui::Button::new(tr!("Save Template"))).clicked() {
                 submit = true;
             }
-            if ui.button(tr!("Cancel")).clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if ui.button(tr!("Cancel")).clicked() || crate::windows::cancelled(ui) {
                 cancel = true;
             }
         });

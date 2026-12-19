@@ -15,6 +15,11 @@ pub mod native_motion;
 pub mod native_attachment_controls;
 pub mod native_attachments;
 pub mod puppet;
+pub mod puppet_address;
+#[cfg(all(feature="puppet-python",not(target_arch="wasm32")))]
+pub mod puppet_auto;
+#[cfg(all(feature="puppet-python",not(target_arch="wasm32")))]
+pub mod puppet_trust;
 pub mod native_routing;
 pub mod native_pin;
 pub mod geometry_context;
@@ -2471,6 +2476,8 @@ pub const MAX_SCENES: usize = 1_000;
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(from = "DocumentFile")]
 pub struct Document {
+    #[serde(skip)]
+    pub puppet_session_id: u64,
     pub stage: Stage,
     pub scenes: Vec<Arc<Scene>>,
     pub library: Vec<Arc<Symbol>>,
@@ -2599,7 +2606,7 @@ impl From<DocumentFile> for Document {
         if let Some(tl) = f.timeline {
             scenes.insert(0, Arc::new(Scene { name: "Scene 1".into(), description: String::new(), duration_frames: 0, timeline: tl, extension: None, resolved_timeline: None, inherited_source: None, guides: Vec::new() }));
         }
-        Document { stage: f.stage, scenes, library: f.library, native_objects: f.native_objects, native_routing: f.native_routing, resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), resolved_scene_sources: Vec::new(), resolved_native_objects: Vec::new(), references: f.references, sequence: f.sequence, bitmaps: f.bitmaps, sounds: f.sounds, library_tree: f.library_tree, document_class: f.document_class, user_metadata: f.user_metadata, publish: f.publish, aids: f.aids, swatches: f.swatches, eases: f.eases, data: f.data, next_id: f.next_id }
+        Document { puppet_session_id: new_puppet_session_id(), stage: f.stage, scenes, library: f.library, native_objects: f.native_objects, native_routing: f.native_routing, resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), resolved_scene_sources: Vec::new(), resolved_native_objects: Vec::new(), references: f.references, sequence: f.sequence, bitmaps: f.bitmaps, sounds: f.sounds, library_tree: f.library_tree, document_class: f.document_class, user_metadata: f.user_metadata, publish: f.publish, aids: f.aids, swatches: f.swatches, eases: f.eases, data: f.data, next_id: f.next_id }
     }
 }
 
@@ -2633,14 +2640,19 @@ static NO_TIMELINE: Timeline = Timeline { layers: Vec::new() };
 impl PartialEq for Document {
     fn eq(&self, o: &Document) -> bool {
         // Every field is named, so a new one cannot be left out (as in `Shape::eq`).
-        let Document { stage, scenes, library, native_objects, native_routing, resolved_symbols: _, resolved_bitmaps: _, resolved_scene_sources: _, resolved_native_objects: _, references, sequence, user_metadata, bitmaps, sounds, library_tree, document_class, publish, swatches, aids, eases, data, next_id } = self;
+        let Document { puppet_session_id: _, stage, scenes, library, native_objects, native_routing, resolved_symbols: _, resolved_bitmaps: _, resolved_scene_sources: _, resolved_native_objects: _, references, sequence, user_metadata, bitmaps, sounds, library_tree, document_class, publish, swatches, aids, eases, data, next_id } = self;
         *stage == o.stage && arc_eq(native_objects, &o.native_objects) && *native_routing == o.native_routing && *references == o.references && *sequence == o.sequence && *user_metadata == o.user_metadata && *next_id == o.next_id && *document_class == o.document_class && arcs_eq(scenes, &o.scenes) && arcs_eq(library, &o.library) && arcs_eq(bitmaps, &o.bitmaps) && arcs_eq(sounds, &o.sounds) && arc_eq(library_tree, &o.library_tree) && arc_eq(publish, &o.publish) && arc_eq(aids, &o.aids) && arc_eq(swatches, &o.swatches) && arc_eq(eases, &o.eases) && arc_eq(data, &o.data)
     }
 }
 
+fn new_puppet_session_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Default for Document {
     fn default() -> Self {
-        let mut d = Document { stage: Stage::default(), scenes: vec![Arc::new(Scene::new("Scene 1"))], library: Vec::new(), native_objects: Arc::default(), native_routing: NativeRouting::default(), resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), resolved_scene_sources: Vec::new(), resolved_native_objects: Vec::new(), references: References::default(), sequence: Sequence::default(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Arc::default(), document_class: String::new(), user_metadata: serde_json::Value::Null, publish: Arc::default(), aids: Arc::default(), swatches: default_swatches(), eases: Arc::default(), data: Arc::default(), next_id: 1 };
+        let mut d = Document { puppet_session_id: new_puppet_session_id(), stage: Stage::default(), scenes: vec![Arc::new(Scene::new("Scene 1"))], library: Vec::new(), native_objects: Arc::default(), native_routing: NativeRouting::default(), resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), resolved_scene_sources: Vec::new(), resolved_native_objects: Vec::new(), references: References::default(), sequence: Sequence::default(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Arc::default(), document_class: String::new(), user_metadata: serde_json::Value::Null, publish: Arc::default(), aids: Arc::default(), swatches: default_swatches(), eases: Arc::default(), data: Arc::default(), next_id: 1 };
         let id = LayerId(d.alloc_id());
         d.timeline_mut(0).layers.push(Arc::new(Layer::new(id, "Layer 1")));
         d

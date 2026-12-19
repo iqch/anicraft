@@ -14,6 +14,9 @@ path = "src/main.rs"
 [lib]
 path = "src/lib.rs"
 
+[features]
+python = ["anicraft-doc/puppet-python"]
+
 [dependencies]
 anicraft-doc.workspace = true
 anicraft-engine.workspace = true

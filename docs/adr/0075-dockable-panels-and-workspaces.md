@@ -1,3 +1,5 @@
+AC-R301 — On Windows with Python, floating panels, Test Movie and dialogs use separate owned windows. They stay above AniCraft without global topmost. Modal dialogs block input to the owner and sibling tools until dismissal. Embedded hosts retain the in-editor fallback.
+
 # ADR 0075: Dockable panels and workspaces
 
 * Status: accepted (2026-11-12)

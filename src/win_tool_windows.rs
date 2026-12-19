@@ -49,7 +49,7 @@ pub(crate) fn with_root_frame<T>(frame: &eframe::Frame, draw: impl FnOnce() -> T
         if let Ok(handle) = frame.window_handle() {
             if let RawWindowHandle::Win32(handle) = handle.as_raw() {
                 let hwnd = handle.hwnd.get();
-                if ROOT.replace(hwnd) != hwnd && modal_active() { show_tools(hwnd, false); }
+                if ROOT.replace(hwnd) != hwnd && MODAL.get().picker_depth != 0 { show_tools(hwnd, false); }
             }
         }
         draw()
@@ -77,7 +77,7 @@ fn change_modal(change: impl FnOnce(&mut ModalState)) {
     let mut new = old;
     change(&mut new);
     MODAL.set(new);
-    if old.active() != new.active() { show_tools(root(), !new.active()); }
+    if (old.picker_depth == 0) != (new.picker_depth == 0) { show_tools(root(), new.picker_depth == 0); }
 }
 
 pub(crate) fn root_dialog(open: bool) {
@@ -86,7 +86,7 @@ pub(crate) fn root_dialog(open: bool) {
 
 pub(crate) fn newly_owned() {
     let state = MODAL.get();
-    if state.root_dialog && state.picker_depth == 0 { show_tools(root(), false); }
+    if state.picker_depth != 0 { show_tools(root(), false); }
 }
 
 pub(crate) struct PickerGuard;
@@ -139,5 +139,37 @@ mod tests {
             std::panic::resume_unwind(Box::new("test unwind"));
         });
         assert!(!modal_active());
+    }
+}
+
+type Entry = (String,String,bool);
+thread_local! {
+    static WINDOWS: std::cell::RefCell<Vec<Entry>> = const { std::cell::RefCell::new(Vec::new()) };
+    static APPLIED: std::cell::RefCell<(isize,Vec<Entry>)> = const { std::cell::RefCell::new((0,Vec::new())) };
+}
+
+// winit creates secondary HWNDs inside the immediate-viewport call. Use a unique
+// creation caption, never match another window by a localized user-visible name.
+pub(crate) fn register(id:egui::ViewportId,title:&str,modal:bool)->String {
+    use std::hash::{Hash,Hasher};
+    let mut h=std::collections::hash_map::DefaultHasher::new();
+    id.hash(&mut h);
+    let token=format!("AniCraft@{:x}-{:016x}",root(),h.finish());
+    WINDOWS.with_borrow_mut(|v|v.push((token.clone(),title.to_owned(),modal)));
+    token
+}
+
+pub(crate) fn finish(ctx:&egui::Context) {
+    let list=WINDOWS.with_borrow_mut(std::mem::take);
+    let owner=root();
+    if list.is_empty() && APPLIED.with_borrow(|old|old.1.is_empty() && old.0==0) {return;}
+    if owner==0 || APPLIED.with_borrow(|old|old.0==owner && old.1==list){return;}
+    let result=native(|m|m.getattr("sync_windows")?.call1((owner,list.clone()))?.extract::<bool>());
+    if result==Some(true) {
+        APPLIED.with_borrow_mut(|old|*old=(owner,list));
+        ctx.request_repaint();
+    } else {
+        APPLIED.with_borrow_mut(|old|*old=(0,list));
+        if result==Some(false){ctx.request_repaint_after(std::time::Duration::from_millis(100));}
     }
 }

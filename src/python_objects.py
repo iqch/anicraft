@@ -890,19 +890,102 @@ class Puppet:
 	def channels(self):
 		return PuppetChannels(self)
 
+	@property
+	def clips(self):
+		return PuppetClips(self)
+
 	def get_value(self, control):
 		for row in self.controls:
 			if row['control'] == control:
-				return row['value']
+				return _puppet_decode(row, row['value'])
 		raise KeyError(control)
 
 	def set_values(self, values):
-		_puppet_set_values(_json.dumps(self._identity), _json.dumps(list(values), allow_nan=False))
+		rows = self.controls
+		encoded = [dict(item, value=_puppet_encode(next((r for r in rows if r['control'] == item['control']), {}), item['value'])) for item in values]
+		_puppet_set_values(_json.dumps(self._identity), _json.dumps(encoded, allow_nan=False))
 		return
 
 	def set_value(self, control, value):
 		self.set_values([{'control':control, 'value':value}])
 		return
+
+
+class PuppetClip:
+	def __init__(self, puppet, row):
+		self._puppet = puppet
+		self._control = row['control']
+		return
+
+	def _current(self):
+		for row in self._puppet._current()['clips']:
+			if row['control'] == self._control:
+				return row
+		raise ReferenceError('Child MovieClip unavailable')
+
+	@property
+	def name(self):
+		return self._current()['name']
+
+	@property
+	def frame(self):
+		return self._current()['frame']
+
+	@frame.setter
+	def frame(self, value):
+		if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < self._current()['frames']:
+			raise ValueError('Child frame out of range')
+		self._puppet.set_value(self._control, int(value))
+		return
+
+	@property
+	def phase(self):
+		row = self._current()
+		return next((p['name'] for p in row['phases'] if p['frame'] == row['frame']), None)
+
+	@phase.setter
+	def phase(self, name):
+		matches = [p['frame'] for p in self._current()['phases'] if p['name'] == name]
+		if len(matches) != 1:
+			raise KeyError(name)
+		self.frame = matches[0]
+		return
+
+
+class PuppetClips(tuple):
+	def __new__(cls, puppet):
+		return super().__new__(cls, (PuppetClip(puppet, row) for row in puppet._current()['clips']))
+
+	def __getitem__(self, key):
+		if isinstance(key, str):
+			matches = [clip for clip in self if clip.name == key]
+			if len(matches) != 1:
+				raise KeyError(key)
+			return matches[0]
+		return super().__getitem__(key)
+
+
+def _puppet_decode(row, value):
+	if row.get('channel_type') == 'enum':
+		return dict(row.get('choices', ())).get(value)
+	if row.get('channel_type') == 'bool':
+		return bool(value)
+	return value
+
+
+def _puppet_encode(row, value):
+	if value is None:
+		return None
+	if row.get('channel_type') == 'enum':
+		for code, text in row.get('choices', ()):
+			if isinstance(value, str) and value == text:
+				return code
+		raise ValueError('Unknown enum value')
+	if row.get('channel_type') == 'bool':
+		if not isinstance(value, bool):
+			raise TypeError('Expected bool')
+		return int(value)
+	return value
 
 
 class PuppetChannel:
@@ -935,15 +1018,19 @@ class PuppetChannel:
 
 	@property
 	def type(self):
-		return 'number'
+		return self._row().get('channel_type', 'number')
 
 	@property
 	def default(self):
-		return self._row()['default']
+		return _puppet_decode(self._row(), self._row()['default'])
 
 	@property
 	def choices(self):
 		return dict(self._row().get('choices', ()))
+
+	@property
+	def values(self):
+		return tuple(text for _, text in self._row().get('choices', ())) if self.type == 'enum' else ()
 
 	@property
 	def animated(self):
@@ -951,11 +1038,41 @@ class PuppetChannel:
 
 	@property
 	def value(self):
-		return self._row()['value']
+		return _puppet_decode(self._row(), self._row()['value'])
 
 	@value.setter
 	def value(self, value):
 		self._puppet.set_value(self._control, value)
+		return
+
+
+class PuppetColorChannel:
+	def __init__(self, components):
+		self._components = tuple(components)
+		return
+
+	@property
+	def address(self):
+		return self._components[0].address.rsplit('.', 1)[0]
+
+	@property
+	def type(self):
+		return 'color'
+
+	@property
+	def default(self):
+		return tuple(c.default for c in self._components)
+
+	@property
+	def value(self):
+		return tuple(c.value for c in self._components)
+
+	@value.setter
+	def value(self, value):
+		values = [None] * 4 if value is None else list(value)
+		if len(values) != 4:
+			raise ValueError('Expected RGBA')
+		self._components[0]._puppet.set_values([{'control': c._control, 'value': v} for c, v in zip(self._components, values)])
 		return
 
 
@@ -971,6 +1088,10 @@ class PuppetChannels(tuple):
 		except ValueError:
 			control = None
 		matches = [c for c in self if control == c._control or key in (c.id, c.address, c._row().get("legacy_address"), c.name, c.target + ' / ' + c.name)]
+		if not matches and key.startswith("#"):
+			components = [c for c in self if c.type == "color_component" and c.address.rsplit(".", 1)[0] == key]
+			if len(components) == 4:
+				return PuppetColorChannel(components)
 		if len(matches) != 1:
 			raise KeyError(key if not matches else 'Ambiguous Puppet channel: ' + key)
 		return matches[0]
@@ -1063,6 +1184,8 @@ class PuppetParameter:
 
 	@property
 	def value(self):
+		if not self.controls:
+			return _copy.deepcopy(self._descriptor.get("value"))
 		values = [self._puppet.get_value(control) for control in self.controls]
 		return values[0] if len(values) == 1 else values
 
@@ -1103,6 +1226,6 @@ Puppet.__module__ = 'anicraft'
 m.Puppet = Puppet
 m._call_puppet = _call_puppet
 
-for _type in (PuppetChannel, PuppetChannels):
+for _type in (PuppetChannel, PuppetChannels, PuppetClip, PuppetClips):
 	_type.__module__ = "anicraft"
 	setattr(m, _type.__name__, _type)

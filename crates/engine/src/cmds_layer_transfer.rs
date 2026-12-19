@@ -31,9 +31,9 @@ fn normal_artwork(l: &Layer) -> bool {
     matches!(l.kind, LayerKind::Normal | LayerKind::Guide | LayerKind::Mask) && l.bone_data().is_none()
 }
 
-fn local_editable(s: &Session, layer: LayerId) -> bool {
+fn local_editable(s: &Session, layer: LayerId, native: bool) -> bool {
     let tl = s.timeline();
-    tl.layer(layer).is_some_and(|l| normal_artwork(l) && !l.locked && !tl.locked_by_folder(layer) && tl.bone_sublayer(layer).is_none())
+    tl.layer(layer).is_some_and(|l| normal_artwork(l) && !l.locked && !tl.locked_by_folder(layer) && (native || tl.bone_sublayer(layer).is_none()))
         && (!s.editing.is_empty() || s.doc.scenes.get(s.scene).is_some_and(|scene| scene.timeline.layer(layer).is_some()))
 }
 
@@ -49,14 +49,14 @@ impl Session {
                 matches!(obj.owner, NativeOwner::Symbol(symbol) if self.editing_symbol()==Some(symbol))
             });
             if !direct || element.is_some() { return Vec::new() }
-            return tl.layers.iter().filter(|l| !l.puppet_labels && local_editable(self,l.id) && l.kind==LayerKind::Normal && !l.editor_only && l.rig_parent.is_none()).map(|l|l.id).collect();
+            return tl.layers.iter().filter(|l| !l.puppet_labels && local_editable(self,l.id,true) && l.kind==LayerKind::Normal && !l.editor_only && l.rig_parent.is_none()).map(|l|l.id).collect();
         }
         // Allow extracting artwork from a Puppet label track. Labels stay on the source.
-        if !local_editable(self, source) { return Vec::new() }
+        if !local_editable(self, source, native.is_some()) { return Vec::new() }
         let Some(from) = tl.layer(source) else { return Vec::new() };
         let bound = element.is_some_and(|id| tl.is_joint_effector(id));
         tl.layers.iter().filter(|to| {
-            to.id != source && !to.puppet_labels && local_editable(self, to.id) && from.rig_parent == to.rig_parent
+            to.id != source && !to.puppet_labels && local_editable(self, to.id, native.is_some()) && from.rig_parent == to.rig_parent
                 // A bound effector stays editor-only by ID even on a regular layer.
                 && (bound || (from.kind == to.kind && from.editor_only == to.editor_only))
                 && (native.is_none() || (from.kind == LayerKind::Normal && to.kind == LayerKind::Normal && !from.editor_only && !to.editor_only))

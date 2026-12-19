@@ -11,7 +11,6 @@ use crate::platform;
 use crate::theme::{self, FORM_LABEL_DOCK, T, TARGET, Type, form_row, text};
 use anicraft_engine::plugins::{ParamKind, Plugin, SelectionNeed};
 use anicraft_engine::{CommandSpec, Session};
-use egui::Key;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
 
@@ -210,8 +209,7 @@ fn dialog(app: &mut App, ctx: &egui::Context) {
     let (mut ok, mut cancel) = (false, false);
     let id = egui::Id::unique("plugin_dialog");
     // Beside the stage, with no dimming, so the preview stays in view.
-    let area = egui::Modal::default_area(id).anchor(egui::Align2::RIGHT_TOP, [-10.0, 96.0]);
-    egui::Modal::new(id).area(area).backdrop_color(egui::Color32::TRANSPARENT).show(ctx, |ui| {
+    let (esc, enter) = crate::windows::question(ctx,id,"Plug-in",[540.,540.],|ui| {
         ui.set_width(340.0);
         ui.label(text(Type::Title, m.name.clone()));
         let by = [m.author.as_str(), m.version.as_str()].iter().filter(|s| !s.is_empty()).copied().collect::<Vec<_>>().join(" · ");
@@ -250,7 +248,6 @@ fn dialog(app: &mut App, ctx: &egui::Context) {
         ui.add_space(2.0);
         ui.label(text(Type::Caption, tr!("Enter applies · Esc cancels · one undo step")));
     });
-    let (esc, enter) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::Escape), i.consume_key(egui::Modifiers::NONE, Key::Enter)));
     cancel |= esc;
     ok |= enter && !cancel;
     if changed {

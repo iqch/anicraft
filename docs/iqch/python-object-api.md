@@ -302,3 +302,34 @@ In Puppet authoring mode, select a bone or joint outside T-pose and use its Prop
 ## R272 — Joint choices
 
 `channel.choices` returns a dictionary of numeric values and display labels. Joint constraint uses Free=0, Pinned=1, Sticky=2. Effector uses -1 for the authored binding, 0 for None, or a named host MovieClip instance ID; choice tracks are stepped. IDs above 16777216 are excluded from the menu because tracks store f32. `None` assigned to `channel.value` resets the override; it is distinct from the numeric effector value 0. See [current handoff](developer-handoff-r276.md).
+
+## R294: child MovieClips and script-only widgets
+
+`puppet.clips["eye"].frame = 2` fixes the direct child instance at zero-based frame 2. `puppet.clips["eye"].phase = "Closed"` resolves a named Puppet phase. Names must be unique; missing or ambiguous names raise KeyError. The frame override is saved on the outer instance and uses stepped motion keys. No publication is needed.
+
+An addressless `float`, `vec2`, `rgb` or `rgba` descriptor requires `default` and `python:onChange`. For example:
+
+```json
+{"type":"float","name":"Eye frame","default":0,"lim":[0,5],"python:onChange":"set_eye"}
+```
+
+```python
+def set_eye(puppet, parameter, values):
+	old, new = values
+	puppet.clips['eye'].frame = int(new)
+	return
+```
+
+The standalone widget retains its accepted value in UI session memory; it is not a document channel and is not independently animated. Reset proposes the default through the same trusted callback. `parameter.address` is None, `parameter.controls` is empty and `parameter.value` is the old value. RGB/RGBA defaults use normalized 0–1 components. No callback runs on initial display or playback.
+
+### AC-R295 — declared Puppet channels (partial implementation)
+
+Phase Description accepts `channels`, with `type` (`float`, `int`, `color`), `name`, `lim`, `default`, and `label`. Declared scalar channels use `#name`; RGBA components use `#name.R` through `#name.A`, and a color widget can bind `#name`. Existing Puppet override and motion track storage is reused. Integer interpolation is stepped. Limits are checked on writes. Invalid declarations are skipped. The Python collection exposes scalar channels and an RGBA lookup by `#name`. Automatic evaluation-time Python callbacks (`auto`) are NOT implemented in this revision; interactive callbacks retain their existing behavior. No build or tests were run.
+
+
+### AC-R305 — enum and bool channels
+
+Declare `{"type":"enum","name":"eyeState","values":["Open","Closed"],"default":"Open"}` or `{"type":"bool","name":"visible","default":true}` in phase `channels`. Bind with `{"type":"enum","name":"Eyes","#":"#eyeState"}` or `{"type":"bool","name":"Visible","#":"#visible"}`. Both use stepped keys. Enum dropdowns and bool checkboxes also appear in All controls. Python channel value/default and onChange arguments are strings or booleans; enum `values` lists choices. The existing numeric transport and tracks encode enum strings as stable 24-bit hashes and bool as 0/1. Reordering choices does not change keys; collisions within a declaration are rejected, removed choices are unresolved, and a replacement string with the same hash could alias an old key. No build or tests.
+
+
+AC-R319 — PuppetClip.frame accepts in-range float samples and truncates them to an integer frame in both automatic and interactive Python contexts. Boolean, nonfinite and out-of-range values remain invalid. This addresses direct assignment of interpolated float channels to child frames; the reported callback has not been supplied or verified.

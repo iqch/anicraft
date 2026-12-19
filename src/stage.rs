@@ -236,12 +236,33 @@ pub struct Cache {
     pub drawn_by: Option<(bool, Option<String>)>,
     /// The selection pattern's texture and the colour it was made in (`selection_pattern`).
     pattern: Option<(Color32, egui::TextureHandle)>,
+    selection_box: Option<(std::sync::Weak<anicraft_engine::doc::DisplayList>,u64,u64,anicraft_engine::geom::Rect)>,
+    motion_preview: Option<(egui::Id, std::sync::Arc<crate::motion_path::Shown>)>,
     controller_overlay: Option<(u64, Option<egui::TextureHandle>)>,
+}
+
+// Hover and painting use the same samples. Presses still take a fresh owned path.
+fn motion_preview(app:&mut App)->Option<std::sync::Arc<crate::motion_path::Shown>> {
+    let layer=app.s.active_layer()?;
+    let key=layer.keyframe_at(app.s.frame)?;
+    let motion=key.motion.as_ref()?;
+    let target=key.elements.get(motion.target_index(&key.elements)?)?;
+    let stamp=egui::Id::unique((
+        (app.s.object_document_id,app.s.scene,app.s.state,app.s.revision,app.s.frame),
+        (layer.id,key.start,target.id,app.s.selection.contains(layer.id,target.id)),
+        app.frame_sel.map(|f|(f.anchor,f.head)),app.s.timeline() as *const _ as usize,
+    ));
+    if let Some((old,path))=&app.stage_cache.motion_preview {
+        if *old==stamp {return Some(path.clone());}
+    }
+    let path=std::sync::Arc::new(crate::motion_path::shown(app)?);
+    app.stage_cache.motion_preview=Some((stamp,path.clone()));
+    Some(path)
 }
 
 impl Default for Cache {
     fn default() -> Self {
-        Cache { tiles: Vec::new(), usd_drag_underlay: None, tick: 0, ms: 0.0, ready: (0, 0), canvas: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), canvas_pixels_per_point: 1.0, laid_out: false, service: None, timeline_cache_set: None, shown_state: None, shown_frame: None, playback_presented: None, last_scale: None, gpu: Default::default(), drawn_by: None, pattern: None, controller_overlay: None }
+        Cache { tiles: Vec::new(), usd_drag_underlay: None, tick: 0, ms: 0.0, ready: (0, 0), canvas: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), canvas_pixels_per_point: 1.0, laid_out: false, service: None, timeline_cache_set: None, shown_state: None, shown_frame: None, playback_presented: None, last_scale: None, gpu: Default::default(), drawn_by: None, pattern: None, selection_box: None, motion_preview: None, controller_overlay: None }
     }
 }
 
@@ -669,7 +690,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     crate::xform::sync(app);
     let native_transform = crate::bone_tool::geometry_editable(app, app.s.layer) && app.tool == Tool::Transform && !crate::native_tool::selected_ids(app).is_empty() && !preview && !multi;
     let xf_frame = if app.tool == Tool::Transform && !multi && !preview && !native_transform { crate::xform::frame(app) } else { None };
-    let sel_bounds = if multi { crate::onion::selection_bounds(app) } else { bounds_arr(app.s.selection_bounds()) };
+    let sel_bounds = if !multi && app.tool != Tool::Transform { None } else if multi { crate::onion::selection_bounds(app) } else { bounds_arr(app.s.selection_bounds()) };
     let sel_rect = sel_bounds.map(|b| Rect::from_min_max(to_screen(Vec2::new(b[0], b[1])), to_screen(Vec2::new(b[2], b[3]))));
     // Shape hint markers take the pointer first with the selection tools (ADR 0023).
     let hint_tools = matches!(app.tool, Tool::Select | Tool::Transform | Tool::Subselect) && !panning && !preview;
@@ -685,8 +706,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // currently active. Bone editability is not the permission for selecting
     // and moving regular MovieClip/Graphic instances.
     let selected_artwork = app.s.selection.iter().any(|(layer, _)| app.s.selectable(layer));
-    let picked_artwork = pointer.filter(|p| canvas.contains(*p))
-        .and_then(|p| app.s.hit_test(to_v(to_stage(p)), 3.0 / zoom.max(1e-3))).is_some();
+    let artwork_hit = pointer.filter(|p| canvas.contains(*p))
+        .and_then(|p| app.s.hit_test(to_v(to_stage(p)), 3.0 / zoom.max(1e-3)));
+    let picked_artwork = artwork_hit.is_some();
     let transform_enabled = (crate::bone_tool::geometry_editable(app, app.s.layer) || effector_selected || effector_hit || selected_artwork)
         && app.tool == Tool::Transform && !preview && !panning && crate::shape_envelope::shown(app).is_none();
     // Native and Symbol selections now share the same Free Transform frame,
@@ -701,7 +723,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let transform_zone = pointer.and_then(free_zone_at);
 
     let xf = crate::pathtools::Xf { origin, zoom };
-    let inherited_usd_hit = pointer.filter(|p| canvas.contains(*p)).and_then(|p| app.s.hit_test(to_v(to_stage(p)), 3.0 / zoom.max(1e-3)))
+    let inherited_usd_hit = artwork_hit
         .is_some_and(|(layer, id)| app.s.inherited_usd_element(layer,id));
     let inherited_usd_selected = app.s.selection.iter().any(|(layer,id)| app.s.inherited_usd_element(layer,id));
     let host_editable = crate::bone_tool::geometry_editable(app, app.s.layer) || effector_hit || effector_selected || inherited_usd_hit || inherited_usd_selected
@@ -720,7 +742,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let open = app.s.hit_test(to_v(to_stage(p)), 3.0 / zoom).is_none();
         crate::motion_path::hit(app, &shown, p, xf, open).map(|g| (shown, g))
     };
-    let mp_hot = if mp_tools && app.drag == Drag::None { pointer.and_then(|p| mp_grab(app, p)).map(|(_, g)| g) } else { None };
+    let mp_hot = if mp_tools && app.drag == Drag::None { pointer.filter(|p|canvas.contains(*p)).and_then(|p|{
+        let shown=motion_preview(app)?;
+        let open=if zoom>=1e-3 {artwork_hit.is_none()}else{app.s.hit_test(to_v(to_stage(p)),3.0/zoom).is_none()};
+        crate::motion_path::hit(app,&shown,p,xf,open)
+    }) } else { None };
     // Ctrl (⌘) with the path or its object under the pointer: a drag moves the whole path
     // (ADR 0038). The Pen with Alt over the path adds a point there.
     let mp_move = mp_tools && command && app.drag == Drag::None && pointer.is_some_and(|p| crate::motion_path::move_hit(app, p, xf));
@@ -2221,7 +2247,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     crate::bind_tool::draw(app, &painter, xf);
     crate::warp_tool::draw(app, &painter, xf);
     let sel_stroke = Stroke::new(1.0, T.selection);
-    let raw = raw_ids(app);
+    let puppet_child=app.s.puppet_child_target().is_some();
+    let marked = if show_edges && !puppet_child { app.s.selected_elements() } else { Vec::new() };
+    let raw:std::collections::HashSet<_>=marked.iter().filter_map(|(layer,e)|
+        matches!(&e.kind,anicraft_engine::doc::ElementKind::Shape(sh) if sh.merge).then_some((*layer,e.id))
+    ).collect();
     if show_edges && app.tool == Tool::Select && app.drag == Drag::None
         && !multi
         && !preview
@@ -2229,7 +2259,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         && !app.modal_open()
         && let Some(sp) = app.cursor_stage
             && let Some((layer, el)) = app.s.hit_test(to_v(sp), 3.0 / zoom)
-                && !app.s.selection.contains(layer, el) && !raw.contains(&(layer, el)) {
+                && !app.s.selection.contains(layer, el)
+                && !app.s.elements_on(layer).iter().any(|e|e.id==el && matches!(&e.kind,anicraft_engine::doc::ElementKind::Shape(sh) if sh.merge)) {
                     let b = app.s.element_bounds_on(layer, el);
                     if !b.is_empty() {
                         let r = Rect::from_min_max(to_screen(b.min), to_screen(b.max));
@@ -2241,7 +2272,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     let enveloped = crate::shape_envelope::shown(app).is_some();
     // Selected raw fills and strokes (ADRs 0031, 0041) show an
     // Animate-style stipple overlay instead of a bounding box.
-    if show_edges && app.tool == Tool::Select && !preview {
+    if !raw.is_empty() && show_edges && app.tool == Tool::Select && !preview {
         let gap = dot_gap_points(ppp);
         let to_px = Affine::translate(origin.x, origin.y)
             .mul(&Affine::scale(zoom, zoom));
@@ -2342,15 +2373,25 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         crate::onion::stage_badge(app, &painter, canvas);
     }
     // Every selected element, on whichever layer it is (ADR 0044).
-    let puppet_child=app.s.puppet_child_target().is_some();
     if show_edges && puppet_child && !transforming && let Some((m,b))=app.s.puppet_child_frame(){
         let q=[b.min,Vec2::new(b.max.x,b.min.y),b.max,Vec2::new(b.min.x,b.max.y)].map(|p|to_screen(m.apply(p)));
         painter.add(egui::Shape::closed_line(q.to_vec(),sel_stroke));
     }
-    let marked = if show_edges && !puppet_child { app.s.selected_elements() } else { Vec::new() };
     for (layer, e) in marked {
         let id = e.id;
-        let b = app.s.element_bounds_on(layer, id);
+        if transforming && !preview && (enveloped || (!multi && app.s.selection.len()==1)) {continue;}
+        let b = if app.s.selection.len()==1 {
+            // Display lists are immutable. A new list invalidates the box even during a drag.
+            let list=std::sync::Arc::downgrade(&app.s.display_list());
+            if let Some((old,l,e,bounds))=&app.stage_cache.selection_box
+                && *l==layer.0 && *e==id.0 && old.ptr_eq(&list) {
+                *bounds
+            } else {
+                let bounds=app.s.element_bounds_on(layer,id);
+                app.stage_cache.selection_box=Some((list,layer.0,id.0,bounds));
+                bounds
+            }
+        } else {app.s.element_bounds_on(layer,id)};
         if b.is_empty() {
             continue;
         }
@@ -2403,7 +2444,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // Free transform box: recomputed every frame so it follows the artwork while you drag.
     // One element shows its own box, turned, scaled and skewed as it is (ADR 0111, #175);
     // several, or Edit Multiple Frames' selection, the upright box round them all.
-    let xf_box = if native_transform { native_frame } else if multi { crate::onion::selection_bounds(app).map(crate::xform::Frame::upright) } else if preview { None } else { crate::xform::frame(app) };
+    let xf_box = if !transforming || enveloped { None } else if native_transform { native_frame } else if multi { crate::onion::selection_bounds(app).map(crate::xform::Frame::upright) } else if preview { None } else { crate::xform::frame(app) };
     if transforming && !enveloped && let Some(frame) = xf_box {
         let corners: Vec<Pos2> = frame.corners().into_iter().map(to_screen).collect();
         painter.add(egui::Shape::closed_line(corners, Stroke::new(1.5, T.selection)));
@@ -2435,7 +2476,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     crate::erasertool::draw_overlay(app, &painter, xf, pointer.filter(|p| canvas.contains(*p) && !panning && !paused));
     // After this frame's edits, so a drag on the path shows where it is now.
     if !preview
-        && let Some(shown) = crate::motion_path::shown(app)
+        && let Some(shown) = motion_preview(app)
     {
         let hot = match app.drag {
             Drag::MotionPath { grab, .. } => Some(grab),
@@ -2777,13 +2818,6 @@ fn grab_mark(painter: &egui::Painter, p: Pos2, grab: Grab) {
     };
     painter.add(egui::Shape::line(pts.clone(), Stroke::new(3.0, Color32::WHITE)));
     painter.add(egui::Shape::line(pts, Stroke::new(1.5, T.selection)));
-}
-
-/// The raw shapes (parts of the layer's merged drawing) on the active layer.
-/// The raw shapes at the playhead, on every layer, with their layers.
-fn raw_ids(app: &App) -> std::collections::HashSet<(anicraft_engine::doc::LayerId, anicraft_engine::doc::ElementId)> {
-    let layers: Vec<_> = app.s.timeline().layers.iter().map(|l| l.id).collect();
-    layers.into_iter().flat_map(|l| app.s.elements_on(l).into_iter().filter(|e| matches!(&e.kind, anicraft_engine::doc::ElementKind::Shape(sh) if sh.merge)).map(move |e| (l, e.id))).collect()
 }
 
 /// Spacing of the selection pattern's dots in physical screen pixels.

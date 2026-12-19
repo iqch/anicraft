@@ -947,20 +947,32 @@ fn key_transform_channels(s: &mut Session, native: u64, frame: u32, xf: anicraft
 /// Capture their evaluated current-frame geometry and preserve the source objects on
 /// other keys. Their placement is rebased into the outer object's local space.
 fn conversion_source(s: &Session, native: u64, operation: &str) -> Result<(anicraft_doc::NativeNurbsObject, craft_nurbs::CurveFile)> {
+    conversion_source_with_rig(s, native, operation, false)
+}
+
+/// Attachments are authored in the sampled, pre-skinning geometry of the host.
+/// They follow its deformation rather than acquiring an independent rig binding.
+fn conversion_source_with_rig(s: &Session, native: u64, operation: &str, allow_rig: bool) -> Result<(anicraft_doc::NativeNurbsObject, craft_nurbs::CurveFile)> {
     use anicraft_doc::{LayerKind, NativeOwner};
     let obj = editable(s, native)?;
     if obj.owner != NativeOwner::Layer(s.layer) || s.timeline().locked_by_folder(s.layer) {
         return Err(EngineError::State(format!("{operation}: curves must be on the same active unlocked layer")));
     }
     let layer = s.timeline().layer(s.layer).ok_or_else(|| EngineError::State(format!("{operation}: missing active layer")))?;
-    if layer.locked || !layer.visible || !matches!(layer.kind, LayerKind::Normal | LayerKind::Mask) || layer.layer_rig.is_some() || layer.rig_parent.is_some() || s.timeline().bone_sublayer(s.layer).is_some() {
-        return Err(EngineError::State(format!("{operation} requires an unlocked, visible ordinary artwork layer without a rig")));
+    if layer.locked || !layer.visible || !matches!(layer.kind, LayerKind::Normal | LayerKind::Mask) {
+        return Err(EngineError::State(format!("{operation} requires an unlocked, visible ordinary artwork layer")));
+    }
+    if !allow_rig && (layer.layer_rig.is_some() || layer.rig_parent.is_some() || s.timeline().bone_sublayer(s.layer).is_some()) {
+        return Err(EngineError::State(format!("{operation} requires an artwork layer without a rig")));
     }
     if obj.keyed && !layer.keyframe_at(s.frame).is_some_and(|key| key.native_ids.contains(&native)) {
         return Err(EngineError::State(format!("{operation}: source is not present at this frame")));
     }
-    if !obj.anchors.is_empty() || !obj.instance_overrides.is_empty() || s.doc.native_routing.routes.iter().any(|r| r.source == native) {
-        return Err(EngineError::State(format!("{operation} of bone-bound, instance-overridden or routed artwork needs explicit detachment first")));
+    if !allow_rig && !obj.anchors.is_empty() {
+        return Err(EngineError::State(format!("{operation} of bone-bound artwork needs explicit detachment first")));
+    }
+    if !obj.instance_overrides.is_empty() || s.doc.native_routing.routes.iter().any(|r| r.source == native) {
+        return Err(EngineError::State(format!("{operation} of instance-overridden or routed artwork needs explicit detachment first")));
     }
     let (shown, file) = obj.sampled(s.frame as f32 + 1.0, None).map_err(EngineError::Param)?;
     if !shown.visible { return Err(EngineError::State(format!("{operation}: source is hidden"))); }
@@ -993,8 +1005,8 @@ fn paste_curve(s: &mut Session, p: &Value) -> Result<Value> {
     let native = id(p, "native")?;
     let source = id(p, "source")?;
     if native == source { return Err(EngineError::Param("select distinct base and pasted curves".into())); }
-    let (base_shown, base_file) = conversion_source(s, native, "Paste")?;
-    let (child_shown, child_file) = conversion_source(s, source, "Paste")?;
+    let (base_shown, base_file) = conversion_source_with_rig(s, native, "Paste", true)?;
+    let (child_shown, child_file) = conversion_source_with_rig(s, source, "Paste", true)?;
     if base_shown.representation != NativeRepresentation::ColoredNurbs || !base_shown.components.is_empty()
         || child_shown.representation != NativeRepresentation::ColoredNurbs || !child_shown.components.is_empty()
         || child_file.curves.len() != 1 || !child_file.debris.is_empty() {
@@ -1083,9 +1095,9 @@ fn add_debris(s: &mut Session, p: &Value) -> Result<Value> {
     let native = id(p, "native")?;
     let source = id(p, "source")?;
     if native == source { return Err(EngineError::Param("select distinct base and Debris source curves".into())); }
-    let (shown, sampled) = conversion_source(s, native, "Debris")?;
+    let (shown, sampled) = conversion_source_with_rig(s, native, "Debris", true)?;
     let (_, nominal) = editable(s,native)?.sampled_attachment_base(s.frame as f32 + 1.0,None).map_err(EngineError::Param)?;
-    let (child_shown, child_file) = conversion_source(s, source, "Debris")?;
+    let (child_shown, child_file) = conversion_source_with_rig(s, source, "Debris", true)?;
     if shown.representation != NativeRepresentation::ColoredNurbs || !shown.components.is_empty()
         || child_shown.representation != NativeRepresentation::ColoredNurbs || !child_shown.components.is_empty()
         || child_file.curves.len() != 1 || !child_file.debris.is_empty() || !child_file.curves[0].curve.path.pastes().is_empty() {
@@ -1919,11 +1931,27 @@ fn edit_topology(s: &mut Session, p: &Value) -> Result<Value> {
             file.debris.iter().any(|b| b.id.0 == debris && b.phases.iter().any(|p| p.source.0 == curve_id))
         } else { false }
     }) { return Err(EngineError::Param("Debris phase source topology is referenced by animated attachment CVs".into())); }
-    let record = file.curves.iter_mut().find(|rec| rec.id == NodeId(curve_id)).ok_or_else(|| EngineError::Param("native curve not found".into()))?;
-    let path = &record.curve.path;
-    if matches!(operation, "insert" | "append" | "remove") && obj.tracks.iter().chain(obj.instance_overrides.values().flatten()).any(|track| matches!(track.target, NativeTarget::Control { curve, .. } if curve == curve_id)) {
+    let is_control_track = |track: &NativeTrack| matches!(track.target, NativeTarget::Control { curve, .. } if curve == curve_id);
+    let changes_count = matches!(operation, "insert" | "append" | "remove");
+    let has_controls = obj.tracks.iter().any(is_control_track);
+    let has_overrides = obj.instance_overrides.values().flatten().any(is_control_track);
+    let fold_static_controls = changes_count && has_controls && !has_overrides
+        && native_pose_frames(s, &obj).iter().all(|&at| at == 1)
+        && obj.tracks.iter().filter(|t| is_control_track(t)).all(|t| t.keys.iter().all(|k| k.frame == 1));
+    if changes_count && (has_controls || has_overrides) && !fold_static_controls {
         return Err(EngineError::Param("animated NURBS controls require key-aware topology remapping before adding/removing CVs".into()));
     }
+    if fold_static_controls {
+        // Fold only this contour's static CV channels, not unrelated appearance or attachments.
+        let mut source = obj.clone();
+        source.tracks.retain(is_control_track);
+        source.instance_overrides.clear();
+        let sampled = source.sampled_attachment_base(1.0, None).map_err(EngineError::Param)?.1;
+        let path = sampled.curve(NodeId(curve_id)).ok_or_else(|| EngineError::Param("native curve not found".into()))?.path.clone();
+        file.curves.iter_mut().find(|rec| rec.id == NodeId(curve_id)).ok_or_else(|| EngineError::Param("native curve not found".into()))?.curve.path = path;
+    }
+    let record = file.curves.iter_mut().find(|rec| rec.id == NodeId(curve_id)).ok_or_else(|| EngineError::Param("native curve not found".into()))?;
+    let path = &record.curve.path;
     let new = match operation {
         "insert" => {
             let u = opt_f32(p, "parameter")?.ok_or_else(|| EngineError::Param("insert needs parameter 0..1".into()))?;
@@ -1961,6 +1989,18 @@ fn edit_topology(s: &mut Session, p: &Value) -> Result<Value> {
     // of a pasted topology are rejected until an explicit materialize step is chosen.
     if !path.pastes().is_empty() && matches!(operation, "remove" | "corners") {
         return Err(EngineError::Param("removing controls or changing corners with pasted children requires explicit materialization".into()));
+    }
+    if fold_static_controls {
+        let mut base = obj.typed_curve_file().map_err(EngineError::Param)?;
+        base.curves.iter_mut().find(|rec| rec.id == NodeId(curve_id)).ok_or_else(|| EngineError::Param("native curve not found".into()))?.curve.path = new.clone();
+        store_curve_at(&mut obj, None, base)?;
+        obj.tracks.retain(|track| !is_control_track(track));
+        // The sole authored snapshot must agree with the shared topology even for headless edits.
+        if frame.is_none() && obj.frame_curve_files.contains_key(&1) {
+            let mut snapshot = obj.typed_curve_file_at(1).map_err(EngineError::Param)?;
+            snapshot.curves.iter_mut().find(|rec| rec.id == NodeId(curve_id)).ok_or_else(|| EngineError::Param("native curve not found".into()))?.curve.path = new.clone();
+            store_curve_at(&mut obj, Some(1), snapshot)?;
+        }
     }
     record.curve.path = new;
     file.validate().map_err(|e| EngineError::Param(e.to_string()))?;

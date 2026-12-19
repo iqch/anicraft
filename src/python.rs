@@ -165,7 +165,7 @@ fn puppet_context(app: &App) -> PyResult<Value> {
     let phase = puppet::phase(&sym.timeline, frame).ok_or_else(|| PyRuntimeError::new_err("Puppet phase unavailable"))?;
     let scope: Vec<Value> = s.editing.iter().map(|level| json!({"symbol":level.symbol().map(|id|id.0),"instance":level.instance.map(|(l,e)|[l.0,e.0]),"group_frame":if level.symbol().is_none(){Some(level.frame)}else{None}})).collect();
     let identity = json!({"document":s.object_document_id,"scene":s.scene,"scope":scope,"layer":layer.0,"id":el.id.0,"symbol":symbol.0,"label_layer":label_layer.id.0,"phase_frame":frame,"phase":phase.label});
-    let rows: Vec<Value> = phase.puppet_controls.iter().filter_map(|c| {
+    let rows: Vec<Value> = puppet::phase_controls(phase).iter().filter_map(|c| {
         let (name, default) = puppet::source_value(&s.doc, sym, frame, *c)?;
         let value = playback.puppet_values.iter().rev().find(|v| v.phase == phase.label && v.control == *c).map_or(default, |v| v.value);
         let animated = s.timeline().layer(*layer).and_then(|l| l.keyframe_at(s.frame)).and_then(|k| {
@@ -175,6 +175,7 @@ fn puppet_context(app: &App) -> PyResult<Value> {
         }).unwrap_or(false);
         let choices=match c.field{
             puppet::Field::JointConstraint=>vec![(0_i64,"Free".to_owned()),(1,"Pinned".into()),(2,"Sticky".into())],
+            puppet::Field::Custom{kind:3,..}=>puppet::declared_channel(phase,*c).map_or_else(Vec::new,|d|d.choices.into_iter().map(|(n,s)|(i64::from(n),s)).collect()),
             puppet::Field::JointEffector=>{
                 let mut items=vec![(0_i64,"None".to_owned())];
                 if default<0.0{items.push((-1,"Revert".into()));}
@@ -183,9 +184,21 @@ fn puppet_context(app: &App) -> PyResult<Value> {
             }
             _=>Vec::new(),
         };
-        Some(json!({"control":c,"choices":choices,"address":puppet::channel_address(&s.doc,sym,frame,*c),"legacy_address":puppet::legacy_channel_address(sym,*c),"name":name,"property":c.field.label(),"default":default,"value":value,"animated":animated}))
+        Some(json!({"control":c,"choices":choices,"address":puppet::channel_address(&s.doc,sym,frame,*c),"legacy_address":puppet::legacy_channel_address(sym,*c),"name":name,"property":puppet::declared_channel(phase,*c).map_or_else(||c.field.label(),|d|d.label),"channel_type":match c.field{puppet::Field::Custom{kind:3,..}=>"enum",puppet::Field::Custom{kind:4,..}=>"bool",puppet::Field::Custom{kind:1,..}=>"int",puppet::Field::Custom{kind:2,..}=>"color_component",puppet::Field::Custom{..}=>"float",_=>"number"},"default":default,"value":value,"animated":animated}))
     }).collect();
-    Ok(json!({"identity":identity,"name":el.name,"host_frame":s.frame,"source":phase.python_source,"phase_description":phase.description,"symbol_description":sym.description,"child_target":s.puppet_child_target(),"controls":rows}))
+    let mut clips=Vec::new();
+    for l in &sym.timeline.layers {
+        let Some((_,elements))=anicraft_engine::doc::evaluate_timeline_layer(&s.doc,&sym.timeline,l.id,frame) else{continue};
+        for e in elements.iter() {
+            let target=puppet::Target::Element{layer:l.id,id:e.id};
+            let Some(child)=puppet::evaluated_child(&s.doc,sym,playback,frame,target) else{continue};
+            let ElementKind::Symbol{symbol,playback,..}=&child.kind else{continue};
+            let Some(def)=s.doc.symbol(*symbol) else{continue};
+            let phases:Vec<_>=puppet::label_layer(&def.timeline).into_iter().flat_map(|l|l.keyframes.iter()).map(|k|json!({"name":k.label,"frame":k.start})).collect();
+            clips.push(json!({"name":child.name,"control":puppet::Control{target,field:puppet::Field::ClipFrame},"frame":playback.puppet_phase.unwrap_or(0),"frames":def.timeline.frame_count(),"phases":phases}));
+        }
+    }
+    Ok(json!({"clips":clips,"identity":identity,"name":el.name,"host_frame":s.frame,"source":phase.python_source,"phase_description":phase.description,"symbol_description":sym.description,"child_target":s.puppet_child_target(),"controls":rows}))
 }
 
 #[pyfunction]

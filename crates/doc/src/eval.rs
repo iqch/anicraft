@@ -302,6 +302,18 @@ fn external_drivers(doc:&Document,tl:&Timeline,frame:u32,parent:ElementId,xf:Aff
     result
 }
 
+// Every consumer receives the already sampled host values. Keep callback output
+// transient and use the same instance path for player, picking and drawing.
+pub(crate) fn puppet_sample<'a>(doc:&Document, sym:&crate::Symbol, timing:&'a crate::MovieClipTiming, frame:u32, instance:&[u64]) -> Cow<'a,crate::MovieClipTiming> {
+    #[cfg(all(feature="puppet-python",not(target_arch="wasm32")))]
+    if let Some(result)=crate::puppet_auto::evaluate(doc,sym,timing,frame,instance) {
+        return Cow::Owned(result);
+    }
+    #[cfg(not(all(feature="puppet-python",not(target_arch="wasm32"))))]
+    let _=(doc,sym,frame,instance);
+    Cow::Borrowed(timing)
+}
+
 /// Evaluate placed child geometry for stage picking in the same host frame as the display list.
 pub fn evaluate_placed_puppet(doc:&Document,tl:&Timeline,host_frame:u32,parent:&Element,controllers:bool)->DisplayList{
     let mut out=DisplayList::default();
@@ -309,11 +321,16 @@ pub fn evaluate_placed_puppet(doc:&Document,tl:&Timeline,host_frame:u32,parent:&
     let Some(sym)=doc.symbol(*symbol).filter(|s|crate::puppet::ready(s)) else{return out};
     let Some(frame)=playback.puppet_phase else{return out};
     let Some(key)=crate::puppet::phase(&sym.timeline,frame) else{return out};
-    let scope=crate::puppet::Scope::new(sym,playback,frame);
+    let layer_id=tl.layers.iter().find(|l|l.displayed_frame(host_frame).and_then(|f|l.keyframe_at(f))
+        .is_some_and(|k|k.elements.iter().any(|e|e.id==parent.id))).map_or(0,|l|l.id.0);
+    let path=[layer_id,parent.id.0];
+    let sampled=puppet_sample(doc,sym,playback,frame,&path);
+    let scope=crate::puppet::Scope::new(sym,sampled.as_ref(),frame);
     let external=external_drivers(doc,tl,host_frame,parent.id,parent.transform,Affine::IDENTITY,None,scope);
     let work=Work::new(MAX_EVAL_ELEMENTS);
     let mut cx=Ctx::top(parent.transform,&work);
     cx.depth=1;
+    cx.instance_path=&path;
     cx.puppet=scope.map(|s|s.with_external(&external));
     eval_timeline_inner(doc,&sym.timeline,frame,&cx,&mut out,None,None,controllers.then_some(key.puppet_selectable.as_slice()));
     out.left_out|=work.ran_out();
@@ -324,6 +341,8 @@ pub fn evaluate_placed_puppet(doc:&Document,tl:&Timeline,host_frame:u32,parent:&
 pub fn evaluate_puppet_children(doc:&Document,sym:&crate::Symbol,timing:&crate::MovieClipTiming,xf:Affine)->DisplayList {
     let mut out=DisplayList::default();let Some(frame)=timing.puppet_phase else{return out};
     if !crate::puppet::ready(sym){return out;}
+    let sampled=puppet_sample(doc,sym,timing,frame,&[]);
+    let timing=sampled.as_ref();
     let work=Work::new(MAX_EVAL_ELEMENTS);
     let mut cx=Ctx::top(xf,&work);cx.depth=1;cx.stage=true;cx.puppet=crate::puppet::Scope::new(sym,timing,frame);
     eval_timeline(doc,&sym.timeline,frame,&cx,&mut out,None,None);
@@ -338,6 +357,8 @@ pub fn evaluate_puppet_controllers(doc: &Document, sym: &crate::Symbol, timing: 
     if !crate::puppet::ready(sym) { return out }
     let Some(key) = crate::puppet::phase(&sym.timeline, frame) else { return out };
     if key.puppet_selectable.is_empty() { return out }
+    let sampled=puppet_sample(doc,sym,timing,frame,&[]);
+    let timing=sampled.as_ref();
     let work = Work::new(MAX_EVAL_ELEMENTS);
     let mut cx = Ctx::top(xf, &work);
     cx.depth = 1;
@@ -993,11 +1014,12 @@ struct Ctx<'a> {
     puppet: Option<crate::puppet::Scope<'a>>,
     // Prepared placed Puppet even when it has no instance overrides yet.
     puppet_instance: bool,
+    instance_path: &'a [u64],
 }
 
 impl<'a> Ctx<'a> {
     fn top(xf: Affine, work: &'a Work) -> Ctx<'a> {
-        Ctx { work, xf, color: ColorTransform::IDENTITY, depth: 0, root: None, outline: None, stage: true, clip: None, masks: None, guide: false, group: None, camera: None, slice: None, puppet: None, puppet_instance: false }
+        Ctx { work, xf, color: ColorTransform::IDENTITY, depth: 0, root: None, outline: None, stage: true, clip: None, masks: None, guide: false, group: None, camera: None, slice: None, puppet: None, puppet_instance: false, instance_path: &[] }
     }
 
     /// A main timeline seen through `camera`: its tint colours everything.
@@ -1598,6 +1620,8 @@ fn eval_element(doc: &Document, cx: &Ctx<'_>, lc: &LayerCtx<'_>, el: &Element, o
         None => el,
     };
     let (root_layer, root_el) = cx.root.unwrap_or((layer.id, el.id));
+    let mut instance_path = cx.instance_path.to_vec();
+    instance_path.extend([layer.id.0, el.id.0]);
     let xf = layer_xf.mul(&el.transform);
     let fx = el.color.transform();
     let color = cx.color.concat(&fx);
@@ -1699,7 +1723,7 @@ fn eval_element(doc: &Document, cx: &Ctx<'_>, lc: &LayerCtx<'_>, el: &Element, o
             } else {
                 (color, cx.group)
             };
-            let inner = Ctx { color, depth: cx.depth + 1, root: Some((root_layer, root_el)), group, slice: None, camera: None, puppet: None, puppet_instance: false, ..*cx };
+            let inner = Ctx { color, depth: cx.depth + 1, root: Some((root_layer, root_el)), group, slice: None, camera: None, puppet: None, puppet_instance: false, instance_path: &instance_path, ..*cx };
             let lc = LayerCtx { xf, ..*lc };
             for m in members.layers.iter().rev().filter(|l| l.visible && l.kind != LayerKind::Guide).filter_map(|l| l.keyframe_at(0)).flat_map(|k| k.elements.iter()) {
                 eval_element(doc, &inner, &lc, m, out, play);
@@ -1763,10 +1787,12 @@ fn eval_element(doc: &Document, cx: &Ctx<'_>, lc: &LayerCtx<'_>, el: &Element, o
             // A symbol with 9-slice guides, scaled: its shapes are sliced (ADR 0055).
             let slice = crate::nine_slice::slicing(doc, sym, &el.transform).map(|s| Slicing { post: layer_xf.mul(&s.post), ..s });
             // Sample the containing timeline at its own clock, before switching to the phase.
+            let evaluated_timing=puppet_sample(doc,sym,playback,local,&instance_path);
+            let playback=evaluated_timing.as_ref();
             let puppet=crate::puppet::Scope::new(sym,playback,local);
             let external=external_drivers(doc,lc.timeline,lc.host_frame,el.id,xf,lc.host_view,cx.puppet,puppet);
             let puppet=puppet.map(|scope|scope.with_external(&external));
-            let inner = Ctx { work: cx.work, xf, color, depth: cx.depth + 1, root: Some((root_layer, root_el)), outline: layer_outline, stage: cx.stage, clip, masks, guide, group, camera: None, slice, puppet, puppet_instance: playback.puppet_phase == Some(local) && crate::puppet::ready(sym) };
+            let inner = Ctx { work: cx.work, xf, color, depth: cx.depth + 1, root: Some((root_layer, root_el)), outline: layer_outline, stage: cx.stage, clip, masks, guide, group, camera: None, slice, puppet, puppet_instance: playback.puppet_phase == Some(local) && crate::puppet::ready(sym), instance_path: &instance_path };
             // A symbol is not a still image: its own tween phase must follow the
             // shutter sample. The integer local frame keeps looping/instance-start
             // semantics; only its fractional remainder is carried into the child.

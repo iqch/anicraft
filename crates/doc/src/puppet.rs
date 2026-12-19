@@ -76,6 +76,8 @@ pub enum Target { Element { layer: LayerId, id: ElementId }, Native { id: u64 },
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Field {
+    ClipFrame,
+    Custom { id:u64, kind:u8, component:u8 },
     RigAngle, JointX, JointY, JointRotation, JointColor(u8), JointConstraint, JointEffector, EffectorStrength, PushAlong, PushNormal, PushScale,
     Motion(Property), StrokeWidth, FillComponent(u8), StrokeComponent(u8),
     NativeStrokeWidth(u64), NativeCurveOpacity(u64), NativeMiter(u64),
@@ -86,6 +88,9 @@ pub enum Field {
 impl Field {
     pub fn label(self) -> String {
         match self {
+            Self::ClipFrame => "Frame".into(),
+            Self::Custom{kind:2,component,..} => component_name(component).into(),
+            Self::Custom{..} => "Value".into(),
             Self::JointColor(i) => format!("Joint color {}",component_name(i)),
             Self::JointConstraint => "Joint constraint".into(),
             Self::JointEffector => "Effector".into(),
@@ -124,6 +129,11 @@ impl Field {
     pub fn range(self) -> std::ops::RangeInclusive<f32> {
         match self {
             Self::RigAngle | Self::JointRotation | Self::JointX | Self::JointY | Self::PushAlong | Self::PushNormal => -1_000_000.0..=1_000_000.0,
+            Self::ClipFrame => 0.0..=1_000_000.0,
+            Self::Custom{kind:2|4,..} => 0.0..=1.0,
+            Self::Custom{kind:3,..} => 0.0..=16_777_215.0,
+            Self::Custom{kind:1,..} => -16_777_216.0..=16_777_216.0,
+            Self::Custom{..} => -f32::MAX..=f32::MAX,
             Self::JointConstraint => 0.0..=2.0,
             Self::JointEffector => -1.0..=16_777_216.0,
             Self::JointColor(_) | Self::EffectorStrength => 0.0..=1.0,
@@ -142,7 +152,11 @@ impl Field {
     }
     pub fn accepts(self, v: f32) -> bool {
         v.is_finite() && self.range().contains(&v) && match self {
-            Self::JointConstraint | Self::JointEffector => v.fract()==0.0,
+            Self::Custom{kind:1|3|4,component:0,..} => v.fract()==0.0,
+            Self::Custom{kind:0,component:0,..} => true,
+            Self::Custom{kind:2,component,..} => component<4,
+            Self::Custom{..} => false,
+            Self::ClipFrame | Self::JointConstraint | Self::JointEffector => v.fract()==0.0,
             Self::JointColor(i) | Self::FillComponent(i) | Self::StrokeComponent(i) => i < 4,
             Self::Attachment{target,param} => param.channel(target).is_some() || (param == AttachmentParam::Position && matches!(target,N::Debris(_)|N::Paste{..})),
             Self::NativeControl {component,..} => component < 7,
@@ -173,6 +187,68 @@ pub fn label_layer(tl: &Timeline) -> Option<&Layer> {
     (marked.next().is_none() && valid_label_layer(layer, tl.frame_count())).then_some(layer.as_ref())
 }
 pub fn phase(tl: &Timeline, frame: u32) -> Option<&Keyframe> { label_layer(tl)?.keyframe_at(frame) }
+/// Phase-local declared channels reuse the existing scalar Puppet tracks.
+#[derive(Clone)]
+pub struct DeclaredChannel { pub control:Control, pub name:String, pub label:String, pub default:f32, pub limits:[f32;2], pub choices:Vec<(u32,String)> }
+impl DeclaredChannel {
+    pub fn accepts(&self,v:f32)->bool { self.control.field.accepts(v) && v>=self.limits[0] && v<=self.limits[1] && (!matches!(self.control.field,Field::Custom{kind:3,..}) || self.choices.iter().any(|(n,_)|*n as f32==v)) }
+}
+fn channel_id(name:&str)->u64 { name.bytes().fold(0xcbf29ce484222325_u64, |h,b| (h ^ u64::from(b)).wrapping_mul(0x100000001b3)) }
+// One immutable declaration table per worker. Never cache instance values or permissions.
+struct Declarations {
+    text:String,
+    channels:Vec<DeclaredChannel>,
+    index:std::collections::HashMap<Control,usize>,
+}
+fn with_declarations<T>(key:&Keyframe,read:impl FnOnce(&Declarations)->T)->T {
+    thread_local! {
+        static LAST:std::cell::RefCell<Option<Declarations>>=const { std::cell::RefCell::new(None) };
+    }
+    LAST.with(|slot|{
+        let mut cache=slot.borrow_mut();
+        if let Some(d)=cache.as_ref().filter(|d|d.text==key.description){return read(d);}
+        let channels=parse_declarations(key);
+        let index=channels.iter().enumerate().map(|(i,c)|(c.control,i)).collect();
+        let d=Declarations{text:key.description.to_string(),channels,index};
+        let result=read(&d);
+        if d.text.len()<=256*1024{*cache=Some(d);}
+        result
+    })
+}
+pub fn declared_channels(key:&Keyframe)->Vec<DeclaredChannel>{with_declarations(key,|d|d.channels.clone())}
+fn parse_declarations(key:&Keyframe)->Vec<DeclaredChannel>{
+    let Ok(root)=serde_json::from_str::<serde_json::Value>(&key.description) else{return Vec::new()};
+    let Some(items)=root.get("channels").and_then(|v|v.as_array()) else{return Vec::new()};
+    let mut out=Vec::new();let mut seen=HashSet::new();
+    for item in items.iter().take(MAX_CONTROLS){
+        let Some(name)=item.get("name").and_then(|v|v.as_str()).filter(|n|!n.is_empty()&&n.chars().all(|c|c.is_ascii_alphanumeric()||c=='_')) else{continue};
+        let id=channel_id(name); if !seen.insert(id){continue;}
+        let kind=match item.get("type").and_then(|v|v.as_str()){Some("float")=>0,Some("int")=>1,Some("color")=>2,Some("enum")=>3,Some("bool")=>4,_=>continue};
+        let label=item.get("label").and_then(|v|v.as_str()).unwrap_or(name);
+        let mut choices=Vec::new();
+        if kind==3 {
+            let Some(values)=item.get("values").and_then(|v|v.as_array()) else{continue};
+            if values.is_empty() || values.len()>MAX_CONTROLS {continue;}
+            let mut codes=HashSet::new();
+            for value in values { let Some(text)=value.as_str() else{break}; let code=(channel_id(text)&0xffffff) as u32; if !codes.insert(code){break;} choices.push((code,text.to_owned())); }
+            if choices.len()!=values.len(){continue;}
+        }
+        let count=if kind==2{4}else{1};let mut pending=Vec::new();
+        for component in 0..count {
+            let field=Field::Custom{id,kind,component};let control=Control{target:Target::Native{id:0},field};
+            let Some(default)=item.get("default").and_then(|v|match kind {3=>choices.iter().find(|(_,s)|Some(s.as_str())==v.as_str()).map(|(n,_)|*n as f32),4=>v.as_bool().map(|b|if b{1.0}else{0.0}),2=>v.get(component as usize)?.as_f64().map(|v|v as f32),_=>v.as_f64().map(|v|v as f32)}) else{break};
+            let range=field.range();let mut limits=[*range.start(),*range.end()];
+            if let Some(lim)=item.get("lim") {if let Some(a)=lim.as_array(){if !a.is_empty(){if a.len()!=2{break;}let (Some(lo),Some(hi))=(a[0].as_f64(),a[1].as_f64())else{break};limits=[limits[0].max(lo as f32),limits[1].min(hi as f32)];}}else{break;}}
+            if !field.accepts(default)||default<limits[0]||default>limits[1]{break;}
+            pending.push(DeclaredChannel{control,name:name.to_owned(),label:label.to_owned(),default,limits,choices:choices.clone()});
+        }
+        if pending.len()==count as usize && out.len()+pending.len()<=MAX_CONTROLS{out.extend(pending);}
+    }
+    out
+}
+pub fn declared_channel(key:&Keyframe,c:Control)->Option<DeclaredChannel>{if !matches!(c.field,Field::Custom{..}){return None;}with_declarations(key,|d|d.index.get(&c).map(|&i|d.channels[i].clone()))}
+pub fn phase_controls(key:&Keyframe)->Vec<Control>{let mut controls=key.puppet_controls.clone();with_declarations(key,|d|controls.extend(d.channels.iter().map(|v|v.control)));controls}
+pub fn exposed(key:&Keyframe,c:Control)->bool{key.puppet_controls.contains(&c)||declared_channel(key,c).is_some()}
 pub fn ready(sym: &Symbol) -> bool { sym.kind == SymbolKind::MovieClip && sym.usd.is_none() && label_layer(&sym.timeline).is_some() }
 pub(crate) fn visible_layer(tl: &Timeline, id: LayerId) -> bool {
     tl.layers.iter().position(|l| l.id == id).is_some_and(|i| {
@@ -191,6 +267,7 @@ pub(crate) fn element_layer(tl: &Timeline, id: LayerId) -> bool {
 
 pub fn element_value(el: &Element, field: Field) -> Option<f32> {
     match field {
+        Field::ClipFrame => match &el.kind { ElementKind::Symbol{playback,..} => Some(playback.puppet_phase.unwrap_or(0) as f32), _=>None },
         Field::Motion(p) => {
             if matches!(el.kind, ElementKind::Camera) { return None; }
             if p == Property::Alpha { return Some(el.color.alpha() * 100.0); }
@@ -255,6 +332,7 @@ pub fn r285_channel_address(doc:&Document,sym:&Symbol,frame:u32,control:Control)
     channel_address_impl(doc,sym,frame,control,1)
 }
 fn channel_address_impl(doc:&Document,sym:&Symbol,frame:u32,control:Control,address_version:u8)->String {
+    if let Some(c)=phase(&sym.timeline,frame).and_then(|k|declared_channel(k,control)){return if matches!(control.field,Field::Custom{kind:2,..}){format!("#{}.{}",c.name,control.field.label())}else{format!("#{}",c.name)};}
     let legacy = legacy_channel_address(sym, control);
     // Escape delimiters without losing authored names or confusing them with numeric IDs.
     let segment = |name: &str| name.replace('%', "%25").replace('.', "%2E").replace('#', "%23");
@@ -321,6 +399,7 @@ fn channel_address_impl(doc:&Document,sym:&Symbol,frame:u32,control:Control,addr
 /// Source value as evaluated on this phase, and the target's name. Ignore missing or hidden
 /// targets rather than accidentally binding a different element after a source edit.
 pub fn source_value(doc: &Document, sym: &Symbol, frame: u32, control: Control) -> Option<(String, f32)> {
+    if matches!(control.field,Field::Custom{..}) {let c=declared_channel(phase(&sym.timeline,frame)?,control)?;return Some((c.label,c.default));}
     let posed = sym.timeline.posed_instance();
     let tl = posed.as_ref();
     match control.target {
@@ -339,6 +418,7 @@ pub fn source_value(doc: &Document, sym: &Symbol, frame: u32, control: Control) 
             let name = if el.name.trim().is_empty() { format!("{} / #{}", l.name,id.0) }
                 else if matches!(&el.kind,ElementKind::Symbol{..}) {el.name.clone()}
                 else { format!("{} / {}",l.name,el.name) };
+            if control.field==Field::ClipFrame { child_movieclip(doc,sym,frame,control.target)?; }
             Some((name, element_value(&el,control.field)?))
         }
         Target::Native { id } => {
@@ -409,7 +489,7 @@ impl PuppetTrack {
         if frame>=last.frame as f32{return Some(last.value)}
         let i=self.keys.partition_point(|k|k.frame as f32<=frame);
         let (a,b)=(&self.keys[i-1],&self.keys[i]);
-        if matches!(self.control.field,Field::Motion(p) if p.is_stepped()){return Some(a.value);}
+        if matches!(self.control.field,Field::ClipFrame|Field::Custom{kind:1|3|4,..}) || matches!(self.control.field,Field::Motion(p) if p.is_stepped()){return Some(a.value);}
         Some(blend_value(self.control.field,a.value,b.value,a.ease.apply((frame-a.frame as f32)/(b.frame-a.frame) as f32)))
     }
     pub fn set(&mut self,frame:u32,value:f32){
@@ -428,7 +508,7 @@ impl PuppetTrack {
     }
 }
 fn blend_value(field:Field,a:f32,b:f32,t:f32)->f32{
-    if matches!(field,Field::JointConstraint|Field::JointEffector) || matches!(field,Field::Motion(p) if p.is_stepped()){return a;}
+    if matches!(field,Field::ClipFrame|Field::JointConstraint|Field::JointEffector|Field::Custom{kind:1|3|4,..}) || matches!(field,Field::Motion(p) if p.is_stepped()){return a;}
     let v=(a+(b-a)*t).clamp(*field.range().start(),*field.range().end());
     if field.accepts(v){v}else if t<0.5{a}else{b}
 }
@@ -470,7 +550,7 @@ pub fn classic_values_in(doc:&Document,symbol:crate::SymbolId,a:&MovieClipTiming
     let Some(frame)=a.puppet_phase else{return a.puppet_values.clone()};
     let Some(key)=phase(&sym.timeline,frame) else{return a.puppet_values.clone()};
     classic_values_resolved(a,b,pr,|name,c|{
-        if name!=key.label||!key.puppet_controls.contains(&c){return None;}
+        if name!=key.label||!(exposed(key,c)||c.field==Field::ClipFrame){return None;}
         let value=source_value(doc,sym,frame,c)?.1;
         c.field.accepts(value).then_some(value)
     })
@@ -544,10 +624,10 @@ impl<'a> Scope<'a> {
         Some(Self { key: phase(&sym.timeline,frame)?, values: &timing.puppet_values, external:&[] })
     }
     fn values(self, target: Target) -> impl Iterator<Item=(Field,f32)> + 'a {
-        self.key.puppet_controls.iter().filter(move |c| c.target == target).filter_map(move |c| {
+        self.key.puppet_controls.iter().filter(move |c| c.target == target && c.field!=Field::ClipFrame).filter_map(move |c| {
             let v = self.values.iter().rev().find(|v| v.phase == self.key.label && v.control == *c)?.value;
             c.field.accepts(v).then_some((c.field,v))
-        })
+        }).chain(self.values.iter().rev().find(|v|v.phase==self.key.label && v.control.target==target && v.control.field==Field::ClipFrame && v.control.field.accepts(v.value)).map(|v|(v.control.field,v.value)))
     }
     pub(crate) fn with_external(self,external:&'a [(ElementId,anicraft_geom::Affine)])->Self{
         Self{external,..self}
@@ -651,6 +731,7 @@ impl<'a> Scope<'a> {
             let mut alpha = None;
             for (field,value) in values {
                 match field {
+                    Field::ClipFrame => if let ElementKind::Symbol{playback,..}=&mut el.kind { playback.puppet_phase=Some(value as u32); },
                     Field::Motion(p) if p.is_transform() => { props.set(p,value); transform = true; position |= matches!(p,Property::X|Property::Y); }
                     Field::Motion(Property::Alpha) => alpha = Some(value/100.0),
                     Field::Motion(p) if p.style().is_some() => { props.set(p,value); if let Some(s) = p.style() { if !styles.contains(&s) { styles.push(s); } } }

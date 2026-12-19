@@ -888,6 +888,19 @@ pub(crate) fn description_has_keyboard(ctx: &egui::Context) -> bool {
 // follow exactly the same path as keyboard clipboard events.
 pub(crate) fn description_begin(ui:&egui::Ui,id:egui::Id,writable:bool) {
     use egui::Event;
+    // Snapshot before TextEdit sees the secondary press: its cursor may move
+    // before the context menu is opened on release.
+    let rect=ui.data(|d|d.get_temp::<egui::Rect>(id.with("description_rect")));
+    let secondary=ui.input(|i|i.events.iter().any(|event|matches!(event,
+        Event::PointerButton{pos,button:egui::PointerButton::Secondary,pressed:true,..}
+        if rect.is_some_and(|r|r.contains(*pos)))));
+    if secondary {
+        if let Some(range)=egui::TextEdit::load_state(ui.ctx(),id).and_then(|st|st.cursor.char_range()) {
+            ui.data_mut(|d|d.insert_temp(id.with("description_selection"),range));
+        }
+        ui.data_mut(|d|d.insert_temp(id.with("description_secondary"),true));
+        ui.memory_mut(|m|m.request_focus(id));
+    }
     let pending=id.with("description_clipboard");
     let action=ui.data_mut(|d|d.remove_temp::<Option<(Event,egui::text::CCursorRange)>>(pending).flatten());
     if let Some((event,range))=action && (writable || matches!(&event,Event::Copy)) {
@@ -898,21 +911,40 @@ pub(crate) fn description_begin(ui:&egui::Ui,id:egui::Id,writable:bool) {
         ui.memory_mut(|m|m.request_focus(id));
         ui.input_mut(|i|i.events.push(event));
     }
+    if ui.memory(|m|m.has_focus(id)) {
+        ui.data_mut(|d|d.insert_temp(egui::Id::unique(DESCRIPTION_FOCUS),id));
+    }
     crate::text_clipboard::prepare_text_keys(ui,id,!writable);
 }
 
 pub(crate) fn description_menu(ui:&egui::Ui,response:&egui::Response,writable:bool) {
     use egui::Event;
     let id=response.id;
-    if response.has_focus() {
+    ui.data_mut(|d|d.insert_temp(id.with("description_rect"),response.rect.intersect(ui.clip_rect())));
+    let selection=id.with("description_selection");
+    let secondary=ui.data(|d|d.get_temp::<bool>(id.with("description_secondary"))).unwrap_or(false);
+    let menu_open=ui.data_mut(|d|d.remove_temp::<bool>(id.with("description_menu_open"))).unwrap_or(false);
+    if response.clicked() || response.drag_started() || response.secondary_clicked() { response.request_focus(); }
+    if response.has_focus() || response.clicked() || response.drag_started() || response.secondary_clicked() {
         ui.data_mut(|d|d.insert_temp(egui::Id::unique(DESCRIPTION_FOCUS),id));
     }
-    let selection=id.with("description_selection");
+    if secondary || response.secondary_clicked() || (menu_open && !response.clicked() && !response.drag_started()) {
+        if let Some(range)=ui.data(|d|d.get_temp::<egui::text::CCursorRange>(selection)) {
+            if let Some(mut state)=egui::TextEdit::load_state(ui.ctx(),id) {
+                state.cursor.set_char_range(Some(range));
+                state.store(ui.ctx(),id);
+            }
+        }
+        if !ui.input(|i|i.pointer.button_down(egui::PointerButton::Secondary)) {
+            ui.data_mut(|d|d.remove_temp::<bool>(id.with("description_secondary")));
+        }
+    }
     if let Some(range)=egui::TextEdit::load_state(ui.ctx(),id).and_then(|state|state.cursor.char_range())
-        && response.has_focus() && !response.secondary_clicked() {
+        && response.has_focus() && !secondary && !menu_open && !response.secondary_clicked() {
         ui.data_mut(|d|d.insert_temp(selection,range));
     }
     response.context_menu(|ui|{
+        ui.data_mut(|d|d.insert_temp(id.with("description_menu_open"),true));
         let range=ui.data(|d|d.get_temp::<egui::text::CCursorRange>(selection))
             .or_else(||egui::TextEdit::load_state(ui.ctx(),id).and_then(|state|state.cursor.char_range()))
             .unwrap_or_else(||egui::text::CCursorRange::one(egui::text::CCursor::new(0)));
@@ -966,6 +998,31 @@ fn description_props(app: &mut App, ui: &mut egui::Ui, address: Value, mut value
         });
 }
 
+#[cfg(all(feature="python",not(target_arch="wasm32")))]
+fn puppet_trust_button(app:&mut App,ui:&mut egui::Ui,address:Value,description:&str,symbol_description:&str,source:&str) {
+    use anicraft_engine::doc::puppet_trust as trust;
+    ui.menu_button("Trust key…", |ui| {
+        ui.label("Authorize this exact phase Description and Python module locally. Keep trust folders private. Editing the code or Description requires a new blob.");
+        for dir in trust::directories() {
+            if ui.button(format!("Create / replace key in {}",dir.display())).clicked() {
+                let result=(|| -> Result<(),String> {
+                    let mut root=if description.trim().is_empty(){json!({})}else if description.trim_start().starts_with('{'){serde_json::from_str::<Value>(description).map_err(|e|e.to_string())?}else{json!({"description":description})};
+                    if !root.is_object(){return Err("Description must be an object".into());}
+                    root["trust key"]=json!(trust::new_key()?);
+                    let text=serde_json::to_string_pretty(&root).map_err(|e|e.to_string())?;
+                    let path=trust::create(dir,&text,symbol_description,source)?;
+                    let mut params=address.clone();params["text"]=json!(text);
+                    if app.run("description.set",params).is_none(){let _=std::fs::remove_file(path);return Err("Could not update Description".into());}
+                    app.status_ok(format!("Puppet trust blob saved: {}",path.display()));
+                    Ok(())
+                })();
+                if let Err(e)=result{app.status_err(e);}
+                ui.close();
+            }
+        }
+    });
+}
+
 /// Frame Python is edited separately from Actions and Description, and never runs here.
 fn frame_python_props(app: &mut App, ui: &mut egui::Ui, address: Value, source: &str, writable: bool) {
     let id = egui::Id::unique(("frame_python", app.s.object_document_id, address.to_string()));
@@ -977,32 +1034,35 @@ fn frame_python_props(app: &mut App, ui: &mut egui::Ui, address: Value, source: 
     let mut close = false;
     let mut save = false;
     if let Some(code) = draft.as_mut() {
-        egui::Modal::new(id.with("dialog")).show(ui.ctx(), |ui| {
-            ui.set_width(680.0_f32.min(ui.ctx().content_rect().width() - 40.0).max(200.0));
+        let (dismiss, _) = crate::windows::question(ui.ctx(),id.with("dialog"),"Frame Python module",[730.,560.],|ui| {
+            let area = ui.ctx().content_rect();
+            let native = ui.ctx().viewport_id() != egui::ViewportId::ROOT;
+            ui.set_width(if native { ui.available_width() } else { (area.width()-48.0).max(200.0) });
             ui.heading("Frame Python module");
             ui.label("Defines functions for explicit Puppet calls. Editing does not execute the module.");
             let editor_id = id.with("editor");
-            if ui.memory(|m| m.has_focus(editor_id)) {
-                ui.input_mut(|i| crate::text_clipboard::normalize_edit_events(&mut i.events, !writable, crate::platform::clipboard_text));
-            }
-            egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(420.0).show(ui, |ui| {
-                let mut text = egui::TextEdit::multiline(code).id(editor_id).code_editor().desired_rows(18).desired_width(f32::INFINITY).interactive(writable);
+            let height = (if native { ui.available_height() } else { area.height()-100.0 } - 40.0).max(60.0);
+            let width = (ui.available_width()-14.0).max(1.0);
+            egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(height).auto_shrink([false,false]).show(ui, |ui| {
+                description_begin(ui, editor_id, writable);
+                let mut text = egui::TextEdit::multiline(code).id(editor_id).code_editor().desired_width(width).min_size(egui::vec2(width,height)).interactive(writable);
                 #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
                 let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| ui.fonts_mut(|f| f.layout_job(crate::python::frame_python_job(buf.as_str(), wrap)));
                 #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
                 { text = text.layouter(&mut layouter); }
                 let response = ui.add(text);
-                if response.has_focus() { ui.data_mut(|d| d.insert_temp(egui::Id::unique(DESCRIPTION_FOCUS), editor_id)); }
+                description_menu(ui, &response, writable);
             });
             ui.horizontal(|ui| {
                 if ui.button("Cancel").clicked() { close = true; }
                 if ui.add_enabled(writable, egui::Button::new("Save")).clicked() { save = true; }
             });
         });
-        if save && writable {
+        close |= dismiss;
+        if save && writable && !dismiss {
             let mut params = address;
             params["source"] = json!(code);
-            if app.run("frame.python.set", params).is_some() { close = true; }
+            if app.run("frame.python.set", params).is_some() { app.status_ok("Frame Python module saved"); }
         }
     }
     if close { draft = None; }
@@ -3596,6 +3656,11 @@ fn frame_props(app: &mut App, ui: &mut egui::Ui, layer: &anicraft_engine::doc::L
                 if let Some(symbol) = app.s.editing_symbol() {
                     let writable = app.s.doc.library.iter().any(|s| s.id == symbol);
                     description_props(app, ui, json!({"symbol": symbol.0, "layer": layer.id.0, "frame": k.start}), k.description.clone(), writable);
+                    #[cfg(all(feature="python",not(target_arch="wasm32")))]
+                    if writable {
+                        let symbol_description=app.s.doc.symbol(symbol).filter(|sym| anicraft_engine::doc::puppet::label_layer(&sym.timeline).is_some_and(|l|l.id==layer.id)).map(|sym|sym.description.clone());
+                        if let Some(desc)=symbol_description { puppet_trust_button(app,ui,json!({"symbol":symbol.0,"layer":layer.id.0,"frame":k.start}),&k.description,&desc,&k.python_source); }
+                    }
                     frame_python_props(app, ui, json!({"symbol": symbol.0, "layer": layer.id.0, "frame": k.start}), &k.python_source, writable);
                 } else if app.s.editing.is_empty() {
                     let scene = app.s.scene;

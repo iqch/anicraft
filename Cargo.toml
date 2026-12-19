@@ -115,7 +115,7 @@ repository.workspace = true
 default-run = "anicraft"
 
 [features]
-python = ["dep:pyo3", "dep:scoped-tls-hkt"]
+python = ["dep:pyo3", "dep:scoped-tls-hkt", "anicraft-doc/puppet-python"]
 # Plays sound during stage playback. Off: playback is silent (for builders without ALSA headers).
 default = ["sound-output", "gpu-stage"]
 sound-output = ["dep:cpal"]

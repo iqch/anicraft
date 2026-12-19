@@ -16,7 +16,7 @@ use crate::theme::{self, FORM_LABEL_DIALOG, T, TARGET, Type, font, form_row, tex
 use anicraft_engine::cmds_audio_keys::{self as keys, DEFAULT_SMOOTHING, DEFAULT_THRESHOLD, KeyProperty, LevelSettings, MAX_STEP, Output, Source};
 use anicraft_engine::doc::audio::analysis::{Channel, LipOptions, MAX_HOLD, MAX_SMOOTHING, Viseme};
 use anicraft_engine::doc::{Element, ElementKind, LayerKind, Symbol, SymbolKind};
-use egui::{Align2, Key, Rect, Sense, Stroke, pos2, vec2};
+use egui::{Align2, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 
 /// The engine's English for what the dialog lists, for the catalogs: translated where drawn.
@@ -444,8 +444,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         Kind::Lips => "lip_sync",
     });
     // Beside the stage, with no dimming, so the preview stays in view.
-    let area = egui::Modal::default_area(id).anchor(egui::Align2::RIGHT_TOP, [-10.0, 72.0]);
-    egui::Modal::new(id).area(area).backdrop_color(egui::Color32::TRANSPARENT).show(ctx, |ui| {
+    let (esc, enter) = crate::windows::question(ctx,id,"Audio",[540.,540.],|ui| {
         ui.set_width(430.0);
         ui.label(text(Type::Title, match d.kind {
             Kind::Keys => tr!("Convert Audio to Keyframes"),
@@ -546,7 +545,6 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         ui.add_space(2.0);
         ui.label(text(Type::Caption, tr!("Enter applies · Esc cancels · one undo step")));
     });
-    let (esc, enter) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::Escape), i.consume_key(egui::Modifiers::NONE, Key::Enter)));
     cancel |= esc;
     ok |= enter && !cancel;
     let frame = d.frame;

@@ -5039,7 +5039,7 @@ impl App {
         let mut submit = false;
         let mut cancel = false;
         let title = crate::i18n::t(p.title);
-        crate::windows::new(ctx, title).id(egui::Id::unique(("prompt", p.title))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, -80.0]).show(ctx, |ui| {
+        crate::windows::new(ctx, title).modal().id(egui::Id::unique(("prompt", p.title))).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, -80.0]).show(ctx, |ui| {
             ui.set_min_width(360.0);
             let r = ui.add(egui::TextEdit::singleline(&mut p.text).desired_width(f32::INFINITY)).named(title);
             if p.focus {
@@ -5054,7 +5054,7 @@ impl App {
                 if ui.button(tr!("OK")).clicked() {
                     submit = true;
                 }
-                if ui.button(tr!("Cancel")).clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
+                if ui.button(tr!("Cancel")).clicked() || crate::windows::cancelled(ui) {
                     cancel = true;
                 }
             });
@@ -5346,6 +5346,7 @@ impl App {
         self.frame(ui);
         #[cfg(all(windows, feature = "python"))]
         if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
+            crate::win_tool_windows::finish(ui.ctx());
             crate::win_tool_windows::root_dialog(self.modal_open() || self.key_capture.is_some() || self.recovery.show);
         }
         // A few frames drawn: the window started (#207).

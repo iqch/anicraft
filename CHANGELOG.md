@@ -1,3 +1,51 @@
+AC-R316 — Insert auto as a JSON boolean true; highlight supported tag buttons in #009900. Resolve animation status using the selected instance layer, including authored Puppet overrides at ordinary timeline keys and sampled Classic Tween channels.
+
+AC-R315 — Retain Puppet selection, channel rows and resolved inspector tabs across UI passes until document revision, frame or selection context changes. Ignore unchanged numeric slider samples and commit settled edits as discrete commands. Automatic Python evaluation remains unchanged.
+
+AC-R314 — Debounce interactive Puppet widget edits for 250 ms after the last change, with no commit while a pointer button is held. Draft values remain visible; accepted changes are committed after onChange. Automatic evaluation and Stage transforms retain their existing behavior.
+
+AC-R313 — Restore automatic Puppet callback Row initialization and enum/bool metadata and typed event values lost in R312; retain process-wide Python trust setting.
+
+AC-R312 — `ANICRAFT_TRUST_PUPPET_PYTHONCODE=1` grants process-wide Puppet Python approval without prompts or trust blobs, including actions, interactive onChange and automatic evaluation in Python-enabled builds. Callback return values, errors and layout validation remain effective. Set only for trusted documents; code executes with local permissions. Restart to change the setting.
+
+AC-R311 — Stage selection skips unused Free Transform calculations, limits merge-shape lookup to selection and hover, skips stipple preparation for symbols, and reuses motion previews and single-selection bounds.
+
+AC-R310 — Share selected layer evaluation within each Puppet UI pass. Cache parsed layouts and onscreen descriptors by exact description text, index live values and tracks, and throttle icon filesystem lookups (including misses) to once per second per icon.
+
+AC-R309 — Puppet numeric sliders use remaining row width before the value field. Motion track keys use #009900, sampled track values #779900; color swatches retain their color with a status outline. Double-click value widgets replaces Reset buttons and uses the existing reset command. Addressless widgets reset to their session default.
+
+AC-R308 — Puppet groups accept an optional icon using the standard PNG/SVG lookup and 20-point size. Missing icons are omitted without a placeholder.
+
+AC-R307 — Resolve phase-local #channel addresses separately from geometry addresses; report missing or invalid declarations and incompatible widgets explicitly. Existing channel declarations and keys are not modified.
+
+AC-R306 — Set `"onscreen": true` on a Puppet controls entry to show it over the Stage when its instance is selected. Drag the left grip to move it independently of the artwork. The panel remains available.
+
+<!-- AC-R305: Puppet enum and bool declarations, dropdown/checkbox, stepped keys and typed Python values. Enum strings use stable 24-bit scalar codes; colliding declarations are rejected. Removed choices display Missing value. -->
+<!-- AC-R304 — Puppet JSON controls support optional slider:true for scalar int/float widgets alongside the numeric editor. Slider bounds intersect field, declared channel and widget limits; integer sliders use whole steps. Unbounded controls without usable limits retain the numeric editor. Addressless float controls require lim for a slider. Existing validation and key writing are reused. -->
+
+AC-R303 — Puppet UI Editor places path, Save, Reload, Overwrite and validation/dirty status in the header, reclaiming editor height. Confirmation prompts remain below the editor.
+
+AC-R302 — Local Puppet trust blobs: phase Description `trust key` identifies a 256-bit random key. The blob binds exact phase and symbol Description plus Python module by SHA-256. Local trusted directories are configured with ANICRAFT_TRUST_BLOBS (platform path list); current directory fallback when unset. Positive and negative decisions are cached per exact content for the process. Trust key menu on writable Puppet label frames creates a new blob and updates Description. Covers button actions, interactive validators and automatic evaluation. Keep directories writable only by trusted users; blobs are local approval records, not signatures. Restart to revoke or discover externally added blobs; changes to bound content require a new approval.
+
+AC-R301 — On Windows with Python, floating panels, Test Movie and dialogs use separate owned windows. They stay above AniCraft without global topmost. Modal dialogs block input to the owner and sibling tools until dismissal. Embedded hosts retain the in-editor fallback.
+
+AC-R300 — Puppet UI Editor reuses rows and draft validation across unchanged repaints. Save and Overwrite revalidate live data. Phase declarations use a per-thread index. Auto callback clip enumeration samples each eligible posed layer once per traversal.
+
+<!-- AC-R299: Puppet UI Editor offers confirmed Reload and Overwrite recovery. Overwrite validates the draft against the live phase, preserves all other Description fields, and refuses if controls changed again after confirmation was requested. Reload discards the draft only after confirmation. -->
+<!-- R298: auto onChange old is the last successful sampled value per document, instance path, phase and callback/control identity; first sample uses None. Identical consecutive inputs reuse output; history is bounded to 256 entries. Parallel sampling order is not timeline order. -->
+<!-- R297: shared Puppet address resolver, document-session approval and bounded evaluation memoization. Auto callbacks receive the declared/source default as old, not the previous timeline sample. Evaluation proxies support channels and clips, not live document editing. -->
+### AC-R293 — Static NURBS topology
+
+AC-R293: a sole first-frame native CV key no longer blocks topology edits. Static CV channels of the edited contour are folded into authored geometry before insertion, append or removal; multi-frame CV tracks and instance overrides retain their topology guard.
+
+### AC-R292 — Native NURBS layer transfer
+
+Native NURBS Move to Layer accepts artwork hosts with a child LayerRig on either side. The object retains its ID, authored animation and attachments; modern skinning follows the destination host, not the source skeleton. Legacy rig-parent compatibility and other transfer guards remain.
+
+# AC-R291 — Attachments on rigged layers
+
+Pasted and Debris creation (including new Debris phases) accepts rigged artwork layers and bone-bound native curves. Attachments are authored in sampled pre-skinning coordinates and follow the base deformation; the base retains its anchors. Independent source anchors are not transferred. Other conversion operations retain their rig restrictions. Locked/hidden layers, routing and instance override guards remain.
+
 # AC-R290 — Python host idle scheduling
 
 - Stop unconditional 16 ms host repaint; schedule according to pending asyncio and Qt work. Preserve Qt event servicing and wake on new work.
@@ -2927,3 +2975,28 @@ SVG/Lottie/video export, plug-ins and installers (milestones M2 to M8 in `docs/r
 ### AC-R285 — Puppet clip selector and attachment addresses
 
 Named Pasted/Debris addresses use the attachment name; previous readable addresses and serialized IDs remain accepted. JSON `type: "clip"` selects a named host MovieClip for an exposed Effector channel. `opt` accepts a string or array; `effector` takes precedence over `local` (default) and includes None/Revert where applicable. Local displays layer.clip paths.
+
+## AC-R294 — Puppet child clips and script controls
+
+`puppet.clips["eye"].frame = 2` selects zero-based child frame; `.phase = "Closed"` selects a named phase. Direct child instance names must be unique. Frame overrides are instance-local and stepped. Addressless `float`, `vec2`, `rgb`, `rgba` controls require `default` and `python:onChange`; their widget values are session-local, not document channels. Callback side effects can author ordinary instance keys.
+
+### AC-R295 — declared Puppet channels (partial implementation)
+
+Phase Description accepts `channels`, with `type` (`float`, `int`, `color`), `name`, `lim`, `default`, and `label`. Declared scalar channels use `#name`; RGBA components use `#name.R` through `#name.A`, and a color widget can bind `#name`. Existing Puppet override and motion track storage is reused. Integer interpolation is stepped. Limits are checked on writes. Invalid declarations are skipped. The Python collection exposes scalar channels and an RGBA lookup by `#name`. Automatic evaluation-time Python callbacks (`auto`) are NOT implemented in this revision; interactive callbacks retain their existing behavior. No build or tests were run.
+
+### AC-R296
+- Added opt-in evaluation-time Puppet Python callbacks (`auto: true`) in the shared document evaluator. Evaluation writes are transient; authored keys are untouched. Desktop Python approval or explicit headless environment opt-in is required. Callbacks run per evaluation with old=None, including random access; only the evaluation-local channels and child clips are supported. No build or runtime verification performed.
+
+
+AC-R318 — Preserve text selection before secondary pointer input, restore it for context-menu clipboard commands, and explicitly retain text-editor keyboard focus for Puppet UI and shared metadata editors.
+
+AC-R317 — Automatic Puppet callbacks honor the same local trust blobs as interactive callbacks. Process-wide trust remains supported.
+
+
+AC-R319 — PuppetClip.frame accepts in-range float samples and truncates them to an integer frame in both automatic and interactive Python contexts. Boolean, nonfinite and out-of-range values remain invalid. This addresses direct assignment of interpolated float channels to child frames; the reported callback has not been supplied or verified.
+
+AC-R320 — Frame Python module editor uses shared clipboard and selection-preserving context menu, fills available dialog space and remains open after Save. Explicit int conversion in the reported eyeOpen callback rules out direct float assignment as the reported auto issue.
+
+AC-R321 — Player traversal, controller overlays and child picking apply transient Puppet auto output after host tween sampling, including child clip frames. Empty phase controls fall back to the symbol layout.
+
+AC-R322 — An automatic callback that raises or returns False loses its own writes only. Invalid output values are skipped individually. Puppet Controls → Auto · last evaluation shows the last recorded inputs, child frame writes and errors for the instance and phase. Opening it never runs Python.

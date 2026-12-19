@@ -340,7 +340,7 @@ fn own_window(app: &mut App, ctx: &egui::Context) -> Asked {
     if let Some(at) = place.at.filter(|_| crate::platform::window_positions()) {
         builder = builder.with_position(at);
     }
-    let builder = crate::platform::secondary_window(builder);
+    let builder = crate::windows::owned(crate::platform::secondary_window(builder), viewport_id(), &title(tm), false);
     // The window's surface is set up and drawn inside the call (ADR 0105).
     let _paused = crate::gpu_stage::paused();
     ctx.show_viewport_immediate(viewport_id(), builder, |ui, class| {
@@ -388,7 +388,7 @@ fn inside(app: &mut App, ctx: &egui::Context, why: crate::platform::Inside) -> A
     let default_h = default_w * sh / sw.max(1.0) + 190.0;
     let title = title(tm);
     let note = why.note().map(crate::i18n::t);
-    let win = crate::windows::new(ctx, title.clone())
+    let win = crate::windows::embedded(ctx, title.clone())
         .id(egui::Id::unique("test_movie"))
         .open(&mut shown)
         .collapsible(false)

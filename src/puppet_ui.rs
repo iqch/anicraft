@@ -1,6 +1,6 @@
 //! Puppet authoring is a view mode. Declarations and values are normal document commands.
 use crate::app::App;
-use anicraft_engine::doc::{Element, ElementKind, Property, SymbolKind, Channel, FilterParam, FilterProp, puppet::{self, Control, Field, Target}};
+use anicraft_engine::doc::{Element, ElementKind, Property, SymbolKind, puppet::{self, Control, Field, Target}};
 use serde_json::json;
 #[path = "puppet_layout.rs"]
 mod layout;
@@ -102,45 +102,23 @@ pub fn selectability(app:&mut App,ui:&mut egui::Ui,e:&Element){
     let mut on=phase.puppet_selectable.contains(&target);
     if ui.checkbox(&mut on,"Selectable in Puppet mode").on_hover_text("Select and manipulate this child from a placed Puppet, on this phase only. Only exposed properties can change.").changed(){app.run("puppet.set_selectable",json!({"target":target,"enabled":on}));}
 }
-#[derive(Clone)]
-struct Row{control:Control,address:String,name:String,default:f32,value:Option<f32>,key:bool}
-impl Row{fn shown(&self)->f32{self.value.unwrap_or(self.default)}}
+use anicraft_engine::doc::puppet_address::Row;
+
 // A group is kept in component order. Color units specify each channel's maximum.
-fn group(field:Field)->Option<(String,Vec<Field>,Option<Vec<f32>>)> {
-    use Property as P;use Field as F;
-    let motion=|a:&[Property]|a.iter().copied().map(F::Motion).collect::<Vec<_>>();
-    Some(match field{
-        F::Motion(P::X|P::Y)=>("Position".into(),motion(&[P::X,P::Y]),None),
-        F::Motion(P::ScaleX|P::ScaleY)=>("Scale".into(),motion(&[P::ScaleX,P::ScaleY]),None),
-        F::Motion(P::TintRed|P::TintGreen|P::TintBlue)=>("Tint color".into(),motion(&[P::TintRed,P::TintGreen,P::TintBlue]),Some(vec![255.0;3])),
-        F::Motion(P::RedMultiplier|P::GreenMultiplier|P::BlueMultiplier|P::AlphaMultiplier)=>("Color multipliers".into(),motion(&P::ADVANCED[..4]),None),
-        F::Motion(P::RedOffset|P::GreenOffset|P::BlueOffset|P::AlphaOffset)=>("Color offsets".into(),motion(&P::ADVANCED[4..]),None),
-        F::JointColor(_)=>("Joint color".into(),(0..4).map(F::JointColor).collect(),Some(vec![1.0;4])),
-        F::FillComponent(_)=>("Fill color".into(),(0..4).map(F::FillComponent).collect(),Some(vec![1.0;4])),
-        F::StrokeComponent(_)=>("Stroke color".into(),(0..4).map(F::StrokeComponent).collect(),Some(vec![1.0;4])),
-        F::Attachment{target,param:puppet::AttachmentParam::Color(_)}=>{
-            let fields:Vec<_>=(0..4).map(|i|F::Attachment{target,param:puppet::AttachmentParam::Color(i)}).collect();
-            (format!("{} · Color",fields[0].label().trim_end_matches(" · R")),fields,Some(vec![1.0;4]))
-        }
-        F::NativeControl{curve,index,component:0|1}=>(format!("Curve {curve} · CV {} position",index+1),(0..2).map(|component|F::NativeControl{curve,index,component}).collect(),None),
-        F::NativeControl{curve,index,component:3..=6}=>(format!("Curve {curve} · CV {} color",index+1),(3..7).map(|component|F::NativeControl{curve,index,component}).collect(),Some(vec![1.0;4])),
-        F::Motion(P::Filter(f))=>if let Some((color,_))=f.param.color(){
-            (format!("Filter {} · {}",f.slot+1,color.key()),Channel::ALL.map(|ch|F::Motion(P::Filter(FilterProp{slot:f.slot,param:FilterParam::Color(color,ch)}))).to_vec(),Some(vec![255.0,255.0,255.0,100.0]))
-        }else if matches!(f.param,FilterParam::BlurX|FilterParam::BlurY){
-            (format!("Filter {} · Blur",f.slot+1),[FilterParam::BlurX,FilterParam::BlurY].map(|param|F::Motion(P::Filter(FilterProp{slot:f.slot,param}))).to_vec(),None)
-        }else{return None},
-        _=>return None,
-    })
-}
+use anicraft_engine::doc::puppet_address::group;
 fn send_values(app:&mut App,rows:&[Row],values:&[f32]){
     if rows.len()!=values.len()||rows.iter().zip(values).any(|(r,v)|!r.control.field.accepts(*v)){return;}
     let edits: Vec<_> = rows.iter().zip(values).map(|(r,v)| (r.control,Some(*v))).collect();
     if !validation::allow(app, &edits) { return; }
     let data:Vec<_>=edits.iter().map(|(control,value)|json!({"control":control,"value":value})).collect();
-    crate::panels::live(app,"Puppet value","element.set_puppet_values",json!({"values":data}));
+    app.run("element.set_puppet_values",json!({"values":data}));
 }
-fn numeric(ui:&mut egui::Ui,row:&Row,compact:bool,limits:Option<[f32;2]>)->(f32,bool){
-    let mut v=row.shown();let unit=row.control.field.unit();
+fn value_background(ui:&mut egui::Ui, rows:&[Row]) {
+    let color=if rows.iter().all(|r|r.key) {Some(egui::Color32::from_rgb(0,153,0))} else if rows.iter().any(|r|r.animated) {Some(egui::Color32::from_rgb(119,153,0))} else {None};
+    if let Some(c)=color { let w=&mut ui.visuals_mut().widgets; for v in [&mut w.inactive,&mut w.hovered,&mut w.active,&mut w.open] {v.bg_fill=c;v.weak_bg_fill=c;} }
+}
+fn numeric(ui:&mut egui::Ui,row:&Row,compact:bool,limits:Option<[f32;2]>,initial:Option<f32>)->(f32,bool,bool){
+    let mut v=initial.unwrap_or_else(||row.shown());let unit=row.control.field.unit();
     let range=row.control.field.range();
     let range=if let Some([lo,hi])=limits { (*range.start()).max(lo)..=(*range.end()).min(hi) } else {range};
     let speed=match row.control.field {
@@ -151,20 +129,44 @@ fn numeric(ui:&mut egui::Ui,row:&Row,compact:bool,limits:Option<[f32;2]>)->(f32,
     let mut drag=crate::numeric_drag::DragValue::new(&mut v).speed(speed).range(range).clamp_existing_to_range(false);
     if !unit.is_empty(){drag=drag.suffix(format!(" {unit}"));}
     if compact{let label=match row.control.field{Field::Motion(Property::X|Property::ScaleX)=>"X",Field::Motion(Property::Y|Property::ScaleY)=>"Y",Field::NativeControl{component:0,..}=>"X",Field::NativeControl{component:1,..}=>"Y",_=>""};if !label.is_empty(){drag=drag.prefix(format!("{label} "));}}
-    let changed=ui.add(drag).on_hover_text(row.control.field.label()).changed();(v,changed)
+    if matches!(row.control.field,Field::Custom{kind:1,..}){drag=drag.speed(1.0).max_decimals(0);}
+    let response=ui.scope(|ui|{value_background(ui,std::slice::from_ref(row));ui.add(drag)}).inner.on_hover_text(row.control.field.label());let reset=response.double_clicked();if reset {response.surrender_focus();} if matches!(row.control.field,Field::Custom{kind:1,..}){v=v.round();}(v,response.changed()&&!reset,reset)
 }
 fn controls_row(app:&mut App,ui:&mut egui::Ui,label:&str,rows:&[Row],color:Option<&[f32]>,in_motion:bool,limits:Option<[f32;2]>){
     ui.horizontal_wrapped(|ui| controls_inline(app,ui,label,rows,color,in_motion,limits));
 }
 fn controls_inline(app:&mut App,ui:&mut egui::Ui,label:&str,rows:&[Row],color:Option<&[f32]>,in_motion:bool,limits:Option<[f32;2]>){
-    controls_inline_impl(app,ui,label,rows,color,in_motion,limits,true);
+    controls_inline_impl(app,ui,label,rows,color,in_motion,limits,true,None);
 }
 fn clip_controls_inline(app:&mut App,ui:&mut egui::Ui,label:&str,rows:&[Row],in_motion:bool,effector:bool){
-    controls_inline_impl(app,ui,label,rows,None,in_motion,None,effector);
+    controls_inline_impl(app,ui,label,rows,None,in_motion,None,effector,None);
 }
-fn controls_inline_impl(app:&mut App,ui:&mut egui::Ui,label:&str,rows:&[Row],color:Option<&[f32]>,in_motion:bool,limits:Option<[f32;2]>,effector:bool){
+// Draft values stay in the UI until the gesture has ended and settled.
+const CHANGE_DELAY: f64 = 0.25;
+#[derive(Clone)]
+struct PendingValues { edits: Vec<Option<f32>>, time: f64 }
+fn queue_values(ui: &egui::Ui, id: egui::Id, edits: Vec<Option<f32>>) {
+    let time=ui.input(|i|i.time);
+    ui.data_mut(|d|d.insert_temp(id,PendingValues{edits,time}));
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(CHANGE_DELAY));
+}
+fn settled(ui:&egui::Ui, time:f64)->bool {
+    let (now,down)=ui.input(|i|(i.time,i.pointer.any_down()));
+    if down || now-time<CHANGE_DELAY {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(CHANGE_DELAY));
+        false
+    } else {true}
+}
+fn controls_inline_impl(app:&mut App,ui:&mut egui::Ui,label:&str,rows:&[Row],color:Option<&[f32]>,in_motion:bool,limits:Option<[f32;2]>,effector:bool,slider:Option<([f32;2],bool)>){
     let controls:Vec<_>=rows.iter().map(|r|r.control).collect();
     ui.push_id((controls.first(),label),|ui|{
+            let Some(parent)=view_selection(app,ui) else{return};
+            let id=ui.make_persistent_id(("settled_values",app.s.object_document_id,app.s.scene,app.s.frame,app.s.revision,parent.id.0,&controls));
+            let mut draft=rows.to_vec();
+            if let Some(p)=ui.data(|d|d.get_temp::<PendingValues>(id)) {
+                for (r,v) in draft.iter_mut().zip(p.edits) {r.value=v;}
+            }
+            let rows=draft.as_slice();
             ui.label(label).on_hover_text(rows.iter().map(|r| r.address.as_str()).collect::<Vec<_>>().join("\n")).context_menu(|ui| {
                 for r in rows {
                     ui.label(r.address.as_str());
@@ -175,14 +177,18 @@ fn controls_inline_impl(app:&mut App,ui:&mut egui::Ui,label:&str,rows:&[Row],col
                     }
                 }
             });
-            if let [row]=rows && matches!(row.control.field,Field::JointConstraint|Field::JointEffector){
+            let mut reset=false;
+            if let [row]=rows && matches!(row.control.field,Field::Custom{kind:3|4,..}) {
+                if matches!(row.control.field,Field::Custom{kind:4,..}) { let mut v=row.shown()!=0.0; let r=ui.scope(|ui|{value_background(ui,rows);ui.checkbox(&mut v,"")}).inner;reset=r.double_clicked();if r.changed()&&!reset{queue_values(ui,id,vec![Some(if v{1.0}else{0.0})]);} }
+                else { let current=row.shown(); let title=row.choices.iter().find(|(n,_)|*n as f32==current).map(|(_,s)|s.as_str()).unwrap_or("Missing value"); let response=ui.scope(|ui|{value_background(ui,rows);egui::ComboBox::from_id_salt("enum_choice").selected_text(title).show_ui(ui,|ui|{for (n,s) in &row.choices {if ui.selectable_label(*n as f32==current,s).clicked(){queue_values(ui,id,vec![Some(*n as f32)]);ui.close();}}}).response}).inner;reset=response.double_clicked(); }
+            }else if let [row]=rows && matches!(row.control.field,Field::JointConstraint|Field::JointEffector){
                 let mut options=Vec::new();
                 if row.control.field==Field::JointConstraint{
                     options.extend([(0.0,"Free".to_string()),(1.0,"Pinned".into()),(2.0,"Sticky".into())]);
                 }else{
                     if effector && row.default<0.0 {options.push((-1.0,"Internal".to_string()));}
                     if effector {options.push((0.0,"None".into()));}
-                    if let Some(parent)=selected_puppet(app){
+                    if let Some(parent)=view_selection(app,ui){
                         options.extend(puppet::effector_choices(&app.s.doc,app.s.timeline(),app.s.frame,parent.id)
                             .into_iter().map(|(id,name)|(id.0 as f32,if effector{name}else{name.replace(" / ",".")})));
                     }
@@ -190,28 +196,27 @@ fn controls_inline_impl(app:&mut App,ui:&mut egui::Ui,label:&str,rows:&[Row],col
                 let current=row.shown();
                 let title=options.iter().find(|(v,_)|*v==current).map(|(_,label)|label.clone())
                     .unwrap_or_else(||format!("Missing clip #{current}"));
-                egui::ComboBox::from_id_salt("joint_choice").selected_text(title).show_ui(ui,|ui|{
+                let response=ui.scope(|ui|{value_background(ui,rows);egui::ComboBox::from_id_salt("joint_choice").selected_text(title).show_ui(ui,|ui|{
                     for (v,mut name) in options{
                         if v<0.0 {name="Revert".into();}
                         if ui.selectable_label(v==current,name).clicked(){
                             if v<0.0{
-                                if validation::allow(app,&[(row.control,None)]){
-                                    app.run("element.set_puppet_values",json!({"values":[{"control":row.control,"value":null}]}));
-                                }
-                            }else{send_values(app,rows,&[v]);}
+                                queue_values(ui,id,vec![None]);
+                            }else{queue_values(ui,id,vec![Some(v)]);}
                             ui.close();
                         }
                     }
-                });
+                }).response}).inner;reset=response.double_clicked();
             }else if let Some(max)=color{
                 let mut rgba=[255u8;4];
                 for (i,r) in rows.iter().enumerate(){rgba[i]=(r.shown()/max[i]*255.0).round().clamp(0.0,255.0) as u8;}
-                let changed=if rows.len()==3{let mut rgb=[rgba[0],rgba[1],rgba[2]];let changed=crate::colour::button(ui,&mut rgb).changed();rgba[..3].copy_from_slice(&rgb);changed}else{crate::colour::button_alpha(ui,&mut rgba).changed()};
-                if changed{send_values(app,rows,&(0..rows.len()).map(|i|rgba[i] as f32/255.0*max[i]).collect::<Vec<_>>());}
+                let response=if rows.len()==3{let mut rgb=[rgba[0],rgba[1],rgba[2]];let response=crate::colour::button(ui,&mut rgb);rgba[..3].copy_from_slice(&rgb);response}else{crate::colour::button_alpha(ui,&mut rgba)};reset=response.double_clicked();if rows.iter().any(|r|r.key||r.animated){let c=if rows.iter().all(|r|r.key){egui::Color32::from_rgb(0,153,0)}else{egui::Color32::from_rgb(119,153,0)};ui.painter().rect_stroke(response.rect,2.0,egui::Stroke::new(2.0,c),egui::StrokeKind::Inside);}let changed=response.changed()&&!reset;
+                if changed{queue_values(ui,id,(0..rows.len()).map(|i|Some(rgba[i] as f32/255.0*max[i])).collect());}
             }else{
-                let mut changed=false;let mut values=Vec::new();
-                for r in rows{ui.push_id(r.control,|ui|{let (v,c)=numeric(ui,r,rows.len()>1,limits);values.push(v);changed|=c;});}
-                if changed{send_values(app,rows,&values);}
+                let mut changed=false;let mut values=Vec::new();let mut slider_value=None;
+                if let (Some((bounds,integer)),[r])=(slider,rows) {let mut v=r.shown();let reserve=ui.spacing().interact_size.x+24.0+if in_motion{28.0}else{0.0};if layout::numeric_slider(ui,&mut v,bounds,integer,reserve){slider_value=Some(v);changed=true;}}
+                for r in rows{ui.push_id(r.control,|ui|{let (v,c,d)=numeric(ui,r,rows.len()>1,limits,slider_value);values.push(v);changed|=c;reset|=d;});}
+                if changed&&!reset && values.iter().zip(rows).any(|(v,r)|*v!=r.shown()){queue_values(ui,id,values.into_iter().map(Some).collect());}
             }
             if in_motion{
                 let keyed=rows.iter().all(|r|r.key);
@@ -222,16 +227,20 @@ fn controls_inline_impl(app:&mut App,ui:&mut egui::Ui,label:&str,rows:&[Row],col
                     for (label,ease) in [("Linear","linear"),("Ease in","ease_in"),("Ease out","ease_out"),("Ease in/out","ease_in_out")]{if ui.button(label).clicked(){app.run("element.set_puppet_ease",json!({"controls":controls,"easing":ease}));ui.close();}}
                 });
             }
-            if rows.iter().any(|r|r.value.is_some()) && ui.small_button("Reset").clicked(){
-                let edits: Vec<_> = controls.iter().map(|c| (*c,None)).collect();
-                if validation::allow(app, &edits) {
-                    let values:Vec<_>=controls.iter().map(|c|json!({"control":c,"value":null})).collect();
-                    app.run("element.set_puppet_values",json!({"values":values}));
+            if reset && rows.iter().any(|r|r.value.is_some()){queue_values(ui,id,vec![None;rows.len()]);}
+            if rows.len()>1{ui.menu_button("…",|ui|{
+                for (index,r) in rows.iter().enumerate(){ui.horizontal(|ui|{ui.label(r.control.field.label());let (v,changed,reset)=numeric(ui,r,false,limits,None);if reset||changed{let mut edits=rows.iter().map(|r|r.value).collect::<Vec<_>>();edits[index]=if reset{None}else{Some(v)};queue_values(ui,id,edits);}});}
+            }).response.on_hover_text("Individual channels");}
+            if let Some(p)=ui.data(|d|d.get_temp::<PendingValues>(id)) {
+                if settled(ui,p.time) {
+                    ui.data_mut(|d|d.remove::<PendingValues>(id));
+                    let edits:Vec<_>=controls.iter().copied().zip(p.edits).collect();
+                    if edits.iter().all(|(c,v)|v.is_none_or(|v|c.field.accepts(v))) && validation::allow(app,&edits) {
+                        let data:Vec<_>=edits.iter().map(|(control,value)|json!({"control":control,"value":value})).collect();
+                        app.run("element.set_puppet_values",json!({"values":data}));
+                    }
                 }
             }
-            if rows.len()>1{ui.menu_button("…",|ui|{
-                for r in rows{ui.horizontal(|ui|{ui.label(r.control.field.label());let (v,changed)=numeric(ui,r,false,limits);if changed{send_values(app,std::slice::from_ref(r),&[v]);}});}
-            }).response.on_hover_text("Individual channels");}
     });
 }
 /// The contextual tab belongs to one selected, placed MovieClip in Puppet mode.
@@ -246,13 +255,29 @@ fn selected_puppet(app: &App) -> Option<std::sync::Arc<Element>> {
     Some(element.clone())
 }
 
-pub(crate) fn controls_available(app: &App) -> bool {
-    selected_puppet(app).is_some()
+// Evaluating a selected layer can run the entire symbol graph. Share only
+// across paint passes until the document or selection context changes.
+fn view_selection(app:&App, ui:&egui::Ui)->Option<std::sync::Arc<Element>> {
+    if app.s.selection.len()!=1 {return None;}
+    let (layer,id)=app.s.selection.first()?;
+    let stamp=egui::Id::unique((app.s.object_document_id,app.s.scene,app.s.editing_symbol(),app.s.revision,app.s.frame,layer.0,id.0));
+    let slot=egui::Id::unique("puppet_view_selection");
+    type Snapshot=(egui::Id,Option<std::sync::Arc<Element>>);
+    if let Some((previous,value))=ui.data(|d|d.get_temp::<Snapshot>(slot)) {
+        if previous==stamp {return value;}
+    }
+    let value=selected_puppet(app);
+    ui.data_mut(|d|d.insert_temp(slot,(stamp,value.clone())));
+    value
+}
+
+pub(crate) fn controls_available(app: &App, ui:&egui::Ui) -> bool {
+    view_selection(app,ui).is_some()
 }
 
 /// The contextual inspector uses the exact same command/animation path as R228.
 pub(crate) fn controls_panel(app: &mut App, ui: &mut egui::Ui) {
-    let Some(element) = selected_puppet(app) else { return };
+    let Some(element) = view_selection(app,ui) else { return };
     // Phase is a property of the outer instance, including when a child is selected.
     // Rebuild rows only on the next UI pass after a successful phase change.
     if phase_selector(app, ui, &element) { return; }
@@ -261,8 +286,8 @@ pub(crate) fn controls_panel(app: &mut App, ui: &mut egui::Ui) {
         child_heading(app, ui);
     }
     let target = app.s.puppet_child_target();
-    validation::trust_ui(app, ui);
-    instance_values_for(app, ui, &element, target);
+    validation::trust_ui(app, ui, &element);
+    instance_values_for(app, ui, &element, target, false);
 }
 fn phase_selector(app: &mut App, ui: &mut egui::Ui, element: &Element) -> bool {
     let ElementKind::Symbol { symbol, playback, .. } = &element.kind else { return false; };
@@ -312,20 +337,94 @@ fn attachment_label(app:&App,frame:u32,control:Control,label:&str)->String {
     if let (Some(name),Some((_,tail)))=(name,label.split_once(" · ")) {format!("{name} · {tail}")} else {label.into()}
 }
 
-fn instance_values_for(app:&mut App,ui:&mut egui::Ui,e:&Element,only:Option<Target>){
+pub(crate) fn onscreen(app:&mut App,ui:&mut egui::Ui) {
+    if app.s.selection.len()!=1 || app.start.is_some() || app.reference_scene.is_some() || app.modal_open()
+        || app.s.puppet_child_target().is_some() || crate::camera_tool::previewing(app) {return;}
+    let Some(element)=view_selection(app,ui) else{return};
+    instance_values_for(app,ui,&element,None,true);
+}
+
+fn instance_values_for(app:&mut App,ui:&mut egui::Ui,e:&Element,only:Option<Target>,screen:bool){
     let ElementKind::Symbol{symbol,playback,..}=&e.kind else{return};
-    let Some(sym)=app.s.doc.library.iter().find(|s|s.id==*symbol&&puppet::ready(s))else{ui.small("Puppet definition is unavailable or its label layer is incomplete.");return};
-    let Some(frame)=playback.puppet_phase else{return};let Some(phase)=puppet::phase(&sym.timeline,frame)else{ui.small("Puppet phase is unavailable.");return};
-    let motion=app.s.timeline().layer(app.s.layer).and_then(|l|l.keyframe_at(app.s.frame)).and_then(|k|{
+    let Some(sym)=app.s.doc.library.iter().find(|s|s.id==*symbol&&puppet::ready(s))else{if !screen {ui.small("Puppet definition is unavailable or its label layer is incomplete.");}return};
+    let Some(frame)=playback.puppet_phase else{return};let Some(phase)=puppet::phase(&sym.timeline,frame)else{if !screen {ui.small("Puppet phase is unavailable.");}return};
+    let overlay=if screen {
+        let Some(items)=layout::screen_entries(&phase.description,&sym.description) else{return};
+        Some(items)
+    } else {None};
+    let selected_layer=app.s.selection.first().map(|(layer,_)|layer).unwrap_or(app.s.layer);
+    #[cfg(all(feature="python",not(target_arch="wasm32")))]
+    if !screen && (phase.description.contains("python:onChange") || sym.description.contains("python:onChange")) {
+        ui.collapsing("Auto · last evaluation", |ui| {
+            let message=anicraft_engine::doc::puppet_auto::last_auto(app.s.doc.puppet_session_id,symbol.0,frame,&[selected_layer.0,e.id.0]);
+            ui.monospace(message.as_deref().unwrap_or("No recorded auto call for this instance and phase"));
+        });
+    }
+    let layer=app.s.timeline().layer(selected_layer);
+    let motion=layer.and_then(|l|l.keyframe_at(app.s.frame)).and_then(|k|{
         let m=k.motion.as_ref()?;if k.elements.get(m.target_index(&k.elements)?)?.id!=e.id{return None;}Some((m,app.s.frame-k.start))
     });
     let in_motion=motion.is_some();
-    let mut rows:Vec<_>=phase.puppet_controls.iter().filter(|c|only.is_none_or(|t|c.target==t)).filter_map(|c|{
-        let (name,default)=puppet::source_value(&app.s.doc,sym,frame,*c)?;
-        let value=playback.puppet_values.iter().rev().find(|v|v.phase==phase.label&&v.control==*c).map(|v|v.value);
-        let key=motion.is_some_and(|(m,f)|m.puppet_tracks.iter().any(|t|t.symbol==*symbol&&t.phase==phase.label&&t.control==*c&&t.keys.iter().any(|k|k.frame==f)));
-        Some(Row{control:*c,address:puppet::channel_address(&app.s.doc,sym,frame,*c),name,default,value,key})
+    // Index live values once. Last authored override wins, first matching track wins.
+    let values:std::collections::HashMap<_,_>=playback.puppet_values.iter()
+        .filter(|v|v.phase==phase.label).map(|v|(v.control,v.value)).collect();
+    let mut keys=std::collections::HashMap::new();
+    if let Some((m,f))=motion {
+        for t in &m.puppet_tracks {
+            if t.symbol==*symbol && t.phase==phase.label && !t.keys.is_empty() {
+                keys.entry(t.control).or_insert_with(||t.keys.iter().any(|k|k.frame==f));
+            }
+        }
+    }
+    // Ordinary timeline keys store Puppet overrides on the instance itself.
+    // Classic interpolation pairs elements by index, just like evaluate_tweened_at.
+    if !in_motion && let Some(l)=layer && let Some(shown)=l.displayed_frame(app.s.frame)
+        && let Some(i)=l.keyframe_index_at(shown) {
+        let k=&l.keyframes[i];
+        if let Some((index,base))=k.elements.iter().enumerate().find(|(_,el)|el.id==e.id)
+            && let ElementKind::Symbol{playback:base_playback,..}=&base.kind {
+            if shown==k.start {
+                for v in &base_playback.puppet_values {
+                    if v.phase==phase.label {keys.insert(v.control,true);}
+                }
+            } else if k.motion.is_none() && k.tween.is_some()
+                && let Some(next)=l.keyframes.get(i+1).filter(|next|next.start==k.end())
+                && let Some(end)=next.elements.get(index)
+                && let ElementKind::Symbol{symbol:end_symbol,playback:end_playback,..}=&end.kind
+                && *end_symbol==*symbol && base_playback.puppet_phase==end_playback.puppet_phase {
+                for v in base_playback.puppet_values.iter().chain(&end_playback.puppet_values) {
+                    if v.phase==phase.label && values.contains_key(&v.control) {keys.insert(v.control,false);}
+                }
+            }
+        }
+    }
+    let stamp=egui::Id::unique((app.s.object_document_id,app.s.scene,app.s.editing_symbol(),app.s.revision,app.s.frame,selected_layer.0,e.id.0,symbol.0,frame,only));
+    let slot=egui::Id::unique("puppet_inspector_rows");
+    type RowsSnapshot=(egui::Id,std::sync::Arc<Vec<Row>>);
+    let cached=ui.data(|d|d.get_temp::<RowsSnapshot>(slot)).filter(|(key,_)|*key==stamp);
+    let mut rows:Vec<_>=if let Some((_,rows))=cached {rows.as_ref().clone()} else {
+    let rows:Vec<_>=puppet::phase_controls(phase).iter().filter(|c|only.is_none_or(|t|c.target==t)).filter_map(|c|{
+        let (name,default,address,choices)=if let Some(d)=puppet::declared_channel(phase,*c) {
+            let address=if matches!(c.field,Field::Custom{kind:2,..}){format!("#{}.{}",d.name,c.field.label())}else{format!("#{}",d.name)};
+            (d.label,d.default,address,d.choices)
+        } else {
+            let (name,default)=puppet::source_value(&app.s.doc,sym,frame,*c)?;
+            (name,default,puppet::channel_address(&app.s.doc,sym,frame,*c),Vec::new())
+        };
+        let value=values.get(c).copied();
+        let key=keys.get(c).copied().unwrap_or(false);
+        Some(Row{control:*c,address,name,default,value,key,animated:keys.contains_key(c),choices})
     }).collect();
+    ui.data_mut(|d|d.insert_temp(slot,(stamp,std::sync::Arc::new(rows.clone()))));
+    rows
+    };
+    if let Some(items)=overlay {
+        let id=egui::Id::unique(("puppet_overlay",app.s.object_document_id,app.s.scene,symbol.0,e.id.0,frame));
+        let widgets=layout::screen_widgets(&app.s.doc,sym,frame,&rows,items);
+        let module=phase.python_source.clone();
+        layout::draw_screen(app,ui,id,widgets,in_motion,&module);
+        return;
+    }
     // Timeline layers are stored in display order (including folder children).
     rows.sort_by_key(|row|{
         let layer=match row.control.target {
@@ -341,7 +440,13 @@ fn instance_values_for(app:&mut App,ui:&mut egui::Ui,e:&Element,only:Option<Targ
         let parsed=layout::parse_scopes(&phase.description,&sym.description);
         match parsed {
             Ok(Some(spec)) => {
-                let tabs=layout::resolve(&app.s.doc,sym,frame,&rows,spec);
+                let slot=egui::Id::unique("puppet_resolved_tabs");
+                type TabsSnapshot=(egui::Id,std::sync::Arc<Vec<layout::ResolvedTab>>);
+                let tabs=if let Some((_,tabs))=ui.data(|d|d.get_temp::<TabsSnapshot>(slot)).filter(|(key,_)|*key==stamp){tabs}else{
+                    let tabs=std::sync::Arc::new(layout::resolve(&app.s.doc,sym,frame,&rows,spec));
+                    ui.data_mut(|d|d.insert_temp(slot,(stamp,tabs.clone())));
+                    tabs
+                };
                 let id=ui.make_persistent_id(("puppet_layout_tab",app.s.object_document_id,symbol.0,e.id.0,frame));
                 let module = phase.python_source.clone();
                 if layout::show(app,ui,id,&tabs,in_motion,&module) {return;}
@@ -358,7 +463,9 @@ fn attachment_parent(field:Field)->Option<anicraft_engine::doc::NativeTarget>{
 fn default_rows(app:&mut App,ui:&mut egui::Ui,rows:&[Row],in_motion:bool,frame:u32,instance:(anicraft_engine::doc::SymbolId,anicraft_engine::doc::ElementId)){
     use anicraft_engine::doc::NativeTarget as N;
     if rows.is_empty(){ui.small("No exposed properties on this phase");return;}
-    let mut targets=Vec::new();for r in rows{if !targets.contains(&r.control.target){targets.push(r.control.target);}}
+    let custom:Vec<_>=rows.iter().filter(|r|matches!(r.control.field,Field::Custom{..})).cloned().collect();
+    if !custom.is_empty(){egui::CollapsingHeader::new("Channels").id_salt(("declared_channels",instance)).show(ui,|ui|{render_default_rows(app,ui,&custom,in_motion,frame,false);});}
+    let mut targets=Vec::new();for r in rows{if matches!(r.control.field,Field::Custom{..}){continue;}if !targets.contains(&r.control.target){targets.push(r.control.target);}}
     for target in targets{
         let Some(r)=rows.iter().find(|r|r.control.target==target) else{continue};
         let object_rows:Vec<_>=rows.iter().filter(|r|r.control.target==target).cloned().collect();
@@ -399,9 +506,9 @@ fn render_default_rows(app:&mut App,ui:&mut egui::Ui,rows:&[Row],in_motion:bool,
         let target=r.control.target;
         if let Some((label,fields,color))=group(r.control.field){
             let group:Vec<_>=fields.iter().filter_map(|f|rows.iter().find(|r|r.control==(Control{target,field:*f})).cloned()).collect();
-            if group.len()==fields.len(){for r in &group{used.insert(r.control);}let label=label_for(app,r.control,&label);controls_row(app,ui,&label,&group,color.as_deref(),in_motion,None);continue;}
+            if group.len()==fields.len(){for r in &group{used.insert(r.control);}let label=if matches!(r.control.field,Field::Custom{..}){r.name.clone()}else{label_for(app,r.control,&label)};controls_row(app,ui,&label,&group,color.as_deref(),in_motion,None);continue;}
         }
-        used.insert(r.control);let label=label_for(app,r.control,&r.control.field.label());controls_row(app,ui,&label,std::slice::from_ref(r),None,in_motion,None);
+        used.insert(r.control);let label=if matches!(r.control.field,Field::Custom{..}){r.name.clone()}else{label_for(app,r.control,&r.control.field.label())};controls_row(app,ui,&label,std::slice::from_ref(r),None,in_motion,None);
     }
 }
 fn child_heading(app: &mut App, ui: &mut egui::Ui) {
@@ -414,7 +521,7 @@ fn child_heading(app: &mut App, ui: &mut egui::Ui) {
 /// Do not expose the outer transform when editing a selected child. Its editable
 /// controls now live in the neighbouring contextual tab, not in Properties.
 pub fn child_properties(app: &mut App, ui: &mut egui::Ui) -> bool {
-    if app.s.puppet_child_target().is_none() || !controls_available(app) { return false; }
+    if app.s.puppet_child_target().is_none() || !controls_available(app,ui) { return false; }
     child_heading(app, ui);
     if app.s.puppet_child_target().is_some() && ui.button(tr!("Puppet Controls")).clicked() {
         app.dock_view.puppet_controls_tab = true;

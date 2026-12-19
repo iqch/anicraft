@@ -1,3 +1,11 @@
+<!-- AC-R316 — Insert auto as a JSON boolean true; highlight supported tag buttons in #009900. Resolve animation status using the selected instance layer, including authored Puppet overrides at ordinary timeline keys and sampled Classic Tween channels. -->
+
+AC-R314 — Debounce interactive Puppet widget edits for 250 ms after the last change, with no commit while a pointer button is held. Draft values remain visible; accepted changes are committed after onChange. Automatic evaluation and Stage transforms retain their existing behavior.
+
+AC-R312 — `ANICRAFT_TRUST_PUPPET_PYTHONCODE=1` grants process-wide Puppet Python approval without prompts or trust blobs, including actions, interactive onChange and automatic evaluation in Python-enabled builds. Callback return values, errors and layout validation remain effective. Set only for trusted documents; code executes with local permissions. Restart to change the setting.
+
+AC-R300 — Puppet UI Editor reuses rows and draft validation across unchanged repaints. Save and Overwrite revalidate live data. Phase declarations use a per-thread index. Auto callback clip enumeration samples each eligible posed layer once per traversal.
+
 # Puppet JSON layouts — AC-R228–R233
 
 A named Puppet phase can describe how its external controls appear in the contextual Puppet Controls tab (R229). Paste a JSON object into **Frame → Description** on the designated phase layer. The `controls` array opts in to the protocol. A MovieClip's Symbol Description can provide a default layout when the selected phase does not define one. A phase layout takes precedence as a whole; arrays are not merged. Other descriptions remain ordinary text. No code executes during layout parsing, loading, or phase changes; R230 adds explicit Python action buttons; R231 separates inline execution from named module callbacks.
@@ -181,3 +189,67 @@ The automatic Puppet Controls list follows the timeline layer order and groups e
 Use Edit UI beside the Phase selector in Puppet Controls. The floating editor shows only the JSON controls array. Click a published channel in the left pane to insert its JSON address fragment at the text cursor; the right pane lists the supported fields and their allowed values. Save validates the actual layout parser and visible channel bindings, and updates the authored phase key's Description through the usual undoable command. No Python is executed during editing. Other JSON properties of Description are retained; existing plain-text notes are preserved in a description property when first creating a JSON layout. Malformed Description JSON must be corrected in the Description field before saving here.
 
 Opening another symbol or phase while editing prompts to save, discard or cancel. Closing a dirty window offers the same choices. A later opening loads the current authored controls. If outside edits changed the controls array while the window is open, reopen the editor before saving.
+
+## R294: child MovieClips and script-only widgets
+
+`puppet.clips["eye"].frame = 2` fixes the direct child instance at zero-based frame 2. `puppet.clips["eye"].phase = "Closed"` resolves a named Puppet phase. Names must be unique; missing or ambiguous names raise KeyError. The frame override is saved on the outer instance and uses stepped motion keys. No publication is needed.
+
+An addressless `float`, `vec2`, `rgb` or `rgba` descriptor requires `default` and `python:onChange`. For example:
+
+```json
+{"type":"float","name":"Eye frame","default":0,"lim":[0,5],"python:onChange":"set_eye"}
+```
+
+```python
+def set_eye(puppet, parameter, values):
+	old, new = values
+	puppet.clips['eye'].frame = int(new)
+	return
+```
+
+The standalone widget retains its accepted value in UI session memory; it is not a document channel and is not independently animated. Reset proposes the default through the same trusted callback. `parameter.address` is None, `parameter.controls` is empty and `parameter.value` is the old value. RGB/RGBA defaults use normalized 0–1 components. No callback runs on initial display or playback.
+
+### AC-R295 — declared Puppet channels (partial implementation)
+
+Phase Description accepts `channels`, with `type` (`float`, `int`, `color`), `name`, `lim`, `default`, and `label`. Declared scalar channels use `#name`; RGBA components use `#name.R` through `#name.A`, and a color widget can bind `#name`. Existing Puppet override and motion track storage is reused. Integer interpolation is stepped. Limits are checked on writes. Invalid declarations are skipped. The Python collection exposes scalar channels and an RGBA lookup by `#name`. Automatic evaluation-time Python callbacks (`auto`) are NOT implemented in this revision; interactive callbacks retain their existing behavior. No build or tests were run.
+
+
+## Local Puppet trust (AC-R302)
+
+AC-R302 — Local Puppet trust blobs: phase Description `trust key` identifies a 256-bit random key. The blob binds exact phase and symbol Description plus Python module by SHA-256. Local trusted directories are configured with ANICRAFT_TRUST_BLOBS (platform path list); current directory fallback when unset. Positive and negative decisions are cached per exact content for the process. Trust key menu on writable Puppet label frames creates a new blob and updates Description. Covers button actions, interactive validators and automatic evaluation. Keep directories writable only by trusted users; blobs are local approval records, not signatures. Restart to revoke or discover externally added blobs; changes to bound content require a new approval.
+
+
+AC-R303: The Puppet UI Editor header contains the phase path, Save/Reload, conditional Overwrite, JSON validation and unsaved status. Confirmation prompts remain below the editor.
+
+
+## AC-R304 — Numeric sliders
+
+AC-R304 — Puppet JSON controls support optional slider:true for scalar int/float widgets alongside the numeric editor. Slider bounds intersect field, declared channel and widget limits; integer sliders use whole steps. Unbounded controls without usable limits retain the numeric editor. Addressless float controls require lim for a slider. Existing validation and key writing are reused.
+
+```json
+{"type":"int","name":"Eye frame","#":"#eyeFrame","lim":[0,10],"slider":true}
+```
+
+
+### AC-R305 — enum and bool channels
+
+Declare `{"type":"enum","name":"eyeState","values":["Open","Closed"],"default":"Open"}` or `{"type":"bool","name":"visible","default":true}` in phase `channels`. Bind with `{"type":"enum","name":"Eyes","#":"#eyeState"}` or `{"type":"bool","name":"Visible","#":"#visible"}`. Both use stepped keys. Enum dropdowns and bool checkboxes also appear in All controls. Python channel value/default and onChange arguments are strings or booleans; enum `values` lists choices. The existing numeric transport and tracks encode enum strings as stable 24-bit hashes and bool as 0/1. Reordering choices does not change keys; collisions within a declaration are rejected, removed choices are unresolved, and a replacement string with the same hash could alias an old key. No build or tests.
+
+
+## Stage controls
+
+AC-R306 — Set `"onscreen": true` on a Puppet controls entry to show it over the Stage when its instance is selected. Drag the left grip to move it independently of the artwork. The panel remains available. Positions belong to the UI session and are scoped by document, scene, symbol, instance, phase and layout path. Reordering the layout can reassign positions. Hidden tabs and hidden groups suppress descendants. Marking a group moves its contents together. Mark children individually to move them separately. Screen controls use the panel edit, key and callback paths. They are absent from rendered output.
+
+```json
+{"name":"Eyes","type":"enum","#":"#eyeState","onscreen":true}
+```
+
+
+AC-R317 — Automatic Puppet callbacks honor the same local trust blobs as interactive callbacks. Process-wide trust remains supported.
+
+
+AC-R319 — PuppetClip.frame accepts in-range float samples and truncates them to an integer frame in both automatic and interactive Python contexts. Boolean, nonfinite and out-of-range values remain invalid. This addresses direct assignment of interpolated float channels to child frames; the reported callback has not been supplied or verified.
+
+AC-R321 — Player traversal, controller overlays and child picking apply transient Puppet auto output after host tween sampling, including child clip frames. Empty phase controls fall back to the symbol layout.
+
+AC-R322 — An automatic callback that raises or returns False loses its own writes only. Invalid output values are skipped individually. Puppet Controls → Auto · last evaluation shows the last recorded inputs, child frame writes and errors for the instance and phase. Opening it never runs Python.

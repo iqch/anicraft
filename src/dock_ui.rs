@@ -395,7 +395,7 @@ pub fn remember(app: &mut App) {
 
 /// The tools, the docks and the stage, and a dragged tab's drop target over them.
 pub fn workspace(app: &mut App, ui: &mut egui::Ui) {
-    refresh_puppet_tab(app);
+    refresh_puppet_tab(app, ui);
     let ctx = ui.ctx().clone();
     // Docks start at their usual size, but never take most of a small window or a large
     // interface scale (200 % on a laptop leaves under 1000 × 600 points), and the stage always
@@ -447,6 +447,7 @@ pub fn workspace(app: &mut App, ui: &mut egui::Ui) {
     }
     let stage = egui::CentralPanel::default().frame(egui::Frame::NONE.fill(T.pasteboard)).show(ui, |ui| crate::stage::show(app, ui));
     app.dock_view.stage = Some(stage.response.rect);
+    crate::puppet_ui::onscreen(app, ui);
     app.dock_view.origin_from(&ctx);
     flyout(app, &ctx, (dock_w, dock_h), &layout, &mut acts);
     drag_and_drop(app, &ctx, &mut acts);
@@ -649,8 +650,8 @@ fn active_inspector_tab(shown: Panel, puppet_available: bool, puppet_selected: b
     else { InspectorTab::Panel(shown) }
 }
 
-fn refresh_puppet_tab(app: &mut App) {
-    if app.dock_view.puppet_controls_tab && !crate::puppet_ui::controls_available(app) {
+fn refresh_puppet_tab(app: &mut App, ui: &egui::Ui) {
+    if app.dock_view.puppet_controls_tab && !crate::puppet_ui::controls_available(app, ui) {
         app.dock_view.puppet_controls_tab = false;
     }
 }
@@ -720,7 +721,7 @@ fn band_header(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, rect: Re
     // wide for it shrink, their names cut with an ellipsis (the whole name is in the tooltip);
     // at their narrowest the strip scrolls with the wheel, keeping the shown tab in view.
     let strip = Rect::from_min_max(pos2(rect.left() + 30.0, rect.top()), pos2(right, rect.bottom()));
-    let available = g.tabs.contains(&Panel::Properties) && crate::puppet_ui::controls_available(app);
+    let available = g.tabs.contains(&Panel::Properties) && crate::puppet_ui::controls_available(app, ui);
     let tabs = inspector_tabs(&g.tabs, available);
     let selected = active_inspector_tab(shown, available, app.dock_view.puppet_controls_tab);
     let active_i = tabs.iter().position(|t| *t == selected).unwrap_or(0);
@@ -867,7 +868,7 @@ fn row_header(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, group: Re
 /// move, right-click for the panel's menu. Returns the shown tab's response.
 pub(crate) fn tab_row(app: &mut App, ui: &mut egui::Ui, at: Where, tabs: &[Panel], active: usize, layout: &Layout, acts: &mut Vec<Act>) -> Option<egui::Response> {
     let mut anchor = None;
-    let available = tabs.contains(&Panel::Properties) && crate::puppet_ui::controls_available(app);
+    let available = tabs.contains(&Panel::Properties) && crate::puppet_ui::controls_available(app, ui);
     let selected = tabs.get(active.min(tabs.len().saturating_sub(1))).copied()
         .map(|p| active_inspector_tab(p, available, app.dock_view.puppet_controls_tab));
     for tab in inspector_tabs(tabs, available) {
@@ -1079,7 +1080,7 @@ pub fn panel_body(app: &mut App, ui: &mut egui::Ui, p: Panel) {
             });
         }
         Panel::Properties => {
-            refresh_puppet_tab(app);
+            refresh_puppet_tab(app, ui);
             if app.dock_view.puppet_controls_tab {
                 app.text_props_rect = None;
                 scroll("puppet_controls").show(ui, |ui| {
@@ -1268,7 +1269,7 @@ fn flyout(app: &mut App, ctx: &egui::Context, auto: (f32, f32), layout: &Layout,
         crate::theme::accent_bar(ui.painter(), Rect::from_min_size(header.left_top(), vec2(3.0, header.height())));
         let title = crate::i18n::t(p.label());
         let tr = Rect::from_min_max(header.min + vec2(12.0, 0.0), pos2(header.right() - 2.0 * MENU_W - 6.0, header.bottom()));
-        if p == Panel::Properties && crate::puppet_ui::controls_available(app) {
+        if p == Panel::Properties && crate::puppet_ui::controls_available(app, ui) {
             let tabs = inspector_tabs(&[p], true);
             let selected = active_inspector_tab(p, true, app.dock_view.puppet_controls_tab);
             let painter = ui.painter().clone();

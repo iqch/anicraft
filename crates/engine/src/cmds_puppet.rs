@@ -92,7 +92,7 @@ fn set_values(s:&mut Session,p:&Value)->Result<Value>{
             Some(Value::Null)=>None,
             Some(v)=>{let raw=v.as_f64().ok_or_else(||param("Puppet value must be numeric"))?;
                 let n=raw as f32;
-                if matches!(c.field,Field::JointConstraint|Field::JointEffector) && f64::from(n)!=raw{return Err(param("Invalid Puppet choice"));}
+                if matches!(c.field,Field::ClipFrame|Field::JointConstraint|Field::JointEffector) && f64::from(n)!=raw{return Err(param("Invalid Puppet choice"));}
                 if !c.field.accepts(n){return Err(param("Puppet value is outside its range"));}Some(n)},
             None=>return Err(param("Expected value or null")),
         };
@@ -112,10 +112,17 @@ pub(crate) fn write_values(s:&mut Session,edits:&[(Control,Option<f32>)])->Resul
     let phase=playback.puppet_phase.ok_or_else(||state("Select a Puppet phase"))?;
     let key=puppet::phase(&sym.timeline,phase).ok_or_else(||state("Puppet phase missing"))?;
     let name=key.label.clone();let mut validated=Vec::new();
-    if let Some(child)=s.puppet_child_target(){if edits.iter().any(|(c,_)|c.target!=child){return Err(state("Only the selected Puppet child is editable"));}}
+    if let Some(child)=s.puppet_child_target(){if edits.iter().any(|(c,_)|c.target!=child && c.field!=Field::ClipFrame){return Err(state("Only the selected Puppet child is editable"));}}
     for (c,value) in edits{
-        if !key.puppet_controls.contains(c)||value.is_some_and(|v|!c.field.accepts(v)){return Err(state("Property is not exposed or value is invalid"));}
+        if !(puppet::exposed(key,*c)||c.field==Field::ClipFrame)||value.is_some_and(|v|!c.field.accepts(v)){return Err(state("Property is not exposed or value is invalid"));}
         let (_,default)=puppet::source_value(&s.doc,sym,phase,*c).ok_or_else(||state("Property unavailable"))?;
+        if let Some(d)=puppet::declared_channel(key,*c) && value.is_some_and(|v|!d.accepts(v)){return Err(param("Declared channel outside limits"));}
+        if c.field==Field::ClipFrame {
+            let child=puppet::child_movieclip(&s.doc,sym,phase,c.target).ok_or_else(||state("Child MovieClip unavailable"))?;
+            let ElementKind::Symbol{symbol,..}=&child.kind else{return Err(state("Child MovieClip unavailable"));};
+            let length=s.doc.symbol(*symbol).ok_or_else(||state("Child symbol unavailable"))?.timeline.frame_count();
+            if value.is_some_and(|v|v>=length as f32){return Err(param("Child frame out of range"));}
+        }
         if c.field==Field::JointEffector && let Some(v)=*value && v>0.0
             && !puppet::effector_choices(&s.doc,s.timeline(),s.frame,id).iter().any(|(clip,_)|clip.0==v as u64){
             return Err(param("Choose a named MovieClip on the containing timeline"));
@@ -177,7 +184,11 @@ pub(crate) fn motion_keys_at(doc:&anicraft_doc::Document,layer:&anicraft_doc::La
     let Some(phase_frame)=playback.puppet_phase else{return Vec::new()};
     let Some(phase)=puppet::phase(&sym.timeline,phase_frame)else{return Vec::new()};
     let offset=frame.saturating_sub(k.start);
-    phase.puppet_controls.iter().filter_map(|c|{
+    let mut controls=puppet::phase_controls(phase);
+    for c in playback.puppet_values.iter().filter(|v|v.phase==phase.label).map(|v|v.control).chain(m.puppet_tracks.iter().filter(|t|t.symbol==*symbol&&t.phase==phase.label).map(|t|t.control)) {
+        if c.field==Field::ClipFrame && !controls.contains(&c){controls.push(c);}
+    }
+    controls.iter().filter_map(|c|{
         let (_,default)=puppet::source_value(doc,sym,phase_frame,*c)?;
         let own=playback.puppet_values.iter().rev().find(|v|v.phase==phase.label&&v.control==*c).map_or(default,|v|v.value);
         let value=m.puppet_tracks.iter().find(|t|t.symbol==*symbol&&t.phase==phase.label&&t.control==*c).and_then(|t|t.value_at(offset as f32)).unwrap_or(own);
@@ -457,8 +468,8 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
         native_targets(&mut targets, object);
     }
     let selectable=puppet::phase(&symbol.timeline,frame).map(|k|k.puppet_selectable.clone()).unwrap_or_default();
-    let controls:Vec<_>=puppet::phase(&symbol.timeline,frame).into_iter().flat_map(|key|&key.puppet_controls).filter_map(|c| {
-        let (name,value)=puppet::source_value(&s.doc,symbol,frame,*c)?;
+    let controls:Vec<_>=puppet::phase(&symbol.timeline,frame).into_iter().flat_map(puppet::phase_controls).filter_map(|c| {
+        let (name,value)=puppet::source_value(&s.doc,symbol,frame,c)?;
         Some(json!({"control":c,"name":name,"property":c.field.label(),"value":value,"unit":c.field.unit()}))
     }).collect();
     Ok(json!({"symbol":symbol.id.0,"phase":frame,"name":label.unwrap_or_else(|| format!("{frame}")),"targets":targets,"controls":controls,"selectable":selectable,"symbol_description":symbol.description,"phase_description":puppet::phase(&symbol.timeline,frame).map(|k|k.description.as_str()).unwrap_or(""),"phase_python":puppet::phase(&symbol.timeline,frame).map(|k|k.python_source.as_str()).unwrap_or(""),"ready":puppet::ready(symbol) && s.doc.library.iter().any(|s|s.id==symbol.id)}))

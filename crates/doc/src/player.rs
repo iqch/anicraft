@@ -474,7 +474,7 @@ fn tree_in(doc: &Document, st: &PlayerState, work: &Work) -> Vec<Node> {
     // The main timeline is seen through its camera (ADR 0027): instances are where the pointer
     // sees them.
     let camera = tl.camera_at(st.root.frame, &doc.stage);
-    walk(doc, st, tl, st.root.frame, 0, 0, Affine::IDENTITY, 1, true, camera, work, &mut out);
+    walk(doc, st, tl, st.root.frame, 0, 0, Affine::IDENTITY, 1, true, camera, work, &mut out, None, &[]);
     out
 }
 
@@ -579,7 +579,7 @@ fn plays(tl: &Timeline, index: usize) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn walk(doc: &Document, st: &PlayerState, tl: &Timeline, frame: u32, parent: usize, owner: usize, xf: Affine, depth: usize, hittable: bool, camera: Option<crate::Camera>, work: &Work, out: &mut Vec<Node>) {
+fn walk(doc: &Document, st: &PlayerState, tl: &Timeline, frame: u32, parent: usize, owner: usize, xf: Affine, depth: usize, hittable: bool, camera: Option<crate::Camera>, work: &Work, out: &mut Vec<Node>, scope: Option<crate::puppet::Scope<'_>>, instance: &[u64]) {
     if depth > MAX_SYMBOL_DEPTH {
         return;
     }
@@ -606,7 +606,7 @@ fn walk(doc: &Document, st: &PlayerState, tl: &Timeline, frame: u32, parent: usi
         let hit = hittable && layer.kind != LayerKind::Mask;
         let path_walk = layer.parent.and_then(|p| tl.layer(p)).filter(|g| g.kind == LayerKind::Guide).and_then(|g| guide_walk(g, frame));
         let Some(drawn_frame) = layer.displayed_frame(frame) else { continue };
-        let Some((kf_start, els)) = evaluate_shown_in(doc, layer, drawn_frame, path_walk.as_ref(), doc.stage.fps) else { continue };
+        let Some((kf_start, mut els)) = evaluate_shown_in(doc, layer, drawn_frame, path_walk.as_ref(), doc.stage.fps) else { continue };
         let clock = layer.display_clock(frame).unwrap_or(frame);
         let layer_xf = match camera {
             Some(c) => match c.layer_view(&doc.stage, layer, frame) {
@@ -619,6 +619,9 @@ fn walk(doc: &Document, st: &PlayerState, tl: &Timeline, frame: u32, parent: usi
             Some(space) => layer_xf.mul(space),
             None => layer_xf,
         };
+        if let Some(scope)=scope && crate::puppet::element_layer(tl,layer.id) {
+            scope.apply_elements(layer.id,els.to_mut());
+        }
         // Instances inside a group belong to the group's timeline (ADR 0073).
         let els = crate::expand_groups(&els).into_owned();
         for el in els.iter() {
@@ -664,7 +667,15 @@ fn walk(doc: &Document, st: &PlayerState, tl: &Timeline, frame: u32, parent: usi
             // Names inside a movie clip (or a button's states) are its own; a graphic's
             // contents belong to the timeline the graphic is on.
             let inner_owner = if kind == NodeKind::Graphic { owner } else { idx };
-            walk(doc, st, &sym.timeline, local, idx, inner_owner, node_xf, depth + 1, hit && shown, None, work, out);
+            let mut child_path=instance.to_vec();
+            child_path.extend([layer.id.0,el.id.0]);
+            let sampled=match &e.kind {
+                ElementKind::Symbol { playback,.. } if puppet_phase==Some(local) =>
+                    Some(crate::eval::puppet_sample(doc,sym,playback,local,&child_path)),
+                _=>None,
+            };
+            let child_scope=sampled.as_deref().and_then(|t|crate::puppet::Scope::new(sym,t,local));
+            walk(doc, st, &sym.timeline, local, idx, inner_owner, node_xf, depth + 1, hit && shown, None, work, out, child_scope, &child_path);
         }
     }
 }

@@ -78,6 +78,20 @@ fn load(ctx: &egui::Context, path: &Path) -> Option<Asset> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn asset(ui: &egui::Ui, document: Option<&Path>, name: &str) -> Option<Arc<Asset>> {
+    // Cache misses too: optional group icons may intentionally be absent.
+    use std::time::{Instant,Duration};
+    type Recent=(Instant,Option<Arc<Asset>>);
+    let slot=egui::Id::unique(("puppet_icon_lookup",document,name));
+    if let Some((at,result))=ui.data(|d|d.get_temp::<Recent>(slot)) {
+        if at.elapsed()<Duration::from_secs(1){return result;}
+    }
+    let result=lookup_asset(ui,document,name);
+    ui.data_mut(|d|d.insert_temp(slot,(Instant::now(),result.clone())));
+    result
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn lookup_asset(ui:&egui::Ui,document:Option<&Path>,name:&str)->Option<Arc<Asset>> {
     use std::{collections::HashMap, path::PathBuf, time::SystemTime};
     type Key = (PathBuf, Option<SystemTime>, u64);
     type Cache = HashMap<Key, Option<Arc<Asset>>>;
@@ -129,6 +143,13 @@ fn paint(ui: &egui::Ui, rect: Rect, asset: &Asset) {
                 }
             }
         }
+    }
+}
+
+pub(super) fn optional_icon(ui: &mut egui::Ui, document: Option<&Path>, name: &str, size: f32) {
+    if let Some(asset) = asset(ui, document, name) {
+        let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+        paint(ui, rect, &asset);
     }
 }
 

@@ -13,7 +13,9 @@ struct Spec {
 }
 
 fn spec(app: &App) -> Option<Spec> {
-    let element = selected_puppet(app)?;
+    spec_for(app,selected_puppet(app)?.as_ref())
+}
+fn spec_for(app:&App,element:&anicraft_engine::doc::Element)->Option<Spec> {
     let ElementKind::Symbol { symbol, playback, .. } = &element.kind else { return None };
     let sym = app.s.doc.library.iter().find(|s| s.id == *symbol && puppet::ready(s))?;
     let frame = playback.puppet_phase?;
@@ -22,10 +24,10 @@ fn spec(app: &App) -> Option<Spec> {
     // resolved, exposed property can have an onChange binding.
     let tabs = layout::parse_scopes(&phase.description, &sym.description).ok().flatten()?;
     if !layout::has_validators(&tabs) { return None; }
-    let rows: Vec<_> = phase.puppet_controls.iter().filter_map(|control| {
+    let rows: Vec<_> = puppet::phase_controls(phase).iter().filter_map(|control| {
         let (name, default) = puppet::source_value(&app.s.doc, sym, frame, *control)?;
         let value = playback.puppet_values.iter().rev().find(|v| v.phase == phase.label && v.control == *control).map(|v| v.value);
-        Some(Row { control: *control, address: puppet::channel_address(&app.s.doc,sym,frame,*control), name, default, value, key: false })
+        Some(Row { control: *control, address: puppet::channel_address(&app.s.doc,sym,frame,*control), name, default, value, key: false, animated:false, choices:puppet::declared_channel(phase,*control).map_or_else(Vec::new,|d|d.choices) })
     }).collect();
     let validators = layout::validators(&app.s.doc, sym, frame, &rows, tabs);
     if validators.is_empty() { return None; }
@@ -34,14 +36,17 @@ fn spec(app: &App) -> Option<Spec> {
 
 /// A separate, explicit approval avoids a script running just because a user dragged a
 /// property in an untrusted document. Approval alone never executes the phase module.
-pub(super) fn trust_ui(app: &mut App, ui: &mut egui::Ui) {
-    let Some(spec) = spec(app) else { return };
+pub(super) fn trust_ui(app: &mut App, ui: &mut egui::Ui, element:&anicraft_engine::doc::Element) {
+    #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+    if anicraft_engine::doc::puppet_trust::trust_all_python() { return; }
+    let Some(spec) = spec_for(app,element) else { return };
     #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
     {
+        if anicraft_engine::doc::puppet_trust::trusted(&spec.approval.1,&spec.approval.2,&spec.approval.3) { ui.small("Python trusted by local blob"); return; }
         if app.puppet_validation_trust.contains(&spec.approval) {
             ui.horizontal(|ui| {
                 ui.small("Python validation enabled");
-                if ui.small_button("Revoke").clicked() { app.puppet_validation_trust.remove(&spec.approval); }
+                if ui.small_button("Revoke").clicked() { app.puppet_validation_trust.remove(&spec.approval); anicraft_engine::doc::puppet_auto::trust(app.s.doc.puppet_session_id,&spec.approval.1,&spec.approval.2,&spec.approval.3,false); }
             });
             return;
         }
@@ -58,6 +63,7 @@ pub(super) fn trust_ui(app: &mut App, ui: &mut egui::Ui) {
                 // Bound session memory; old approvals may be discarded but never widened.
                 if app.puppet_validation_trust.len() >= 64 { app.puppet_validation_trust.clear(); }
                 app.puppet_validation_trust.insert(spec.approval.clone());
+                anicraft_engine::doc::puppet_auto::trust(app.s.doc.puppet_session_id,&spec.approval.1,&spec.approval.2,&spec.approval.3,true);
                 ui.close();
             }
         });
@@ -70,7 +76,7 @@ pub(super) fn trust_ui(app: &mut App, ui: &mut egui::Ui) {
     }
 }
 
-fn scalar_or_vector(values: &[f32]) -> Value {
+fn scalar_or_vector(values: &[Value]) -> Value {
     if values.len() == 1 { json!(values[0]) } else { json!(values) }
 }
 
@@ -86,8 +92,8 @@ fn events(spec: &Spec, edits: &[(Control, Option<f32>)]) -> (Vec<Value>, Vec<Con
         for c in &validator.controls {
             let Some(row) = spec.rows.iter().find(|r| r.control == *c) else { break };
             let value = row.shown();
-            old.push(value);
-            new.push(edits.iter().find(|(edited, _)| edited == c).map_or(value, |(_, v)| v.unwrap_or(row.default)));
+            old.push(row.typed(value));
+            new.push(row.typed(edits.iter().find(|(edited, _)| edited == c).map_or(value, |(_, v)| v.unwrap_or(row.default))));
         }
         if old.len() != validator.controls.len() || old == new { continue; }
         for c in &validator.controls { if !pending.contains(c) { pending.push(*c); } }
@@ -108,11 +114,12 @@ pub(super) fn allow(app: &mut App, edits: &[(Control, Option<f32>)]) -> bool {
     }
     #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
     {
-        if !app.puppet_validation_trust.contains(&spec.approval) {
+        if !app.puppet_validation_trust.contains(&spec.approval) && !anicraft_engine::doc::puppet_trust::trusted(&spec.approval.1,&spec.approval.2,&spec.approval.3) {
             app.status_err("Puppet: enable Python validation in Puppet Controls before editing this property");
             return false;
         }
-        crate::python::validate_puppet_change(app, &json!(events), &json!(pending))
+        let manual:Vec<_>=events.into_iter().filter(|e|e["parameter"]["auto"]!=true).collect();
+        manual.is_empty() || crate::python::validate_puppet_change(app, &json!(manual), &json!(pending))
     }
     #[cfg(not(all(feature = "python", not(target_arch = "wasm32"))))]
     {
@@ -148,7 +155,7 @@ mod tests {
     fn grouped_edits_and_reset_report_full_values_and_skip_noops() {
         let target = Target::Element { layer: LayerId(1), id: ElementId(2) };
         let controls: Vec<_> = (0..3).map(|i| Control { target, field: Field::FillComponent(i) }).collect();
-        let rows = controls.iter().enumerate().map(|(i,c)| Row { control:*c, address:String::new(), name:"Shape".into(), default:0.0, value:Some(if i == 0 { 1.0 } else { 0.5 }), key:false }).collect();
+        let rows = controls.iter().enumerate().map(|(i,c)| Row { control:*c, address:String::new(), name:"Shape".into(), default:0.0, value:Some(if i == 0 { 1.0 } else { 0.5 }), key:false, animated:false, choices:Vec::new() }).collect();
         let spec = Spec { approval:(1,String::new(),String::new(),String::new()), rows, validators:vec![layout::Validator { name:"check".into(), parameter:json!({"type":"rgb"}), controls:controls.clone() }] };
         let (changes,pending) = events(&spec, &[(controls[1],Some(0.25))]);
         assert_eq!(changes.len(), 1);

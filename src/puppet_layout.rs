@@ -1,12 +1,12 @@
 //! Declarative, phase-local Puppet presentation. No new property or permission is created here.
-use super::{Row, controls_inline, clip_controls_inline, group};
+use super::{Row, clip_controls_inline};
 #[path = "puppet_layout_assets.rs"]
 mod assets;
 use crate::app::App;
-use anicraft_engine::doc::{Document, ElementKind, Symbol, puppet::{self, Control, Field, Target}};
+use anicraft_engine::doc::{Document, ElementKind, Symbol, puppet::{self, Control, Field}};
 use serde::Deserialize;
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 struct Entry {
     #[serde(default)]
     name: String,
@@ -17,6 +17,11 @@ struct Entry {
     #[serde(default)]
     controls: Option<Vec<Entry>>,
     lim: Option<[f32; 2]>,
+    #[serde(default)]
+    slider: bool,
+    #[serde(default)]
+    onscreen: bool,
+    default: Option<serde_json::Value>,
     opt: Option<ClipOptions>,
     #[serde(rename = "no wrap", default)]
     no_wrap: bool,
@@ -34,14 +39,16 @@ struct Entry {
     python_run: Option<String>,
     #[serde(rename = "python:onChange")]
     python_on_change: Option<String>,
+    #[serde(default)]
+    auto: bool,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(untagged)]
 enum ClipOptions { One(String), Many(Vec<String>) }
 impl ClipOptions {
     fn effector(&self)->bool {match self {Self::One(s)=>s.eq_ignore_ascii_case("effector"),Self::Many(v)=>v.iter().any(|s|s.eq_ignore_ascii_case("effector"))}}
 }
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Tab { name: String, entries: Vec<Entry>, hidden: bool }
 
 fn parse(text: &str) -> Result<Option<Vec<Tab>>, String> {
@@ -82,119 +89,36 @@ fn parse(text: &str) -> Result<Option<Vec<Tab>>, String> {
 }
 
 pub(super) fn parse_scopes(phase: &str, symbol: &str) -> Result<Option<Vec<Tab>>, String> {
-    match parse(phase)? { Some(tabs) => Ok(Some(tabs)), None => parse(symbol) }
+    cached_layout(phase,symbol).tabs.clone()
 }
 
-fn normalized(s: &str) -> String {
-    s.chars().filter(|c| !c.is_whitespace()).flat_map(char::to_lowercase).collect()
+// Only cache description syntax. Resolution and permissions depend on live state.
+struct LayoutSyntax {
+    phase:String, symbol:String,
+    tabs:Result<Option<Vec<Tab>>,String>,
+    screen:Option<ScreenEntries>,
 }
-
-/// `#shape3` is an element ID, not an ordinal. Never select the first of ambiguous layers.
-fn target(doc: &Document, sym: &Symbol, frame: u32, address: &str) -> Result<(Target, bool, String), String> {
-    let mut parts = address.splitn(3, '.');
-    let (Some(layer_name), Some(object), Some(property)) = (parts.next(), parts.next(), parts.next()) else {
-        return Err("Expected Layer.#shapeID.Property".into());
-    };
-    let mut layers = sym.timeline.layers.iter().filter(|l| normalized(&l.name) == normalized(layer_name));
-    let layer = layers.next().ok_or_else(|| format!("Unknown layer: {layer_name}"))?;
-    if layers.next().is_some() { return Err(format!("Ambiguous layer: {layer_name}")); }
-    let object = normalized(object);
-    let selector = object.strip_prefix('#').ok_or("Object must use #ID, #shapeID or #clipID")?;
-    let (digits, expected) = if let Some(s) = selector.strip_prefix("shape") { (s, Some(true)) }
-        else if let Some(s) = selector.strip_prefix("clip") { (s, Some(false)) } else { (selector, None) };
-    let id: u64 = digits.parse().map_err(|_| "Invalid object ID")?;
-    let target = Target::Element { layer: layer.id, id: anicraft_engine::doc::ElementId(id) };
-    let el = puppet::source_element(doc, sym, frame, target).ok_or("Object is not visible on this phase")?;
-    let shape = matches!(&el.kind, ElementKind::Shape(_));
-    if expected == Some(true) && !shape || expected == Some(false) && puppet::child_movieclip(doc, sym, frame, target).is_none() {
-        return Err("Object type does not match address".into());
+fn cached_layout(phase:&str,symbol:&str)->std::rc::Rc<LayoutSyntax>{
+    use std::rc::Rc;
+    thread_local! {
+        static LAST:std::cell::RefCell<Option<Rc<LayoutSyntax>>>=const {std::cell::RefCell::new(None)};
     }
-    Ok((target, shape, normalized(property)))
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum Kind { Float, Rgb, Rgba, Vec2 }
-impl Kind {
-    fn parse(s: &str) -> Result<Self, String> { match s.to_ascii_lowercase().as_str() {
-        "float" | "clip" => Ok(Self::Float), "rgb" => Ok(Self::Rgb), "rgba" => Ok(Self::Rgba), "vec2" => Ok(Self::Vec2),
-        _ => Err(format!("Unsupported widget type: {s}")),
-    } }
-}
-
-fn fields(rows: &[Row], target: Target, shape: bool, property: &str, kind: Kind) -> Result<(Vec<Row>, Option<Vec<f32>>), String> {
-    // On a raw shape the visible fill is the colour requested by the sample's Tint Color.
-    // On an actual tinted clip Tint Color still means the three real Tint channels.
-    let property = if shape && property == "tintcolor" { "fillcolor" } else { property };
-    if kind == Kind::Float {
-        let mut matches = rows.iter().filter(|r| r.control.target == target && normalized(&r.control.field.label()) == property);
-        let row = matches.next().ok_or("Property is not exposed on this phase")?;
-        if matches.next().is_some() { return Err("Ambiguous property".into()); }
-        return Ok((vec![row.clone()], None));
-    }
-    for row in rows.iter().filter(|r| r.control.target == target) {
-        let Some((name, mut fields, mut color)) = group(row.control.field) else { continue };
-        if normalized(&name) != property { continue; }
-        match kind {
-            Kind::Rgb if color.is_some() && fields.len() >= 3 => { fields.truncate(3); if let Some(max) = &mut color { max.truncate(3); } }
-            Kind::Rgba if color.is_some() && fields.len() == 4 => {}
-            Kind::Vec2 if color.is_none() && fields.len() == 2 => {}
-            _ => return Err("Widget type does not match property components".into()),
+    LAST.with(|slot|{
+        if let Some(hit)=slot.borrow().as_ref().filter(|v|v.phase==phase && v.symbol==symbol) {
+            return hit.clone();
         }
-        let found: Option<Vec<Row>> = fields.iter().map(|field| rows.iter().find(|r| r.control == (Control { target, field: *field })).cloned()).collect();
-        return found.map(|r| (r, color)).ok_or_else(|| "Not all requested components are exposed on this phase".into());
-    }
-    Err("Property is not exposed on this phase".into())
+        let tabs=parse(phase).and_then(|t|if t.is_some(){Ok(t)}else{parse(symbol)});
+        let screen=tabs.as_ref().ok().and_then(|v|v.as_deref()).and_then(collect_screen);
+        let keep=phase.len()<=256*1024 && symbol.len()<=256*1024;
+        let item=Rc::new(LayoutSyntax{phase:if keep{phase.into()}else{String::new()},
+            symbol:if keep{symbol.into()}else{String::new()},tabs,screen});
+        if keep {*slot.borrow_mut()=Some(item.clone());}
+        item
+    })
 }
 
-// Both Python's serialized Control ID and the advertised readable address resolve
-// exclusively against the exposed rows of this phase.
-fn addressed_fields(doc: &Document, sym: &Symbol, frame: u32, rows: &[Row], address: &str, kind: Kind) -> Result<(Vec<Row>, Option<Vec<f32>>), String> {
-    if address.trim_start().starts_with('{') {
-        let control: Control = serde_json::from_str(address).map_err(|_| "Invalid channel ID")?;
-        let row = rows.iter().find(|r| r.control == control).ok_or("Channel is not exposed on this phase")?;
-        if kind == Kind::Float { return Ok((vec![row.clone()], None)); }
-        let (label, _, _) = group(control.field).ok_or("Channel has no compound property")?;
-        return fields(rows, control.target, false, &normalized(&label), kind);
-    }
-    let mut matched = rows.iter().filter(|r| !r.address.is_empty() && (normalized(&r.address) == normalized(address) || normalized(&puppet::legacy_channel_address(sym, r.control)) == normalized(address) || normalized(&puppet::previous_channel_address(doc,sym,frame,r.control)) == normalized(address) || normalized(&puppet::r285_channel_address(doc,sym,frame,r.control)) == normalized(address)));
-    if let Some(row) = matched.next() {
-        if matched.next().is_some() { return Err("Ambiguous channel address".into()); }
-        if kind == Kind::Float { return Ok((vec![row.clone()], None)); }
-        let (label, _, _) = group(row.control.field).ok_or("Channel has no compound property")?;
-        return fields(rows, row.control.target, false, &normalized(&label), kind);
-    }
-    // Compound native and numeric-layer addresses use the same prefix as scalar channels.
-    if kind != Kind::Float {
-        let mut found = None;
-        for row in rows {
-            let Some((label, _, _)) = group(row.control.field) else { continue };
-            let legacy = puppet::legacy_channel_address(sym, row.control);
-            let scalar = &row.address;
-            let field_label = row.control.field.label();
-            let (short_field, short_label) = match row.control.field {
-                Field::NativeControl { curve, .. } => {
-                    let prefix = format!("Curve {curve} · ");
-                    (field_label.strip_prefix(&prefix).unwrap_or(&field_label), label.strip_prefix(&prefix).unwrap_or(&label))
-                }
-                Field::Attachment { .. } => (field_label.rsplit(" · ").next().unwrap_or(&field_label), "Color"),
-                _ => (field_label.as_str(), label.as_str()),
-            };
-            let named_match = scalar.strip_suffix(short_field).is_some_and(|p| normalized(&format!("{p}{short_label}")) == normalized(address));
-            let old_named = puppet::r285_channel_address(doc,sym,frame,row.control);
-            let old_match = old_named.strip_suffix(short_field).is_some_and(|p| normalized(&format!("{p}{short_label}")) == normalized(address));
-            if !named_match && !old_match && !legacy.strip_suffix(&field_label).is_some_and(|p| normalized(&format!("{p}{label}")) == normalized(address)) { continue; }
-            if found.as_ref().is_some_and(|(t, l)| *t != row.control.target || l != &label) { return Err("Ambiguous compound address".into()); }
-            found = Some((row.control.target, label));
-        }
-        if let Some((t, property)) = found {
-            return fields(rows, t, false, &normalized(&property), kind);
-        }
-    }
-    let (target, shape, property) = target(doc, sym, frame, address)?;
-    fields(rows, target, shape, &property, kind)
-}
-
-struct Widget { name: String, rows: Vec<Row>, color: Option<Vec<f32>>, limits: Option<[f32; 2]>, clip: Option<bool> }
+use anicraft_engine::doc::puppet_address::{addressed_fields, Kind};
+struct Widget { name: String, rows: Vec<Row>, color: Option<Vec<f32>>, limits: Option<[f32; 2]>, clip: Option<bool>, slider: Option<([f32; 2], bool)> }
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action { Run(String), Call(String) }
 impl Action {
@@ -219,8 +143,9 @@ fn button_action(entry: &Entry) -> Result<Action, String> {
     }
 }
 enum Content {
+    Script(ScriptWidget),
     Property(Widget),
-    Group(Vec<Item>),
+    Group(Vec<Item>, Option<String>),
     Label(String),
     UnknownLabel(String),
     Icon { path: String, size: f32 },
@@ -236,11 +161,29 @@ struct Item {
 }
 pub(super) struct ResolvedTab { name: String, items: Vec<Item> }
 
+#[derive(Debug)]
+struct ScriptWidget { name:String, kind:String, callback:String, default:Vec<f32>, limits:Option<[f32;2]>, slider:bool }
+fn script_widget(entry:&Entry)->Result<ScriptWidget,String>{
+    let kind=Kind::parse(&entry.kind)?;
+    if entry.kind.eq_ignore_ascii_case("clip") {return Err("clip requires an address".into());}
+    let callback=entry.python_on_change.as_ref().filter(|n|function_name(n)).ok_or("Missing python:onChange")?.clone();
+    if entry.name.trim().is_empty(){return Err("Missing property name".into());}
+    let count=match kind {Kind::Float=>1,Kind::Vec2=>2,Kind::Rgb=>3,Kind::Rgba=>4};
+    let value=entry.default.as_ref().ok_or("Missing default")?;
+    let values=if count==1 {vec![value.as_f64()]}else{value.as_array().ok_or("Expected default array")?.iter().map(|v|v.as_f64()).collect()};
+    let default:Vec<f32>=values.into_iter().map(|v|v.map(|n|n as f32).filter(|n|n.is_finite()).ok_or("Invalid default")).collect::<Result<_,_>>()?;
+    if default.len()!=count{return Err("Wrong default component count".into());}
+    let color=matches!(kind,Kind::Rgb|Kind::Rgba);
+    let limits=if color {Some([0.0,1.0])}else{entry.lim};
+    if let Some([lo,hi])=limits {if !lo.is_finite()||!hi.is_finite()||lo>hi||default.iter().any(|v|*v<lo||*v>hi){return Err("Invalid default or lim".into());}}
+    Ok(ScriptWidget{name:entry.name.clone(),kind:entry.kind.clone(),callback,default,limits,slider:entry.slider && entry.kind == "float"})
+}
 fn resolve_property(doc: &Document, sym: &Symbol, frame: u32, rows: &[Row], entry: &Entry) -> Result<Widget, String> {
     if entry.name.trim().is_empty() { return Err("Missing property name".into()); }
     let address = entry.address.as_deref().ok_or("Missing # address")?;
     let kind = Kind::parse(&entry.kind)?;
     let (rows, color) = addressed_fields(doc, sym, frame, rows, address, kind)?;
+    if matches!(entry.kind.as_str(),"enum"|"bool") && !matches!(rows.as_slice(),[r] if matches!((entry.kind.as_str(),r.control.field),("enum",Field::Custom{kind:3,..})|("bool",Field::Custom{kind:4,..}))) {return Err("Widget type does not match declared channel".into());}
     let clip=entry.kind.eq_ignore_ascii_case("clip").then(||entry.opt.as_ref().is_some_and(ClipOptions::effector));
     if clip.is_some() && !matches!(rows.as_slice(),[row] if row.control.field==Field::JointEffector) {return Err("clip requires an exposed Effector channel".into());}
     if let Some([lo, hi]) = entry.lim {
@@ -248,7 +191,26 @@ fn resolve_property(doc: &Document, sym: &Symbol, frame: u32, rows: &[Row], entr
             let range = r.control.field.range(); lo.max(*range.start()) > hi.min(*range.end())
         }) { return Err("Invalid lim for this property".into()); }
     }
-    Ok(Widget { name: entry.name.clone(), rows, color, limits: entry.lim, clip })
+    let mut limits = entry.lim;
+    let mut slider = None;
+    if entry.slider && matches!(entry.kind.as_str(), "int" | "float") && !rows.iter().any(|r|matches!(r.control.field,Field::Custom{kind:3|4,..})) {
+        if let [row] = rows.as_slice() {
+            let range = row.control.field.range();
+            let mut bounds = [*range.start(), *range.end()];
+            if let Some(declared) = puppet::phase(&sym.timeline, frame).and_then(|phase| puppet::declared_channel(phase, row.control)) {
+                bounds = [bounds[0].max(declared.limits[0]), bounds[1].min(declared.limits[1])];
+            }
+            if let Some([lo, hi]) = limits { bounds = [bounds[0].max(lo), bounds[1].min(hi)]; }
+            let integer = entry.kind == "int" || matches!(row.control.field, Field::Custom { kind: 1, .. } | Field::ClipFrame);
+            if integer { bounds = [bounds[0].ceil(), bounds[1].floor()]; }
+            if bounds[0] > bounds[1] { return Err("Invalid slider limits".into()); }
+            if bounds[0] > -f32::MAX && bounds[1] < f32::MAX {
+                limits = Some(bounds);
+                slider = Some((bounds, integer));
+            }
+        }
+    }
+    Ok(Widget { name: entry.name.clone(), rows, color, limits, clip, slider })
 }
 
 /// A validator belongs to the addressed property, not the widget currently being painted.
@@ -274,12 +236,15 @@ pub(super) fn validators(doc: &Document, sym: &Symbol, frame: u32, rows: &[Row],
         let Some(name) = entry.python_on_change.as_ref() else { continue };
         // Resolve the property independently of presentation-only limits and spacing.
         // Never bind a callback to a property that the phase has not exposed.
-        let Some(address) = entry.address.as_deref() else { continue };
+        let Some(address) = entry.address.as_deref() else {
+            if let Ok(w)=script_widget(&entry){result.push(Validator{name:w.callback,parameter:serde_json::json!({"name":w.name,"address":null,"type":w.kind,"controls":[]}),controls:Vec::new()});}
+            continue;
+        };
         let Ok(kind) = Kind::parse(&entry.kind) else { continue };
         let Ok((resolved, _)) = addressed_fields(doc, sym, frame, rows, address, kind) else { continue };
         let controls: Vec<_> = resolved.iter().map(|r| r.control).collect();
         let label = if entry.name.is_empty() { address } else { entry.name.as_str() };
-        let parameter = serde_json::json!({"name":label,"address":address,"type":entry.kind,"controls":controls});
+        let parameter = serde_json::json!({"name":label,"address":address,"type":entry.kind,"controls":controls,"auto":entry.auto});
         let validator = Validator { name: name.clone(), parameter, controls };
         // Multiple visual representations of the same callback/property should not invoke twice.
         if !result.iter().any(|v: &Validator| v.name == validator.name && v.controls == validator.controls) {
@@ -305,7 +270,7 @@ fn resolve_content(doc: &Document, sym: &Symbol, frame: u32, rows: &[Row], entry
     if !valid_space(entry.pre_space) || !valid_space(entry.post_space) { return Err("Invalid pre-space/post-space (0–1024)".into()); }
     let body = || entry.address.as_deref().ok_or_else(|| "Missing # body".to_owned());
     match entry.kind.to_ascii_lowercase().as_str() {
-        "group" => Ok(Content::Group(resolve_items(doc, sym, frame, rows, entry.controls.as_deref().unwrap_or_default()))),
+        "group" => Ok(Content::Group(resolve_items(doc, sym, frame, rows, entry.controls.as_deref().unwrap_or_default()), entry.icon.clone())),
         "label" => Ok(Content::Label(body()?.to_owned())),
         "icon" => {
             let path = body()?;
@@ -319,7 +284,8 @@ fn resolve_content(doc: &Document, sym: &Symbol, frame: u32, rows: &[Row], entry
             if label.trim().is_empty() && icon.is_none() { return Err("Button needs a label or icon".into()); }
             Ok(Content::Button { label: label.to_owned(), action, icon, size: icon_size(entry)? })
         }
-        "float" | "rgb" | "rgba" | "vec2" | "clip" => resolve_property(doc, sym, frame, rows, entry).map(Content::Property),
+        "float" | "rgb" | "rgba" | "vec2" if entry.address.is_none() => script_widget(entry).map(Content::Script),
+        "float" | "int" | "enum" | "bool" | "color" | "rgb" | "rgba" | "vec2" | "clip" => resolve_property(doc, sym, frame, rows, entry).map(Content::Property),
         _ => Ok(Content::UnknownLabel(entry.address.clone().unwrap_or_default())),
     }
 }
@@ -365,20 +331,89 @@ fn row_end(items: &[Item], start: usize) -> usize {
     end
 }
 
-fn is_group(item: &Item) -> bool { matches!(&item.content, Ok(Content::Group(_))) }
+fn is_group(item: &Item) -> bool { matches!(&item.content, Ok(Content::Group(..))) }
 
+// Clamp only the temporary display value: opening a layout must not write a key.
+pub(super) fn numeric_slider(ui: &mut egui::Ui, value: &mut f32, bounds: [f32; 2], integer: bool, reserve:f32) -> bool {
+    let mut shown = value.clamp(bounds[0], bounds[1]);
+    let before=shown;
+    let mut slider = egui::Slider::new(&mut shown, bounds[0]..=bounds[1]).show_value(false);
+    if integer { slider = slider.step_by(1.0); }
+    if ui.scope(|ui| {ui.spacing_mut().slider_width=(ui.available_width()-reserve-ui.spacing().item_spacing.x).max(24.0);ui.add_enabled(bounds[0] < bounds[1], slider)}).inner.changed() && shown!=before {
+        *value = if integer { shown.round().clamp(bounds[0], bounds[1]) } else { shown };
+        true
+    } else { false }
+}
+fn show_script(app:&mut App,ui:&mut egui::Ui,w:&ScriptWidget){
+    let Some(el)=super::view_selection(app,ui) else{return};
+    let ElementKind::Symbol{symbol,playback,..}=&el.kind else{return};
+    let Some(sym)=app.s.doc.symbol(*symbol) else{return};
+    let Some(frame)=playback.puppet_phase else{return};
+    let Some(phase)=puppet::phase(&sym.timeline,frame) else{return};
+    let approval=(app.s.object_document_id,phase.description.clone(),sym.description.clone(),phase.python_source.clone());
+    let id=egui::Id::unique(("puppet_script_value",app.s.object_document_id,app.s.scene,el.id.0,symbol.0,frame,&w.name,&w.callback,&approval.1,&approval.2));
+    let old=ui.data(|d|d.get_temp::<Vec<f32>>(id)).unwrap_or_else(||w.default.clone());
+    let pending_id=id.with("pending");
+    let mut new=ui.data(|d|d.get_temp::<(Vec<f32>,f64)>(pending_id)).map(|p|p.0).unwrap_or_else(||old.clone());
+    #[cfg(all(feature="python",not(target_arch="wasm32")))]
+    let before=new.clone();
+    #[cfg(all(feature="python",not(target_arch="wasm32")))]
+    let trusted=app.puppet_validation_trust.contains(&approval)||anicraft_engine::doc::puppet_trust::trusted(&approval.1,&approval.2,&approval.3);
+    #[cfg(not(all(feature="python",not(target_arch="wasm32"))))]
+    let trusted=false;
+    ui.add_enabled_ui(trusted,|ui|{ui.horizontal(|ui|{
+        ui.label(&w.name);
+        if w.slider { if let Some(bounds)=w.limits {let reserve=ui.spacing().interact_size.x+24.0;numeric_slider(ui,&mut new[0],bounds,false,reserve);} }
+        let mut reset=false;
+        match w.kind.to_ascii_lowercase().as_str(){
+            "rgb"=>{let mut c=[new[0],new[1],new[2]];reset|=ui.color_edit_button_rgb(&mut c).double_clicked();new.copy_from_slice(&c);},
+            "rgba"=>{let mut c=[new[0],new[1],new[2],new[3]];reset|=ui.color_edit_button_rgba_unmultiplied(&mut c).double_clicked();new.copy_from_slice(&c);},
+            _=>for v in &mut new{let mut drag=egui::DragValue::new(v).speed(0.1);if let Some([lo,hi])=w.limits{drag=drag.range(lo..=hi);}let r=ui.add(drag);if r.double_clicked(){r.surrender_focus();reset=true;}},
+        }
+        if reset{new=w.default.clone();}
+    });});
+    #[cfg(all(feature="python",not(target_arch="wasm32")))]
+    if trusted && new!=before && new.iter().all(|v|v.is_finite()) {
+        let time=ui.input(|i|i.time);
+        ui.data_mut(|d|d.insert_temp(pending_id,(new,time)));
+    }
+    #[cfg(all(feature="python",not(target_arch="wasm32")))]
+    if trusted && let Some((new,time))=ui.data(|d|d.get_temp::<(Vec<f32>,f64)>(pending_id)) && super::settled(ui,time) {
+        ui.data_mut(|d|d.remove::<(Vec<f32>,f64)>(pending_id));
+        if new==old{return;}
+        let value=|v:&[f32]|if v.len()==1{serde_json::json!(v[0])}else{serde_json::json!(v)};
+        let events=serde_json::json!([{"callback":w.callback,"parameter":{"name":w.name,"address":null,"type":w.kind,"controls":[],"value":value(&old)},"old":value(&old),"new":value(&new)}]);
+        if crate::python::validate_puppet_change(app,&events,&serde_json::json!([])){ui.data_mut(|d|d.insert_temp(id,new));}
+    }
+}
 fn show_item(app: &mut App, ui: &mut egui::Ui, item: &Item, in_motion: bool, clicked: &mut Option<Action>) {
     ui.push_id(item.index, |ui| {
         if item.pre_space > 0.0 { ui.add_space(item.pre_space); }
         match &item.content {
-            Ok(Content::Group(items)) => {
-                egui::CollapsingHeader::new(item.name.as_str()).id_salt("group").default_open(false).show(ui, |ui| {
+            Ok(Content::Group(items, icon)) => {
+                let id = ui.make_persistent_id("group");
+                let header = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false)
+                    .show_header(ui, |ui| {
+                        if let Some(path) = icon.as_deref() {
+                            assets::optional_icon(ui, app.s.path.as_deref(), path, 20.0);
+                        }
+                        ui.add(egui::Label::new(item.name.as_str()).sense(egui::Sense::click())).clicked()
+                    });
+                let (_, label, _) = header.body(|ui| {
                     show_items(app,ui,items,in_motion,clicked);
                 });
+                if label.inner {
+                    let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, false);
+                    state.toggle(ui);
+                    state.store(ui.ctx());
+                }
             }
+            Ok(Content::Script(w)) => show_script(app,ui,w),
             Ok(Content::Property(w)) => {
                 if let Some(effector)=w.clip {clip_controls_inline(app,ui,&w.name,&w.rows,in_motion,effector);}
-                else {controls_inline(app, ui, &w.name, &w.rows, w.color.as_deref(), in_motion, w.limits);}
+                else {
+                    super::controls_inline_impl(app, ui, &w.name, &w.rows, w.color.as_deref(), in_motion, w.limits,true,w.slider);
+                }
             },
             Ok(Content::Label(body)) => assets::label(ui, body),
             Ok(Content::UnknownLabel(body)) => { ui.label(egui::RichText::new(body.as_str()).color(egui::Color32::RED).italics()); },
@@ -398,7 +433,7 @@ fn show_item(app: &mut App, ui: &mut egui::Ui, item: &Item, in_motion: bool, cli
 fn contains_action(items: &[Item], action: &Action) -> bool {
     items.iter().any(|item| match &item.content {
         Ok(Content::Button { action: a, .. }) => a == action,
-        Ok(Content::Group(children)) => contains_action(children, action),
+        Ok(Content::Group(children, _)) => contains_action(children, action),
         _ => false,
     })
 }
@@ -414,7 +449,13 @@ fn handle_action(app: &mut App, ui: &mut egui::Ui, id: egui::Id, tab: &ResolvedT
     let mut run = None;
     if let Some(action) = clicked {
         let text = action.confirmation(module);
-        if ui.data(|d| d.get_temp::<bool>(approval(&text)).unwrap_or(false)) {
+        let blob_trusted = anicraft_engine::doc::puppet_trust::trust_all_python() || super::selected_puppet(app).and_then(|el| {
+            let ElementKind::Symbol {symbol,playback,..} = &el.kind else {return None};
+            let sym=app.s.doc.symbol(*symbol)?;
+            let phase=puppet::phase(&sym.timeline,playback.puppet_phase?)?;
+            Some(anicraft_engine::doc::puppet_trust::trusted(&phase.description,&sym.description,&phase.python_source))
+        }).unwrap_or(false);
+        if blob_trusted || ui.data(|d| d.get_temp::<bool>(approval(&text)).unwrap_or(false)) {
             run = Some(action);
             pending = None;
         } else { pending = Some((app.s.frame, action, text)); }
@@ -425,7 +466,7 @@ fn handle_action(app: &mut App, ui: &mut egui::Ui, id: egui::Id, tab: &ResolvedT
         } else {
             let mut approve = false;
             let mut cancel = false;
-            egui::Modal::new(id.with("python_action_confirm")).show(ui.ctx(), |ui| {
+            let (dismiss, _) = crate::windows::question(ui.ctx(),id.with("python_action_confirm"),"Puppet Python",[510.,390.],|ui| {
                 ui.set_width(460.0);
                 ui.heading("Run Puppet Python action?");
                 ui.label("This code runs in the AniCraft Python session with your local permissions. Only run scripts you trust.");
@@ -435,7 +476,7 @@ fn handle_action(app: &mut App, ui: &mut egui::Ui, id: egui::Id, tab: &ResolvedT
                     if ui.button("Trust this code in this document session and run").clicked() { approve = true; }
                 });
             });
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) { cancel = true; }
+            cancel |= dismiss;
             if approve && !cancel {
                 ui.data_mut(|d| d.insert_temp(approval(text), true));
                 run = Some(action.clone());
@@ -473,6 +514,65 @@ pub(super) fn show(app: &mut App, ui: &mut egui::Ui, id: egui::Id, tabs: &[Resol
     true
 }
 
+#[derive(Clone)]
+pub(super) struct ScreenEntries(Vec<(Vec<usize>,Entry)>);
+
+pub(super) fn screen_entries(phase:&str,symbol:&str)->Option<ScreenEntries>{
+    if ![phase,symbol].iter().any(|s|s.contains("onscreen") || s.contains('\\')) {return None;}
+    cached_layout(phase,symbol).screen.clone()
+}
+fn collect_screen(tabs:&[Tab])->Option<ScreenEntries>{
+    fn collect(entries:&[Entry],path:&mut Vec<usize>,out:&mut Vec<(Vec<usize>,Entry)>){
+        for (i,entry) in entries.iter().enumerate(){
+            if entry.hidden {continue;}
+            path.push(i);
+            if entry.onscreen {out.push((path.clone(),entry.clone()));}
+            else if entry.kind.eq_ignore_ascii_case("group") {
+                collect(entry.controls.as_deref().unwrap_or_default(),path,out);
+            }
+            path.pop();
+        }
+    }
+    let mut out=Vec::new();
+    for (i,tab) in tabs.iter().enumerate(){
+        if !tab.hidden {collect(&tab.entries,&mut vec![i],&mut out);}
+    }
+    (!out.is_empty()).then_some(ScreenEntries(out))
+}
+
+pub(super) fn screen_widgets(doc:&Document,sym:&Symbol,frame:u32,rows:&[Row],entries:ScreenEntries)->Vec<(Vec<usize>,ResolvedTab)>{
+    entries.0.into_iter().map(|(path,entry)|{
+        let items=resolve_items(doc,sym,frame,rows,std::slice::from_ref(&entry));
+        (path,ResolvedTab{name:String::new(),items})
+    }).collect()
+}
+
+pub(super) fn draw_screen(app:&mut App,host:&mut egui::Ui,base:egui::Id,widgets:Vec<(Vec<usize>,ResolvedTab)>,motion:bool,module:&str){
+    let ctx=host.ctx().clone();
+    let canvas=app.stage_cache.canvas.shrink(4.0);
+    if canvas.width()<64.0 || canvas.height()<36.0 {return;}
+    let per_col=((canvas.height()-8.0)/46.0).floor().max(1.0) as usize;
+
+    for (i,(path,tab)) in widgets.into_iter().enumerate(){
+        let id=base.with(path);
+        let at=canvas.min+egui::vec2(6.0+(i/per_col) as f32*320.0,6.0+(i%per_col) as f32*46.0);
+        let mut clicked=None;
+        egui::Area::new(id).order(egui::Order::Middle).default_pos(at).movable(true)
+            .constrain_to(canvas).show(&ctx,|ui|{
+                ui.set_max_width((canvas.width()-16.0).clamp(48.0,490.0));
+                egui::Frame::popup(ui.style()).show(ui,|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        ui.add(egui::Label::new("::").sense(egui::Sense::hover()))
+                            .on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to move this control");
+                        for item in &tab.items {show_item(app,ui,item,motion,&mut clicked);}
+                    });
+                });
+            });
+        handle_action(app,host,id,&tab,clicked,module);
+
+    }
+}
+
 fn show_items(app: &mut App, ui: &mut egui::Ui, items: &[Item], in_motion: bool, clicked: &mut Option<Action>) {
     let mut start = 0;
     while start < items.len() {
@@ -496,8 +596,8 @@ fn show_items(app: &mut App, ui: &mut egui::Ui, items: &[Item], in_motion: bool,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anicraft_engine::doc::{ElementId, LayerId, Property, puppet::Field};
-    fn row(field: Field) -> Row { Row { control: Control { target: Target::Element { layer: LayerId(1), id: ElementId(3) }, field }, address: String::new(), name: "shape".into(), default: 1.0, value: None, key: false } }
+    use anicraft_engine::doc::{ElementId, LayerId, Property, puppet::{Field,Target}, puppet_address::{normalized,fields,target}};
+    fn row(field: Field) -> Row { Row { control: Control { target: Target::Element { layer: LayerId(1), id: ElementId(3) }, field }, address: String::new(), name: "shape".into(), default: 1.0, value: None, key: false, animated:false, choices:Vec::new() } }
     const EXAMPLE: &str = r##"{"controls":[{"name":"CONTROLS","type":"tab"},{"name":"Shape Color","#":"Layer1.#shape3.Tint Color","type":"rgb"},{"name":"Stroke Color","#":"Layer1.#shape3.Stroke Color","type":"rgb"},{"name":"Stroke Width","#":"Layer1.#shape3.Stroke Width","type":"float","lim":[0.5,100]}]}"##;
     #[test]
     fn sample_layout_uses_named_tabs_and_numeric_limits() {

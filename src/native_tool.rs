@@ -2100,7 +2100,7 @@ fn pending_import_dialog(app: &mut App, ctx: &egui::Context) {
     let id = pending_import_id();
     let Some(pending) = ctx.data(|data| data.get_temp::<PendingNativeImport>(id)) else { return; };
     let mut close = false;
-    egui::Window::new(tr!("Load NURBS curve state"))
+    crate::windows::new(ctx, tr!("Load NURBS curve state")).modal()
         .id(egui::Id::unique("anicraft.native.import.dialog"))
         .collapsible(false).resizable(false).show(ctx, |ui| {
             ui.label(tr!("Choose where the loaded CurveFile is initialized. The source file is not linked to the document."));
@@ -2120,7 +2120,7 @@ fn pending_import_dialog(app: &mut App, ctx: &egui::Context) {
             if pending.frame != 1 && ui.button(tr!("Import as a new NURBS object at animation start")).clicked() {
                 close = import_native_state(app, &pending, 1, false);
             }
-            if ui.button(tr!("Cancel")).clicked() { close = true; }
+            if ui.button(tr!("Cancel")).clicked() || crate::windows::cancelled(ui) { close = true; }
         });
     if close { ctx.data_mut(|data| data.remove::<PendingNativeImport>(id)); }
 }

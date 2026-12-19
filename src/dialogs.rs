@@ -43,7 +43,7 @@ fn confirm_modal(app: &mut App, ctx: &egui::Context) {
     let Some(p) = &mut app.confirm else { return };
     let mut decision: Option<bool> = None;
     let irreversible = p.conf.irreversible;
-    egui::Modal::new(egui::Id::unique("confirm")).show(ctx, |ui| {
+    let (esc, enter) = crate::windows::question(ctx,egui::Id::unique("confirm"),"Confirm",[490.,300.],|ui| {
         ui.set_width(420.0);
         ui.add_space(4.0);
         // The engine's English, translated when a catalog has that exact text.
@@ -72,7 +72,6 @@ fn confirm_modal(app: &mut App, ctx: &egui::Context) {
         ui.label(text(Type::Caption, hint));
     });
     // Irreversible actions are never one keystroke away: Enter does not confirm them.
-    let (esc, enter) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::Escape), i.consume_key(egui::Modifiers::NONE, Key::Enter)));
     if esc {
         decision = Some(false);
     } else if enter && !irreversible {
@@ -110,7 +109,7 @@ fn close_modal(app: &mut App, ctx: &egui::Context) {
     let Some(name) = names.first().cloned() else { return };
     let several = names.len() > 1;
     let mut choice = None;
-    egui::Modal::new(egui::Id::unique("close_guard")).show(ctx, |ui| {
+    let (esc, enter) = crate::windows::question(ctx,egui::Id::unique("close_guard"),"Save changes",[490.,300.],|ui| {
         ui.set_width(440.0);
         if several {
             ui.label(text(Type::Title, trn!("Save changes to {n} document before closing?", "Save changes to {n} documents before closing?", names.len())));
@@ -143,7 +142,6 @@ fn close_modal(app: &mut App, ctx: &egui::Context) {
         });
         ui.label(text(Type::Caption, tr!("Enter saves · Esc cancels")));
     });
-    let (esc, enter) = ctx.input_mut(|i| (i.consume_key(egui::Modifiers::NONE, Key::Escape), i.consume_key(egui::Modifiers::NONE, Key::Enter)));
     if esc {
         choice = Some(Choice::Cancel);
     } else if enter {
@@ -398,6 +396,9 @@ fn preferences(app: &mut App, ctx: &egui::Context) {
         .default_pos(ctx.content_rect().center())
         .default_width(560.0)
         .show(ctx, |ui| {
+            if ui.ctx().viewport_id()!=egui::ViewportId::ROOT && ui.input_mut(|i|i.consume_key(egui::Modifiers::NONE,Key::Escape)){
+                ui.data_mut(|d|d.insert_temp(egui::Id::unique("prefs_window_escape"),true));
+            }
             // Taller than small windows: the sections scroll, the footer stays.
             let max_h = (ctx.content_rect().height() - 160.0).max(200.0);
             egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
@@ -748,7 +749,7 @@ fn preferences(app: &mut App, ctx: &egui::Context) {
         Some(ThemeAct::Export) => app.export_theme(ctx),
         None => {}
     }
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+    if ctx.data_mut(|d|std::mem::take(d.get_temp_mut_or_default::<bool>(egui::Id::unique("prefs_window_escape")))) || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
         open = false;
     }
     app.show_prefs = open;
@@ -802,6 +803,9 @@ fn licenses(app: &mut App, ctx: &egui::Context) {
         .default_width(680.0)
         .default_height(560.0)
         .show(ctx, |ui| {
+            if ui.ctx().viewport_id()!=egui::ViewportId::ROOT && ui.input_mut(|i|i.consume_key(egui::Modifiers::NONE,Key::Escape)){
+                ui.data_mut(|d|d.insert_temp(egui::Id::unique("licenses_window_escape"),true));
+            }
             ui.label(text(Type::Body, tr!("AniCraft is free software: MIT OR Apache-2.0, at your option.")).strong());
             ui.label(
                 text(Type::Body, tr!("It is an independent project, not affiliated with or endorsed by Adobe. Bundled fonts and Rust crates keep their own permissive licences, listed below."))
@@ -817,7 +821,7 @@ fn licenses(app: &mut App, ctx: &egui::Context) {
             });
         });
     a11y::name_title_bar(&shown, title);
-    if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+    if ctx.data_mut(|d|std::mem::take(d.get_temp_mut_or_default::<bool>(egui::Id::unique("licenses_window_escape")))) || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
         open = false;
     }
     app.show_licenses = open;
@@ -968,10 +972,12 @@ fn shortcut_sheet(app: &mut App, ctx: &egui::Context) {
     let state_id = egui::Id::unique("shortcut_editor");
     let mut st: SheetState = ctx.data_mut(|d| d.get_temp(state_id).unwrap_or_default());
     let key = crate::platform::shortcut_label;
+    let recorded=state_id.with("native_recorded");
+    let pressed=ctx.data_mut(|d|d.get_temp_mut_or_default::<Option<(egui::Modifiers,Key)>>(recorded).take());
 
     // Recording: the next key press becomes the shortcut (Esc cancels).
     if let Some(cap) = app.key_capture
-        && let Some((m, k)) = take_key_press(ctx)
+        && let Some((m, k)) = pressed.or_else(||take_key_press(ctx))
     {
         app.key_capture = None;
         if k == Key::Escape && !m.any() {
@@ -1009,6 +1015,14 @@ fn shortcut_sheet(app: &mut App, ctx: &egui::Context) {
         .default_width(660.0)
         .default_height(600.0)
         .show(ctx, |ui| {
+            if ui.ctx().viewport_id()!=egui::ViewportId::ROOT && capture.is_none() && ui.input_mut(|i|i.consume_key(egui::Modifiers::NONE,Key::Escape)){
+                ui.data_mut(|d|d.insert_temp(egui::Id::unique("shortcuts_window_escape"),true));
+            }
+            if capture.is_some() && ui.ctx().viewport_id()!=egui::ViewportId::ROOT
+                && let Some(k)=take_key_press(ui.ctx()) {
+                ui.data_mut(|d|d.insert_temp(recorded,Some(k)));
+                ui.ctx().request_repaint_of(egui::ViewportId::ROOT);
+            }
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut st.filter).hint_text(tr!("Filter by name or key…")).desired_width(ui.available_width() - 120.0)).set_name(tr!("Filter shortcuts"));
                 let reset_all = ui.add_enabled(changed > 0, egui::Button::new(tr!("Reset all…"))).on_hover_text(tr!("Put every shortcut back to the defaults"));
@@ -1178,7 +1192,7 @@ fn shortcut_sheet(app: &mut App, ctx: &egui::Context) {
         }
         app.set_prefs(ctx, p);
     }
-    if app.key_capture.is_none() && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
+    if app.key_capture.is_none() && (ctx.data_mut(|d|std::mem::take(d.get_temp_mut_or_default::<bool>(egui::Id::unique("shortcuts_window_escape")))) || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))) {
         open = false;
     }
     if !open {
