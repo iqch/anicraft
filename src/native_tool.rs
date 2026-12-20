@@ -1391,7 +1391,7 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
         _ => false,
     };
     if !layer_rig_owner && !crate::bone_tool::modern_active(app) { ui.collapsing(tr!("Bone anchors (legacy)"), |ui| {
-        let bones: Vec<(u64, String)> = app.s.timeline().layers.iter().filter(|layer| !layer.is_layer_rig()).filter_map(|layer| layer.bone_data()).flat_map(|arm| {
+        let bones: Vec<(u64, String)> = app.s.timeline().layers.iter().filter(|layer| !layer.is_layer_rig()).filter_map(|layer| layer.bone_data_at(app.s.frame)).flat_map(|arm| {
             arm.bones.iter().map(|bone| (bone.id.0, if bone.name.is_empty() { format!("Bone #{}", bone.id.0) } else { bone.name.clone() })).collect::<Vec<_>>()
         }).collect();
         if bones.is_empty() {

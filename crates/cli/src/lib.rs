@@ -12,6 +12,8 @@ pub mod control;
 mod error;
 pub mod mcp;
 mod object_api;
+#[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+mod python_host;
 
 use std::ffi::OsString;
 use std::io::{BufRead, Write};
@@ -139,6 +141,11 @@ fn dispatch(cli: Cli, mut out: &mut dyn Write, err: &mut dyn Write) -> Result<()
             outln!(out, "{}", serde_json::to_string_pretty(&list)?);
         }
         Command::Run(a) => run_script(&a, out, err)?,
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        Command::Python { file, script } => {
+            let mut s = open_session(Source::File(&file))?;
+            python_host::run(&mut s, &script).map_err(CliError::Python)?;
+        },
         Command::Exec(a) => exec_command(&a, out, err)?,
         Command::New(a) => new_document(&a, out)?,
         Command::Guide(GuideArgs { search: Some(GuideCommand::Search(a)), .. }) => guide_search(&a, out)?,
@@ -239,8 +246,9 @@ pub(crate) fn execute_in(roots: Option<&Arc<Roots>>, run: impl FnOnce() -> Resul
 
 /// Opens a session from a path or the sample.
 pub fn open_session(src: Source<'_>) -> Result<Session, CliError> {
-    match src {
-        Source::New => Ok(Session::default()),
+    #[allow(unused_mut)]
+    let mut session = match src {
+        Source::New => Ok::<Session, CliError>(Session::default()),
         Source::Sample => Ok(Session::new(anicraft_doc::sample::demo())),
         // An Animate document imports as File › Open does (#226), untitled.
         Source::File(p) if anicraft_engine::is_animate(p) => {
@@ -254,7 +262,10 @@ pub fn open_session(src: Source<'_>) -> Result<Session, CliError> {
             s.path = Some(p.to_owned());
             Ok(s)
         }
-    }
+    }?;
+    #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+    python_host::prepare(&mut session).map_err(CliError::Python)?;
+    Ok(session)
 }
 
 /// [`open_session`], with the plug-ins of `--plugins <folder>` (or `ANICRAFT_PLUGINS`) loaded.
@@ -270,7 +281,12 @@ fn session(plugins: &Plugins, src: Source<'_>, err: &mut dyn Write) -> Result<Se
 }
 
 fn exec(s: &mut Session, id: &str, params: &Value) -> Result<Value, CliError> {
-    s.execute(id, params).map_err(|source| CliError::Command { id: id.to_owned(), source })
+    #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+    let before = s.doc.puppet_session_id;
+    let result = s.execute(id, params).map_err(|source| CliError::Command { id: id.to_owned(), source })?;
+    #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+    if before != s.doc.puppet_session_id { python_host::prepare(s).map_err(CliError::Python)?; }
+    Ok(result)
 }
 
 /// `file.save` to `path`.

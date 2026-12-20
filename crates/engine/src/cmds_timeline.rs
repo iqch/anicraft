@@ -444,6 +444,8 @@ pub(crate) fn insert_keyframe_with_sample(layer: &mut Layer, frame: u32, copy: b
     if frame > MAX_FRAME {
         return Err(EngineError::Param(format!("frame must be at most {MAX_FRAME}")));
     }
+    let modern = layer.is_layer_rig();
+    let blank_rig = || modern.then(|| Arc::new(anicraft_doc::LayerRig(Default::default())));
     if layer.keyframe_starting_at(frame).is_some() {
         if !copy {
             // F7 on a keyframe clears it
@@ -453,6 +455,8 @@ pub(crate) fn insert_keyframe_with_sample(layer: &mut Layer, frame: u32, copy: b
                 k.tween = None;
                 k.motion = None;
                 k.pose = anicraft_doc::Pose::default();
+                k.armature = None;
+                k.layer_rig = blank_rig();
             }
         }
         return Ok(());
@@ -462,6 +466,7 @@ pub(crate) fn insert_keyframe_with_sample(layer: &mut Layer, frame: u32, copy: b
     // On an armature layer a copy keeps the pose the frame shows (tweened between keys).
     let pose = if copy { anicraft_doc::armature::pose_at(layer, frame) } else { None };
     // Past the end of a motion tween, a copy starts from how its object looks at the end.
+    let discrete = layer.discrete_phase;
     let last_state = match layer.keyframes.iter().rposition(|k| k.start < frame) {
         Some(i) if copy && layer.keyframe_index_at(frame).is_none() => {
             layer.keyframes.get(i).filter(|k| k.motion.is_some()).and_then(|k| evaluate_layer_elements(layer, k.end() - 1)).map(|(_, e)| e.into_owned())
@@ -474,7 +479,7 @@ pub(crate) fn insert_keyframe_with_sample(layer: &mut Layer, frame: u32, copy: b
             let end = k.end();
             let tween = if copy { k.tween.clone() } else { None };
             // A motion tween split in two keeps moving the same way in both halves.
-            let motion = if copy {
+            let motion = if copy && !discrete {
                 k.motion.as_ref().map(|m| {
                     let base = m.target_index(&k.elements).and_then(|t| k.elements.get(t)).map_or(anicraft_doc::Props([0.0; anicraft_doc::PROPERTIES]), |e| anicraft_doc::Props::of(e));
                     m.split_at(&base, frame - k.start)
@@ -484,17 +489,23 @@ pub(crate) fn insert_keyframe_with_sample(layer: &mut Layer, frame: u32, copy: b
             };
             k.duration = frame - k.start;
             let mut nk = Keyframe::new(frame, end - frame);
+            nk.layer_rig = blank_rig();
             nk.elements = elements.unwrap_or_default();
             nk.native_ids = native_ids.clone();
             nk.tween = tween;
             nk.motion = motion;
-            nk.pose = pose.unwrap_or_default();
+            if copy {
+                nk.armature = k.armature.clone();
+                nk.layer_rig = k.layer_rig.clone();
+                nk.pose = if k.skeleton().is_some_and(|a|a.t_pose) { k.pose.clone() } else { pose.unwrap_or_default() };
+            }
             layer.keyframes.insert(i + 1, Arc::new(nk));
         }
         None => {
             // Past the end or in a gap: extend the previous key and copy its last state.
             let prev = layer.keyframes.iter().rposition(|k| k.start < frame);
             let mut nk = Keyframe::new(frame, 1);
+            nk.layer_rig = blank_rig();
             if let Some(i) = prev {
                 let next_start = layer.keyframes.get(i + 1).map(|k| k.start);
                 if let Some(k) = layer.keyframe_mut(i) {
@@ -502,6 +513,8 @@ pub(crate) fn insert_keyframe_with_sample(layer: &mut Layer, frame: u32, copy: b
                         nk.elements = last_state.unwrap_or_else(|| k.elements.clone());
                         nk.native_ids = native_ids.clone();
                         nk.pose = k.pose.clone();
+                        nk.armature = k.armature.clone();
+                        nk.layer_rig = k.layer_rig.clone();
                     }
                     k.duration = frame - k.start;
                 }
@@ -563,7 +576,7 @@ fn insert_keyframe(s: &mut Session, p: &Value) -> Result<Value> {
             {
                 let layer = s.layer_mut(Some(id))?;
                 // Inside a motion tween F6 keys every property there; the span stays whole.
-                if crate::cmds_motion::key_all_at(layer, f) {
+                if !layer.discrete_phase && crate::cmds_motion::key_all_at(layer, f) {
                     crate::cmds_puppet::apply_motion_keys(layer,f,puppet_keys)?;
                 } else {
                     insert_keyframe_with_sample(layer, f, true, sampled)?;

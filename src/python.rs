@@ -154,51 +154,7 @@ fn _execute(command: String, params: String) -> PyResult<String> {
 
 /// A live, selection-scoped Puppet handle. Never retain an App or Element pointer in Python.
 fn puppet_context(app: &App) -> PyResult<Value> {
-    use anicraft_engine::doc::{ElementKind, puppet};
-    let s = &app.s;
-    let selected = s.selected_elements();
-    let [(layer, el)] = selected.as_slice() else { return Err(PyRuntimeError::new_err("Select one Puppet instance")); };
-    let ElementKind::Symbol { symbol, playback, .. } = &el.kind else { return Err(PyRuntimeError::new_err("Select a Puppet MovieClip")); };
-    let frame = playback.puppet_phase.ok_or_else(|| PyRuntimeError::new_err("Select a Puppet phase"))?;
-    let sym = s.doc.library.iter().find(|sym| sym.id == *symbol && puppet::ready(sym)).ok_or_else(|| PyRuntimeError::new_err("Puppet definition unavailable"))?;
-    let label_layer = puppet::label_layer(&sym.timeline).ok_or_else(|| PyRuntimeError::new_err("Puppet label layer unavailable"))?;
-    let phase = puppet::phase(&sym.timeline, frame).ok_or_else(|| PyRuntimeError::new_err("Puppet phase unavailable"))?;
-    let scope: Vec<Value> = s.editing.iter().map(|level| json!({"symbol":level.symbol().map(|id|id.0),"instance":level.instance.map(|(l,e)|[l.0,e.0]),"group_frame":if level.symbol().is_none(){Some(level.frame)}else{None}})).collect();
-    let identity = json!({"document":s.object_document_id,"scene":s.scene,"scope":scope,"layer":layer.0,"id":el.id.0,"symbol":symbol.0,"label_layer":label_layer.id.0,"phase_frame":frame,"phase":phase.label});
-    let rows: Vec<Value> = puppet::phase_controls(phase).iter().filter_map(|c| {
-        let (name, default) = puppet::source_value(&s.doc, sym, frame, *c)?;
-        let value = playback.puppet_values.iter().rev().find(|v| v.phase == phase.label && v.control == *c).map_or(default, |v| v.value);
-        let animated = s.timeline().layer(*layer).and_then(|l| l.keyframe_at(s.frame)).and_then(|k| {
-            let m = k.motion.as_ref()?;
-            if k.elements.get(m.target_index(&k.elements)?)?.id != el.id { return None; }
-            Some(m.puppet_tracks.iter().any(|t| t.symbol == *symbol && t.phase == phase.label && t.control == *c && !t.keys.is_empty()))
-        }).unwrap_or(false);
-        let choices=match c.field{
-            puppet::Field::JointConstraint=>vec![(0_i64,"Free".to_owned()),(1,"Pinned".into()),(2,"Sticky".into())],
-            puppet::Field::Custom{kind:3,..}=>puppet::declared_channel(phase,*c).map_or_else(Vec::new,|d|d.choices.into_iter().map(|(n,s)|(i64::from(n),s)).collect()),
-            puppet::Field::JointEffector=>{
-                let mut items=vec![(0_i64,"None".to_owned())];
-                if default<0.0{items.push((-1,"Revert".into()));}
-                items.extend(puppet::effector_choices(&s.doc,s.timeline(),s.frame,el.id).into_iter().map(|(id,name)|(id.0 as i64,name)));
-                items
-            }
-            _=>Vec::new(),
-        };
-        Some(json!({"control":c,"choices":choices,"address":puppet::channel_address(&s.doc,sym,frame,*c),"legacy_address":puppet::legacy_channel_address(sym,*c),"name":name,"property":puppet::declared_channel(phase,*c).map_or_else(||c.field.label(),|d|d.label),"channel_type":match c.field{puppet::Field::Custom{kind:3,..}=>"enum",puppet::Field::Custom{kind:4,..}=>"bool",puppet::Field::Custom{kind:1,..}=>"int",puppet::Field::Custom{kind:2,..}=>"color_component",puppet::Field::Custom{..}=>"float",_=>"number"},"default":default,"value":value,"animated":animated}))
-    }).collect();
-    let mut clips=Vec::new();
-    for l in &sym.timeline.layers {
-        let Some((_,elements))=anicraft_engine::doc::evaluate_timeline_layer(&s.doc,&sym.timeline,l.id,frame) else{continue};
-        for e in elements.iter() {
-            let target=puppet::Target::Element{layer:l.id,id:e.id};
-            let Some(child)=puppet::evaluated_child(&s.doc,sym,playback,frame,target) else{continue};
-            let ElementKind::Symbol{symbol,playback,..}=&child.kind else{continue};
-            let Some(def)=s.doc.symbol(*symbol) else{continue};
-            let phases:Vec<_>=puppet::label_layer(&def.timeline).into_iter().flat_map(|l|l.keyframes.iter()).map(|k|json!({"name":k.label,"frame":k.start})).collect();
-            clips.push(json!({"name":child.name,"control":puppet::Control{target,field:puppet::Field::ClipFrame},"frame":playback.puppet_phase.unwrap_or(0),"frames":def.timeline.frame_count(),"phases":phases}));
-        }
-    }
-    Ok(json!({"clips":clips,"identity":identity,"name":el.name,"host_frame":s.frame,"source":phase.python_source,"phase_description":phase.description,"symbol_description":sym.description,"child_target":s.puppet_child_target(),"controls":rows}))
+    anicraft_engine::puppet_context::puppet_context(&app.s).map_err(PyRuntimeError::new_err)
 }
 
 #[pyfunction]
@@ -531,57 +487,8 @@ class _Writer:
 _sys.stdout = _Writer(_sys.stdout)
 _sys.stderr = _Writer(_sys.stderr, True)
 
-def execute(command, params=None):
-	return _json.loads(_execute(command, _json.dumps(params if params is not None else {}, allow_nan=False)))
-
-async def execute_async(command, params=None):
-	return execute(command, params)
-
-def get_metadata():
-	return _json.loads(_metadata(None))
-
-def set_metadata(value):
-	return _json.loads(_metadata(_json.dumps(value, allow_nan=False)))
-
-def update_metadata(values):
-	data = get_metadata()
-	if not isinstance(data, dict) or not isinstance(values, dict):
-		raise TypeError('Metadata update requires dictionaries')
-	data.update(values)
-	return set_metadata(data)
-
-def run_steps(name, steps, reset=False):
-	steps = list(steps)
-	labels = [label for label, callback in steps]
-	if len(set(labels)) != len(labels):
-		raise ValueError('Step names must be unique')
-	data = get_metadata()
-	checkpoints = data.setdefault('_scriptCheckpoints', {})
-	state = checkpoints.get(name, {}) if not reset else {}
-	if state and state.get('steps') != labels:
-		raise ValueError('Step list changed; use reset=True')
-	state = {'steps': labels, 'completed': state.get('completed', 0), 'status': 'running'}
-	checkpoints[name] = state
-	set_metadata(data)
-	for index in range(state['completed'], len(steps)):
-		try:
-			steps[index][1]()
-		except Exception as error:
-			data = get_metadata()
-			state.update(status='failed', error=str(error))
-			data.setdefault('_scriptCheckpoints', {})[name] = state
-			set_metadata(data)
-			raise
-		state.update(completed=index+1, status='running')
-		data = get_metadata()
-		data.setdefault('_scriptCheckpoints', {})[name] = state
-		set_metadata(data)
-	state['status'] = 'completed'
-	data = get_metadata()
-	data.setdefault('_scriptCheckpoints', {})[name] = state
-	set_metadata(data)
-	return state
-
+"#;
+const BOOTSTRAP_TAIL: &str = r#"
 def _path(path):
 	parts = path.split('/') if isinstance(path, str) else list(path)
 	if not parts or any(not isinstance(p, str) or not p.strip() for p in parts):
@@ -1060,7 +967,8 @@ fn start(app: &mut App) {
                 native.add_function(wrap_pyfunction!(_refresh_owned_tools, &native)?)?;
                 let sys = py.import("sys")?;
                 sys.getattr("modules")?.set_item("_anicraft", native)?;
-                let code = CString::new(format!("{BOOTSTRAP}\n{}", include_str!("python_objects.py"))).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
+                anicraft_engine::doc::puppet_auto::initialize_runtime().map_err(PyRuntimeError::new_err)?;
+                let code = CString::new(format!("{BOOTSTRAP}\n{}\n{BOOTSTRAP_TAIL}\n{}", include_str!("python_common.py"), include_str!("python_objects.py"))).map_err(|e| PyRuntimeError::new_err(e.to_string()))?;
                 py.run(code.as_c_str(), None, None)?;
                 let roots = script_roots();
                 let python_path = sys.getattr("path")?;
@@ -1142,11 +1050,23 @@ pub(crate) fn validate_puppet_change(app: &mut App, events: &Value, pending_cont
     }
 }
 
+/// Prepare the active document before returning from an open command.
+pub(crate) fn prepare_document(app: &mut App) {
+    start(app);
+    thread_local! { static PREPARED: std::cell::Cell<Option<(u64,u64)>> = const { std::cell::Cell::new(None) }; }
+    let stamp = (app.s.doc.puppet_session_id, app.s.revision);
+    if PREPARED.with(|p| p.replace(Some(stamp))) != Some(stamp) {
+        let doc = app.s.doc.clone();
+        with_session(app, || anicraft_engine::doc::puppet_auto::prepare_modules(&doc));
+    }
+}
+
 pub(crate) fn tick(app: &mut App, ctx: &egui::Context) {
     PUMP_CONTEXT.with(|c| *c.borrow_mut() = Some(ctx.clone()));
     trace("python.tick.begin");
     start(app);
     trace("python.tick.after_start");
+    prepare_document(app);
     let show = HOST.with(|h| std::mem::take(&mut h.borrow_mut().open_console));
     if show {
         app.dock.show(crate::dock::Panel::PythonConsole);
@@ -1243,3 +1163,12 @@ pub(crate) fn menu_contents(app: &mut App, ui: &mut egui::Ui, title: &str) {
     draw_items(app, ui, &root);
 }
 
+
+pub(crate) fn prepare_frame_edit(app: &mut App, address: &Value, source: &str) -> Result<(), String> {
+    start(app);
+    let document = app.s.doc.puppet_session_id;
+    let owner = if let Some(symbol) = address["symbol"].as_u64() { format!("symbol_{symbol}") } else { format!("scene_{}", address["scene"].as_u64().unwrap_or_default()) };
+    let layer = address["layer"].as_u64().ok_or("Missing layer")?;
+    let frame = address["frame"].as_u64().ok_or("Missing frame")? as u32;
+    with_session(app, || anicraft_engine::doc::puppet_auto::replace_module(document, &owner, layer, frame, source))
+}

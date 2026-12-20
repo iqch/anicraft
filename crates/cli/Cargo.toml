@@ -15,7 +15,7 @@ path = "src/main.rs"
 path = "src/lib.rs"
 
 [features]
-python = ["anicraft-doc/puppet-python"]
+python = ["anicraft-doc/puppet-python", "dep:pyo3", "dep:scoped-tls-hkt"]
 
 [dependencies]
 anicraft-doc.workspace = true
@@ -27,6 +27,8 @@ anicraft-guide.workspace = true
 anicraft-fla.workspace = true
 serde_json.workspace = true
 sha2 = "0.10"
+pyo3 = { version = "=0.27.2", optional = true, features = ["auto-initialize"] }
+scoped-tls-hkt = { version = "=0.1.5", optional = true }
 thiserror.workspace = true
 clap.workspace = true
 

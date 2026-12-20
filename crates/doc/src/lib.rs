@@ -18,8 +18,15 @@ pub mod puppet;
 pub mod puppet_address;
 #[cfg(all(feature="puppet-python",not(target_arch="wasm32")))]
 pub mod puppet_auto;
-#[cfg(all(feature="puppet-python",not(target_arch="wasm32")))]
-pub mod puppet_trust;
+
+/// Release Python state for a session that is permanently replaced.
+pub fn release_python_document(document: u64) {
+    #[cfg(all(feature="puppet-python",not(target_arch="wasm32")))]
+    puppet_auto::release_document(document);
+    #[cfg(not(all(feature="puppet-python",not(target_arch="wasm32"))))]
+    let _ = document;
+}
+
 pub mod native_routing;
 pub mod native_pin;
 pub mod geometry_context;
@@ -1537,19 +1544,29 @@ pub struct Keyframe {
     /// On an armature layer: the joint angles this keyframe poses the armature with (ADR 0043).
     #[serde(default, skip_serializing_if = "Pose::is_empty")]
     pub pose: Pose,
+    /// Complete legacy skeleton authored for this keyframe. Missing data falls
+    /// back to the pre-R339 layer field while an old document is migrated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub armature: Option<Arc<Armature>>,
+    /// Complete modern layer rig authored for this keyframe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer_rig: Option<Arc<LayerRig>>,
 }
 
 impl PartialEq for Keyframe {
     fn eq(&self, o: &Keyframe) -> bool {
         // Every field is named, so a new one cannot be left out (as in `Shape::eq`).
-        let Keyframe { start, duration, elements, native_ids, tween, motion, hints, label, description, python_source, puppet_controls, puppet_selectable, sound, script, pose } = self;
-        *start == o.start && *duration == o.duration && native_ids == &o.native_ids && *tween == o.tween && *motion == o.motion && *hints == o.hints && *label == o.label && *description == o.description && *python_source == o.python_source && *puppet_controls == o.puppet_controls && *puppet_selectable == o.puppet_selectable && *sound == o.sound && *script == o.script && *pose == o.pose && arcs_eq(elements, &o.elements)
+        let Keyframe { start, duration, elements, native_ids, tween, motion, hints, label, description, python_source, puppet_controls, puppet_selectable, sound, script, pose, armature, layer_rig } = self;
+        *start == o.start && *duration == o.duration && native_ids == &o.native_ids && *tween == o.tween && *motion == o.motion && *hints == o.hints && *label == o.label && *description == o.description && *python_source == o.python_source && *puppet_controls == o.puppet_controls && *puppet_selectable == o.puppet_selectable && *sound == o.sound && *script == o.script && *pose == o.pose && armature == &o.armature && layer_rig == &o.layer_rig && arcs_eq(elements, &o.elements)
     }
 }
 
 impl Keyframe {
+    pub fn skeleton(&self) -> Option<&Armature> {
+        self.layer_rig.as_ref().map(|r|r.skeleton()).or(self.armature.as_deref())
+    }
     pub fn new(start: u32, duration: u32) -> Self {
-        Keyframe { start, duration: duration.max(1), elements: Vec::new(), native_ids: Vec::new(), tween: None, motion: None, hints: Vec::new(), label: String::new(), description: String::new(), python_source: String::new(), puppet_controls: Vec::new(), puppet_selectable: Vec::new(), sound: None, script: None, pose: Pose::default() }
+        Keyframe { start, duration: duration.max(1), elements: Vec::new(), native_ids: Vec::new(), tween: None, motion: None, hints: Vec::new(), label: String::new(), description: String::new(), python_source: String::new(), puppet_controls: Vec::new(), puppet_selectable: Vec::new(), sound: None, script: None, pose: Pose::default(), armature: None, layer_rig: None }
     }
     /// Mutable access to the elements whose ids satisfy `pick`, cloning only those.
     pub fn elements_mut_where(&mut self, mut pick: impl FnMut(ElementId) -> bool) -> Vec<&mut Element> {
@@ -1618,6 +1635,8 @@ pub struct Layer {
     /// Dedicated named-frame control layer of a Puppet-ready MovieClip.
     #[serde(default, skip_serializing_if = "is_false")]
     pub puppet_labels: bool,
+    #[serde(skip)]
+    pub discrete_phase: bool,
     #[serde(default)]
     pub kind: LayerKind,
     /// The folder this layer is in, or the mask layer it is masked by. A layer sits below its
@@ -1642,6 +1661,9 @@ pub struct Layer {
     /// Temporal exposure / motion blur for this layer, disabled unless explicitly enabled.
     #[serde(default, skip_serializing_if = "MotionBlur::is_default")]
     pub motion_blur: MotionBlur,
+    /// Rest-relative smoothing of modern native layer-rig deformation.
+    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    pub delta_mush: bool,
     /// Artist-assigned FX instances, bottom-to-top in execution order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fx_stack: Vec<LayerFx>,
@@ -1785,7 +1807,7 @@ pub const MAX_LAYER_HEIGHT: u8 = 3;
 impl PartialEq for Layer {
     fn eq(&self, o: &Layer) -> bool {
         // Every field is named, so a new one cannot be left out (as in `Shape::eq`).
-        let Layer { id, name, description, puppet_labels, pre_visibility, post_visibility, motion_blur, fx_stack, kind, parent, visible, editor_only, locked, outline, color, onion, height_rows, keyframes, depth, depth_keys, attached, volume, muted, armature, layer_rig, mask_mode, opacity, rig_parent, video } = self;
+        let Layer { id, name, description, puppet_labels, discrete_phase: _, pre_visibility, post_visibility, motion_blur, delta_mush, fx_stack, kind, parent, visible, editor_only, locked, outline, color, onion, height_rows, keyframes, depth, depth_keys, attached, volume, muted, armature, layer_rig, mask_mode, opacity, rig_parent, video } = self;
         *id == o.id
             && *name == o.name
             && *description == o.description
@@ -1793,6 +1815,7 @@ impl PartialEq for Layer {
             && *pre_visibility == o.pre_visibility
             && *post_visibility == o.post_visibility
             && *motion_blur == o.motion_blur
+            && *delta_mush == o.delta_mush
             && *fx_stack == o.fx_stack
             && *kind == o.kind
             && *parent == o.parent
@@ -1835,7 +1858,46 @@ impl Layer {
     /// Read-only evaluation: modern LayerRig has priority, legacy data is kept
     /// unchanged and evaluated with the original ADR-0043 mechanisms.
     pub fn bone_data(&self) -> Option<&Armature> {
-        self.layer_rig.as_ref().map(|r| r.skeleton()).or(self.armature.as_deref())
+        self.layer_rig.as_ref().map(|r| r.skeleton()).or(self.armature.as_deref()).or_else(|| self.keyframes.iter().find_map(|k| k.skeleton()))
+    }
+
+    /// The complete skeleton belonging to the keyframe shown at `frame`.
+    /// Layer fields are only a compatibility fallback for documents saved
+    /// before key-local rigs were introduced.
+    pub fn bone_data_at(&self, frame: u32) -> Option<&Armature> {
+        self.displayed_frame(frame)
+            .and_then(|shown| self.keyframe_at(shown))
+            .and_then(|key| key.layer_rig.as_ref().map(|rig| rig.skeleton()).or(key.armature.as_deref()))
+            .or_else(|| self.layer_rig.as_ref().map(|r|r.skeleton()).or(self.armature.as_deref()))
+    }
+
+    pub fn layer_rig_at(&self, frame: u32) -> Option<&LayerRig> {
+        self.displayed_frame(frame)
+            .and_then(|shown| self.keyframe_at(shown))
+            .and_then(|key| key.layer_rig.as_deref())
+            .or(self.layer_rig.as_deref())
+    }
+
+    pub fn is_layer_rig_at(&self, frame: u32) -> bool {
+        self.displayed_frame(frame)
+            .and_then(|shown| self.keyframe_at(shown))
+            .map_or_else(|| self.layer_rig.is_some(), |key| key.layer_rig.is_some() || (key.armature.is_none() && self.layer_rig.is_some()))
+    }
+
+    /// Replace only the selected keyframe's complete skeleton.
+    pub fn set_bone_data_at(&mut self, frame: u32, data: Armature) -> bool {
+        let Some(index) = self.displayed_frame(frame).and_then(|shown| self.keyframe_index_at(shown)) else { return false };
+        let modern = self.is_layer_rig_at(frame);
+        let Some(key) = self.keyframes.get_mut(index) else { return false };
+        let key = Arc::make_mut(key);
+        if modern {
+            key.layer_rig = Some(Arc::new(LayerRig(data)));
+            key.armature = None;
+        } else {
+            key.armature = Some(Arc::new(data));
+            key.layer_rig = None;
+        }
+        true
     }
 
     /// Update the chosen subsystem without accidentally converting legacy bones.
@@ -1844,7 +1906,7 @@ impl Layer {
         else { self.armature = Some(Arc::new(data)); }
     }
 
-    pub fn is_layer_rig(&self) -> bool { self.layer_rig.is_some() }
+    pub fn is_layer_rig(&self) -> bool { self.layer_rig.is_some() || self.keyframes.iter().any(|k|k.layer_rig.is_some()) }
 
     pub fn new(id: LayerId, name: impl Into<String>) -> Self {
         Layer {
@@ -1852,6 +1914,7 @@ impl Layer {
             name: name.into(),
             description: String::new(),
             puppet_labels: false,
+            discrete_phase: false,
             kind: LayerKind::Normal,
             parent: None,
             visible: true,
@@ -1859,6 +1922,7 @@ impl Layer {
             pre_visibility: OutsideFrameMode::Off,
             post_visibility: OutsideFrameMode::Off,
             motion_blur: MotionBlur::default(),
+            delta_mush: true,
             fx_stack: Vec::new(),
             locked: false,
             outline: false,
@@ -1998,15 +2062,25 @@ impl Timeline {
     /// Instance evaluation must not inherit the source's authoring T-pose.
     /// Share all unaffected layers and keys; never modify the definition.
     pub(crate) fn posed_instance(&self) -> std::borrow::Cow<'_, Self> {
-        if !self.layers.iter().any(|l| l.bone_data().is_some_and(|a| a.t_pose)) {
+        if !self.layers.iter().any(|layer| layer.bone_data().is_some_and(|arm| arm.t_pose) || layer.keyframes.iter().any(|key| key.layer_rig.as_ref().is_some_and(|rig| rig.0.t_pose) || key.armature.as_ref().is_some_and(|arm| arm.t_pose))) {
             return std::borrow::Cow::Borrowed(self);
         }
         let mut timeline = self.clone();
         for layer in &mut timeline.layers {
-            if let Some(arm) = layer.bone_data().filter(|a| a.t_pose) {
+            if let Some(arm) = layer.layer_rig.as_ref().map(|r|r.skeleton()).or(layer.armature.as_deref()).filter(|arm| arm.t_pose) {
                 let mut arm = arm.clone();
                 arm.t_pose = false;
                 Arc::make_mut(layer).set_bone_data(arm);
+            }
+            if !layer.keyframes.iter().any(|k|k.skeleton().is_some_and(|a|a.t_pose)) {continue;}
+            for key in &mut Arc::make_mut(layer).keyframes {
+                let key = Arc::make_mut(key);
+                if let Some(rig) = &mut key.layer_rig {
+                    if rig.0.t_pose { Arc::make_mut(rig).0.t_pose=false; }
+                }
+                if let Some(arm) = &mut key.armature {
+                    if arm.t_pose { Arc::make_mut(arm).t_pose=false; }
+                }
             }
         }
         std::borrow::Cow::Owned(timeline)
@@ -2015,13 +2089,13 @@ impl Timeline {
     /// A bound joint effector is an editor controller even after it moves
     /// out of the dedicated Effectors layer.
     pub fn is_joint_effector(&self, id: ElementId) -> bool {
-        self.layers.iter().any(|layer| layer.bone_data().is_some_and(|arm| arm.joint_effectors.iter().any(|e| e.clip == id)))
+        self.layers.iter().any(|layer| layer.keyframes.iter().filter_map(|k|layer.bone_data_at(k.start)).any(|arm| arm.joint_effectors.iter().any(|e| e.clip == id)))
     }
 
     /// A service locator is not rendered or played even on a regular art layer.
     /// Ordinary visible clips used as IK targets retain their previous behavior.
     pub fn is_editor_effector(&self, id: ElementId) -> bool {
-        self.layers.iter().any(|layer| layer.bone_data().is_some_and(|arm| arm.joint_effectors.iter().any(|e| e.clip == id && e.editor_only)))
+        self.layers.iter().any(|layer| layer.keyframes.iter().filter_map(|k|layer.bone_data_at(k.start)).any(|arm| arm.joint_effectors.iter().any(|e| e.clip == id && e.editor_only)))
     }
 
     /// Number of frames (at least 1).
@@ -2075,7 +2149,7 @@ impl Timeline {
     }
 
     pub fn bone_sublayer(&self, host: LayerId) -> Option<&Layer> {
-        self.layers.iter().find(|l| l.kind == LayerKind::Armature && l.parent == Some(host) && l.layer_rig.is_some()).map(|l| &**l)
+        self.layers.iter().find(|l| l.kind == LayerKind::Armature && l.parent == Some(host) && l.is_layer_rig()).map(|l| &**l)
     }
 
     /// The parent a layer of `kind` gets when placed at `index`, from the layer directly above:
@@ -2158,6 +2232,10 @@ impl Timeline {
     /// its unbroken run; a masked layer is a normal layer directly under its mask or another
     /// layer masked by it; nesting stops at [`MAX_LAYER_DEPTH`]. Touches only layers that change.
     pub fn repair_masks(&mut self) {
+        let discrete = self.layers.iter().any(|l|l.puppet_labels);
+        for l in &mut self.layers {
+            if l.discrete_phase != discrete { Arc::make_mut(l).discrete_phase = discrete; }
+        }
         // The camera layer sits on top, outside any folder (ADR 0027).
         self.repair_camera();
         // Parent-layer links that can't hold are dropped (ADR 0113).
@@ -2200,7 +2278,7 @@ impl Timeline {
                 && self.depth_of_parent(p) + 1 < MAX_LAYER_DEPTH,
             // A layer skeleton is a real child row, not an independent drawing layer.
             // It must immediately follow its host in the timeline stack.
-            Some(LayerKind::Normal) => l.kind == LayerKind::Armature && l.layer_rig.is_some() && above.is_some_and(|a| a.id == p) && self.depth_of_parent(p) + 1 < MAX_LAYER_DEPTH,
+            Some(LayerKind::Normal) => l.kind == LayerKind::Armature && l.is_layer_rig() && above.is_some_and(|a| a.id == p) && self.depth_of_parent(p) + 1 < MAX_LAYER_DEPTH,
             _ => false,
         }
     }
@@ -2404,6 +2482,8 @@ impl SceneInheritedSwitch {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Scene {
     pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub presets_dir: String,
     /// Scene-level text notes, independent from every layer.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
@@ -2435,14 +2515,14 @@ fn is_zero_u32(value: &u32) -> bool { *value == 0 }
 impl PartialEq for Scene {
     fn eq(&self, other: &Self) -> bool {
         self.name == other.name && self.description == other.description
-            && self.duration_frames == other.duration_frames && self.timeline == other.timeline
+            && self.presets_dir == other.presets_dir && self.duration_frames == other.duration_frames && self.timeline == other.timeline
             && self.extension == other.extension && self.guides == other.guides
     }
 }
 
 impl Scene {
     pub fn new(name: impl Into<String>) -> Scene {
-        Scene { name: name.into(), description: String::new(), duration_frames: 0, timeline: Timeline::default(), extension: None, resolved_timeline: None, inherited_source: None, guides: Vec::new() }
+        Scene { name: name.into(), description: String::new(), presets_dir: String::new(), duration_frames: 0, timeline: Timeline::default(), extension: None, resolved_timeline: None, inherited_source: None, guides: Vec::new() }
     }
 
     /// Duration of the scene for every output: stage, player, and all export formats.
@@ -2478,6 +2558,9 @@ pub const MAX_SCENES: usize = 1_000;
 pub struct Document {
     #[serde(skip)]
     pub puppet_session_id: u64,
+    /// Synthetic Stage symbol only; never persisted.
+    #[serde(skip)]
+    pub authoring_preview_symbol: Option<SymbolId>,
     pub stage: Stage,
     pub scenes: Vec<Arc<Scene>>,
     pub library: Vec<Arc<Symbol>>,
@@ -2604,9 +2687,9 @@ impl From<DocumentFile> for Document {
     fn from(f: DocumentFile) -> Document {
         let mut scenes = f.scenes;
         if let Some(tl) = f.timeline {
-            scenes.insert(0, Arc::new(Scene { name: "Scene 1".into(), description: String::new(), duration_frames: 0, timeline: tl, extension: None, resolved_timeline: None, inherited_source: None, guides: Vec::new() }));
+            scenes.insert(0, Arc::new(Scene { name: "Scene 1".into(), description: String::new(), presets_dir: String::new(), duration_frames: 0, timeline: tl, extension: None, resolved_timeline: None, inherited_source: None, guides: Vec::new() }));
         }
-        Document { puppet_session_id: new_puppet_session_id(), stage: f.stage, scenes, library: f.library, native_objects: f.native_objects, native_routing: f.native_routing, resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), resolved_scene_sources: Vec::new(), resolved_native_objects: Vec::new(), references: f.references, sequence: f.sequence, bitmaps: f.bitmaps, sounds: f.sounds, library_tree: f.library_tree, document_class: f.document_class, user_metadata: f.user_metadata, publish: f.publish, aids: f.aids, swatches: f.swatches, eases: f.eases, data: f.data, next_id: f.next_id }
+        Document { puppet_session_id: new_puppet_session_id(), authoring_preview_symbol: None, stage: f.stage, scenes, library: f.library, native_objects: f.native_objects, native_routing: f.native_routing, resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), resolved_scene_sources: Vec::new(), resolved_native_objects: Vec::new(), references: f.references, sequence: f.sequence, bitmaps: f.bitmaps, sounds: f.sounds, library_tree: f.library_tree, document_class: f.document_class, user_metadata: f.user_metadata, publish: f.publish, aids: f.aids, swatches: f.swatches, eases: f.eases, data: f.data, next_id: f.next_id }
     }
 }
 
@@ -2640,7 +2723,7 @@ static NO_TIMELINE: Timeline = Timeline { layers: Vec::new() };
 impl PartialEq for Document {
     fn eq(&self, o: &Document) -> bool {
         // Every field is named, so a new one cannot be left out (as in `Shape::eq`).
-        let Document { puppet_session_id: _, stage, scenes, library, native_objects, native_routing, resolved_symbols: _, resolved_bitmaps: _, resolved_scene_sources: _, resolved_native_objects: _, references, sequence, user_metadata, bitmaps, sounds, library_tree, document_class, publish, swatches, aids, eases, data, next_id } = self;
+        let Document { puppet_session_id: _, authoring_preview_symbol: _, stage, scenes, library, native_objects, native_routing, resolved_symbols: _, resolved_bitmaps: _, resolved_scene_sources: _, resolved_native_objects: _, references, sequence, user_metadata, bitmaps, sounds, library_tree, document_class, publish, swatches, aids, eases, data, next_id } = self;
         *stage == o.stage && arc_eq(native_objects, &o.native_objects) && *native_routing == o.native_routing && *references == o.references && *sequence == o.sequence && *user_metadata == o.user_metadata && *next_id == o.next_id && *document_class == o.document_class && arcs_eq(scenes, &o.scenes) && arcs_eq(library, &o.library) && arcs_eq(bitmaps, &o.bitmaps) && arcs_eq(sounds, &o.sounds) && arc_eq(library_tree, &o.library_tree) && arc_eq(publish, &o.publish) && arc_eq(aids, &o.aids) && arc_eq(swatches, &o.swatches) && arc_eq(eases, &o.eases) && arc_eq(data, &o.data)
     }
 }
@@ -2652,7 +2735,7 @@ fn new_puppet_session_id() -> u64 {
 
 impl Default for Document {
     fn default() -> Self {
-        let mut d = Document { puppet_session_id: new_puppet_session_id(), stage: Stage::default(), scenes: vec![Arc::new(Scene::new("Scene 1"))], library: Vec::new(), native_objects: Arc::default(), native_routing: NativeRouting::default(), resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), resolved_scene_sources: Vec::new(), resolved_native_objects: Vec::new(), references: References::default(), sequence: Sequence::default(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Arc::default(), document_class: String::new(), user_metadata: serde_json::Value::Null, publish: Arc::default(), aids: Arc::default(), swatches: default_swatches(), eases: Arc::default(), data: Arc::default(), next_id: 1 };
+        let mut d = Document { puppet_session_id: new_puppet_session_id(), authoring_preview_symbol: None, stage: Stage::default(), scenes: vec![Arc::new(Scene::new("Scene 1"))], library: Vec::new(), native_objects: Arc::default(), native_routing: NativeRouting::default(), resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), resolved_scene_sources: Vec::new(), resolved_native_objects: Vec::new(), references: References::default(), sequence: Sequence::default(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Arc::default(), document_class: String::new(), user_metadata: serde_json::Value::Null, publish: Arc::default(), aids: Arc::default(), swatches: default_swatches(), eases: Arc::default(), data: Arc::default(), next_id: 1 };
         let id = LayerId(d.alloc_id());
         d.timeline_mut(0).layers.push(Arc::new(Layer::new(id, "Layer 1")));
         d
@@ -2808,7 +2891,7 @@ impl Document {
     /// armature, or several shapes with bones. Such a document is written as format version 4,
     /// which earlier builds refuse by its number; every other document is written as before.
     pub fn has_mixed_armatures(&self) -> bool {
-        self.timelines().flat_map(|tl| &tl.layers).any(|l| l.kind == LayerKind::Armature && l.armature.as_ref().is_some_and(|a| a.is_mixed()))
+        self.timelines().flat_map(|tl| &tl.layers).any(|l| l.kind == LayerKind::Armature && l.keyframes.iter().any(|k|l.bone_data_at(k.start).is_some_and(|a|a.is_mixed())))
     }
     /// An instance name belongs to the stable ElementId, never to a keyframe.
     /// Update all authored copies without changing their individual transforms or poses.
@@ -2869,7 +2952,7 @@ impl Document {
         let mut max_id = 0u64;
         let scan = |l: &Layer, max_id: &mut u64| {
             *max_id = (*max_id).max(l.id.0).max(l.video.as_ref().map_or(0, |v| v.id.0));
-            for b in l.armature.iter().flat_map(|a| &a.bones).chain(l.layer_rig.iter().flat_map(|r| &r.0.bones)) {
+            for b in l.armature.iter().flat_map(|a| &a.bones).chain(l.layer_rig.iter().flat_map(|r| &r.0.bones )).chain(l.keyframes.iter().filter_map(|k|k.skeleton()).flat_map(|a|&a.bones)) {
                 // A shape armature's joint nodes take ids from the same counter (ADR 0071).
                 *max_id = (*max_id).max(b.id.0).max(b.child.0).max(b.parent.0);
             }
@@ -3171,10 +3254,15 @@ fn sanitize_armature(layer: &mut Arc<Layer>) {
     let is_armature = layer.kind == LayerKind::Armature;
     // (A pose on another layer's keyframe, pasted from an armature, is kept and plays no part.)
     if !is_armature {
-        if layer.armature.is_some() || layer.layer_rig.is_some() {
+        if layer.armature.is_some() || layer.layer_rig.is_some() || layer.keyframes.iter().any(|key| key.armature.is_some() || key.layer_rig.is_some()) {
             let changed = Arc::make_mut(layer);
             changed.armature = None;
             changed.layer_rig = None;
+            for key in &mut changed.keyframes {
+                let key = Arc::make_mut(key);
+                key.armature = None;
+                key.layer_rig = None;
+            }
         }
         return;
     }
@@ -3196,6 +3284,37 @@ fn sanitize_armature(layer: &mut Arc<Layer>) {
         let mut fixed = (**a).clone();
         if fixed.sanitize() {
             Arc::make_mut(layer).armature = Some(Arc::new(fixed));
+        }
+    }
+    // Upgrade old layer-wide data into an independent snapshot on every key.
+    // The compatibility fields remain readable by old code, but R339 readers
+    // and editors always prefer the key-local copy.
+    let legacy_armature = layer.armature.clone();
+    let legacy_rig = layer.layer_rig.clone();
+    if layer.keyframes.iter().any(|key| key.armature.is_none() && key.layer_rig.is_none()) {
+        for key in &mut Arc::make_mut(layer).keyframes {
+            let key = Arc::make_mut(key);
+            if key.armature.is_none() && key.layer_rig.is_none() {
+                key.armature = legacy_armature.clone();
+                key.layer_rig = legacy_rig.clone();
+            }
+        }
+    }
+    if !layer.keyframes.is_empty() {
+        let l = Arc::make_mut(layer);
+        l.armature = None;
+        l.layer_rig = None;
+    }
+    for key in &mut Arc::make_mut(layer).keyframes {
+        let key = Arc::make_mut(key);
+        if let Some(rig) = &key.layer_rig {
+            let mut fixed = (**rig).clone();
+            fixed.0.sanitize();
+            if *rig.as_ref() != fixed { key.layer_rig = Some(Arc::new(fixed)); }
+        }
+        if let Some(arm) = &key.armature {
+            let mut fixed = (**arm).clone();
+            if fixed.sanitize() { key.armature = Some(Arc::new(fixed)); }
         }
     }
     let bad = |k: &Keyframe| {

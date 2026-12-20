@@ -406,10 +406,13 @@ fn move_object(s: &mut Session, p: &Value) -> Result<Value> {
         if target_empty { dest.pre_visibility = pre; dest.post_visibility = post; }
         if service_source && let Some(id) = element {
             for l in &mut tl.layers {
-                if let Some(arm) = l.bone_data().filter(|arm|arm.joint_effectors.iter().any(|e|e.clip==id && !e.editor_only)) {
+                let starts: Vec<_> = l.keyframes.iter().map(|k|k.start).collect();
+                for start in starts {
+                if let Some(arm) = l.bone_data_at(start).filter(|arm|arm.joint_effectors.iter().any(|e|e.clip==id && !e.editor_only)) {
                     let mut arm = arm.clone();
                     for effector in arm.joint_effectors.iter_mut().filter(|e|e.clip==id) { effector.editor_only = true; }
-                    Arc::make_mut(l).set_bone_data(arm);
+                    Arc::make_mut(l).set_bone_data_at(start,arm);
+                }
                 }
             }
         }

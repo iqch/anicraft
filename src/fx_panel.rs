@@ -21,6 +21,7 @@ pub struct FxDiagnostics {
     last_stage_signature: Option<String>,
     errors: usize,
     capture_paused: bool,
+    copy_status: String,
 }
 
 impl FxDiagnostics {
@@ -255,20 +256,19 @@ fn parameter(ui: &mut egui::Ui, entry: &mut LayerFx, descriptor: &Parameter, bit
 }
 
 pub fn show_diagnostics(app: &mut App, ctx: &egui::Context) {
+    if !app.fx_panel.diagnostics.open { return; }
+    let mut reset_renderer = false;
+    let renderer_status = app.stage_cache.service.as_ref().map(|s| s.diagnostics()).unwrap_or_else(|| "Stage renderer not started".into());
     let log = &mut app.fx_panel.diagnostics;
-    if !log.open { return; }
     let mut open = log.open;
-    let title = tr!("ComposeCraft FX Diagnostics");
-    let title = match crate::app::displayed_revision() {
-        Some(revision) => format!("{title} [{revision}]"),
-        None => title.to_string(),
-    };
-    crate::windows::new(ctx, title)
+    crate::windows::new(ctx, tr!("Render Diagnostics").to_string())
         .id(egui::Id::unique("anicraft_composecraft_fx_diagnostics"))
         .open(&mut open)
         .resizable(true)
         .default_size([790.0, 410.0])
         .show(ctx, |ui| {
+            let mut copy = None;
+            let mut copy_all = false;
             ui.horizontal(|ui| {
                 if let Some(revision) = crate::app::displayed_revision() {
                     ui.label(tr!("Revision: {revision}", revision = revision));
@@ -277,19 +277,64 @@ pub fn show_diagnostics(app: &mut App, ctx: &egui::Context) {
                 ui.label(tr!("{count} entries / {errors} errors", count = log.entries.len(), errors = log.errors));
                 let mut capture = !log.capture_paused;
                 if ui.checkbox(&mut capture, tr!("Capture Stage")).changed() { log.capture_paused = !capture; }
-                if ui.small_button(tr!("Copy all")).clicked() { ui.ctx().copy_text(log.report()); }
+                if ui.small_button(tr!("Copy all")).clicked() { copy_all = true; }
                 if ui.small_button(tr!("Clear")).clicked() { log.clear(); }
             });
+            ui.horizontal(|ui| {
+                if ui.small_button("Reset Renderer").clicked() { reset_renderer = true; }
+                if ui.small_button("Copy renderer status").clicked() { copy = Some(renderer_status.clone()); }
+            });
+            if !log.copy_status.is_empty() { ui.label(&log.copy_status); }
+            ui.add(egui::Label::new(text(Type::Path, renderer_status.as_str())).wrap());
             ui.label(text(Type::Path, compositor_pool_status()));
             ctx.request_repaint_after(std::time::Duration::from_millis(250));
             ui.separator();
+            let id = ui.make_persistent_id("render_diagnostics_text");
+            let active = ui.memory(|m| m.has_focus(id)) ||
+                (ui.ctx().viewport_id() != egui::ViewportId::ROOT && ui.input(|i| i.focused));
+            crate::text_clipboard::prepare_text_keys(ui, id, true);
+            let shortcut = active && ui.input_mut(|i| {
+                let is_copy = |e: &egui::Event| match e {
+                    egui::Event::Copy => true,
+                    egui::Event::Key { key, physical_key, modifiers, pressed: true, .. } =>
+                        (modifiers.command || modifiers.ctrl) && !modifiers.alt &&
+                        physical_key.unwrap_or(*key) == egui::Key::C,
+                    _ => false,
+                };
+                let pressed = i.raw.events.iter().chain(i.events.iter()).any(is_copy);
+                i.events.retain(|e| !is_copy(e));
+                pressed
+            });
+            let body = log.entries.iter().map(String::as_str).collect::<Vec<_>>().join("\n");
             egui::ScrollArea::vertical().id_salt("composecraft_fx_diagnostics_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                for entry in &log.entries {
-                    ui.add(egui::Label::new(text(Type::Path, entry.as_str())).wrap());
+                let mut view = body.as_str();
+                let output = egui::TextEdit::multiline(&mut view).id(id).font(egui::TextStyle::Monospace)
+                    .desired_width(f32::INFINITY).show(ui);
+                if shortcut && let Some(range) = output.cursor_range {
+                    let a = range.primary.index.0;
+                    let b = range.secondary.index.0;
+                    if a != b { copy = Some(body.chars().skip(a.min(b)).take(a.abs_diff(b)).collect()); }
                 }
             });
+            if copy_all || (shortcut && copy.is_none()) {
+                copy = Some(format!("{renderer_status}\n{}", log.report()));
+            }
+            if let Some(value) = copy {
+                ui.ctx().copy_text(value.clone());
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    log.copy_status = match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(value)) {
+                        Ok(()) => "Copied".into(),
+                        Err(error) => format!("Clipboard error: {error}"),
+                    };
+                }
+            }
         });
     log.open = open;
+    if reset_renderer {
+        app.stage_cache.reset_renderer();
+        ctx.request_repaint();
+    }
 }
 
 pub fn poll(app: &mut App, ctx: &egui::Context) {
@@ -413,7 +458,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 if let crate::gpu_stage::State::Failed(reason) | crate::gpu_stage::State::Stopped { why: reason, .. } = &gpu_state { ui.small(reason); }
             }
             ui.horizontal(|ui| {
-                if ui.small_button(tr!("ComposeCraft Diagnostics")).clicked() { panel.diagnostics.open = true; }
+                if ui.small_button(tr!("Render Diagnostics")).clicked() { panel.diagnostics.open = true; }
                 let errors = panel.diagnostics.errors;
                 if errors > 0 { ui.label(tr!("{errors} FX render/session errors", errors = errors)); }
             });

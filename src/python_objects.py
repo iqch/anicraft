@@ -386,7 +386,7 @@ class Object(_Properties):
 		identity = context['identity']
 		if getattr(self, '_puppet_identity', None) != identity:
 			raise ReferenceError('Reacquire the single selected Puppet clip from anicraft.ui.selection')
-		return Puppet(context)
+		return selected_puppet()
 
 	@property
 	def keyframe(self):
@@ -832,313 +832,23 @@ m.fx_catalog = fx_catalog
 m.effects_api_version = "1.0"
 
 
-# Frame modules are lazy: only explicitly approved interactive callbacks load them.
+# Shared object types and instance registry used by the renderer and console.
 from _anicraft import _puppet_context, _puppet_set_values
 import builtins as _puppet_builtins
-from collections import OrderedDict as _PuppetCache
-
-_puppet_modules = _PuppetCache()
-_puppet_module_serial = 0
-
-
-class Puppet:
-	"""A live handle to the selected instance and its current phase, not the Library definition."""
-	def __init__(self, context):
-		self._identity = _copy.deepcopy(context['identity'])
-		self.module = None
-		return
-
-	def _current(self):
-		context = _json.loads(_puppet_context())
-		if context['identity'] != self._identity:
-			raise ReferenceError('Puppet is no longer the selected instance and phase')
-		return context
-
-	@property
-	def id(self):
-		return self._identity['id']
-
-	@property
-	def symbol_id(self):
-		return self._identity['symbol']
-
-	@property
-	def document(self):
-		return Document(self._identity['document'])
-
-	@property
-	def name(self):
-		return self._current()['name']
-
-	@property
-	def phase(self):
-		return self._identity['phase']
-
-	@property
-	def phase_frame(self):
-		return self._identity['phase_frame']
-
-	@property
-	def frame(self):
-		return self._current()['host_frame']
-
-	@property
-	def controls(self):
-		return self._current()['controls']
-
-	@property
-	def channels(self):
-		return PuppetChannels(self)
-
-	@property
-	def clips(self):
-		return PuppetClips(self)
-
-	def get_value(self, control):
-		for row in self.controls:
-			if row['control'] == control:
-				return _puppet_decode(row, row['value'])
-		raise KeyError(control)
-
-	def set_values(self, values):
-		rows = self.controls
-		encoded = [dict(item, value=_puppet_encode(next((r for r in rows if r['control'] == item['control']), {}), item['value'])) for item in values]
-		_puppet_set_values(_json.dumps(self._identity), _json.dumps(encoded, allow_nan=False))
-		return
-
-	def set_value(self, control, value):
-		self.set_values([{'control':control, 'value':value}])
-		return
-
-
-class PuppetClip:
-	def __init__(self, puppet, row):
-		self._puppet = puppet
-		self._control = row['control']
-		return
-
-	def _current(self):
-		for row in self._puppet._current()['clips']:
-			if row['control'] == self._control:
-				return row
-		raise ReferenceError('Child MovieClip unavailable')
-
-	@property
-	def name(self):
-		return self._current()['name']
-
-	@property
-	def frame(self):
-		return self._current()['frame']
-
-	@frame.setter
-	def frame(self, value):
-		if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 <= value < self._current()['frames']:
-			raise ValueError('Child frame out of range')
-		self._puppet.set_value(self._control, int(value))
-		return
-
-	@property
-	def phase(self):
-		row = self._current()
-		return next((p['name'] for p in row['phases'] if p['frame'] == row['frame']), None)
-
-	@phase.setter
-	def phase(self, name):
-		matches = [p['frame'] for p in self._current()['phases'] if p['name'] == name]
-		if len(matches) != 1:
-			raise KeyError(name)
-		self.frame = matches[0]
-		return
-
-
-class PuppetClips(tuple):
-	def __new__(cls, puppet):
-		return super().__new__(cls, (PuppetClip(puppet, row) for row in puppet._current()['clips']))
-
-	def __getitem__(self, key):
-		if isinstance(key, str):
-			matches = [clip for clip in self if clip.name == key]
-			if len(matches) != 1:
-				raise KeyError(key)
-			return matches[0]
-		return super().__getitem__(key)
-
-
-def _puppet_decode(row, value):
-	if row.get('channel_type') == 'enum':
-		return dict(row.get('choices', ())).get(value)
-	if row.get('channel_type') == 'bool':
-		return bool(value)
-	return value
-
-
-def _puppet_encode(row, value):
-	if value is None:
-		return None
-	if row.get('channel_type') == 'enum':
-		for code, text in row.get('choices', ()):
-			if isinstance(value, str) and value == text:
-				return code
-		raise ValueError('Unknown enum value')
-	if row.get('channel_type') == 'bool':
-		if not isinstance(value, bool):
-			raise TypeError('Expected bool')
-		return int(value)
-	return value
-
-
-class PuppetChannel:
-	def __init__(self, puppet, row):
-		self._puppet = puppet
-		self._control = _copy.deepcopy(row['control'])
-		return
-
-	def _row(self):
-		for row in self._puppet.controls:
-			if row['control'] == self._control:
-				return row
-		raise ReferenceError('Puppet channel is no longer exposed')
-
-	@property
-	def id(self):
-		return _json.dumps(self._control, sort_keys=True, separators=(',', ':'))
-
-	@property
-	def address(self):
-		return self._row()['address']
-
-	@property
-	def name(self):
-		return self._row()['property']
-
-	@property
-	def target(self):
-		return self._row()['name']
-
-	@property
-	def type(self):
-		return self._row().get('channel_type', 'number')
-
-	@property
-	def default(self):
-		return _puppet_decode(self._row(), self._row()['default'])
-
-	@property
-	def choices(self):
-		return dict(self._row().get('choices', ()))
-
-	@property
-	def values(self):
-		return tuple(text for _, text in self._row().get('choices', ())) if self.type == 'enum' else ()
-
-	@property
-	def animated(self):
-		return self._row()['animated']
-
-	@property
-	def value(self):
-		return _puppet_decode(self._row(), self._row()['value'])
-
-	@value.setter
-	def value(self, value):
-		self._puppet.set_value(self._control, value)
-		return
-
-
-class PuppetColorChannel:
-	def __init__(self, components):
-		self._components = tuple(components)
-		return
-
-	@property
-	def address(self):
-		return self._components[0].address.rsplit('.', 1)[0]
-
-	@property
-	def type(self):
-		return 'color'
-
-	@property
-	def default(self):
-		return tuple(c.default for c in self._components)
-
-	@property
-	def value(self):
-		return tuple(c.value for c in self._components)
-
-	@value.setter
-	def value(self, value):
-		values = [None] * 4 if value is None else list(value)
-		if len(values) != 4:
-			raise ValueError('Expected RGBA')
-		self._components[0]._puppet.set_values([{'control': c._control, 'value': v} for c, v in zip(self._components, values)])
-		return
-
-
-class PuppetChannels(tuple):
-	def __new__(cls, puppet):
-		return super().__new__(cls, (PuppetChannel(puppet, row) for row in puppet.controls))
-
-	def __getitem__(self, key):
-		if not isinstance(key, str):
-			return super().__getitem__(key)
-		try:
-			control = _json.loads(key) if key.lstrip().startswith('{') else None
-		except ValueError:
-			control = None
-		matches = [c for c in self if control == c._control or key in (c.id, c.address, c._row().get("legacy_address"), c.name, c.target + ' / ' + c.name)]
-		if not matches and key.startswith("#"):
-			components = [c for c in self if c.type == "color_component" and c.address.rsplit(".", 1)[0] == key]
-			if len(components) == 4:
-				return PuppetColorChannel(components)
-		if len(matches) != 1:
-			raise KeyError(key if not matches else 'Ambiguous Puppet channel: ' + key)
-		return matches[0]
-
-
-def _discard_puppet_module(module):
-	if _sys.modules.get(module.__name__) is module:
-		_sys.modules.pop(module.__name__, None)
-	return
+# The native host initializes the runtime before executing this bootstrap.
+from _anicraft_runtime import Puppet, PuppetClip, PuppetClips, PuppetChannel, PuppetChannels, PuppetColorChannel, PuppetParameter, instance as _runtime_instance, phase_module
 
 
 def _puppet_callback(name, approved_source):
-	global _puppet_module_serial
 	if not isinstance(name, str) or not name.isidentifier():
 		raise ValueError('Puppet callback requires a function name')
 	context = _json.loads(_puppet_context())
 	source = context['source']
 	if source != approved_source:
-		raise RuntimeError('Frame module source changed; approve the new code first')
-	key = _json.dumps(context['identity'], sort_keys=True)
-	cached = _puppet_modules.get(key)
-	if cached is not None and cached[0] != source:
-		_discard_puppet_module(cached[2])
-		del _puppet_modules[key]
-		cached = None
-	if cached is None:
-		_puppet_module_serial += 1
-		module_name = f'_anicraft_puppet_frame_{_puppet_module_serial}'
-		module = _types.ModuleType(module_name)
-		module.__file__ = f'<Puppet {context["identity"]["symbol"]} phase {context["identity"]["phase"]}>'
-		puppet = Puppet(context)
-		puppet.module = module
-		module.puppet = puppet
-		module.anicraft = m
-		_sys.modules[module_name] = module
-		try:
-			exec(compile(source, module.__file__, 'exec'), module.__dict__)
-		except BaseException:
-			_discard_puppet_module(module)
-			raise
-		_puppet_modules[key] = (source, puppet, module)
-		while len(_puppet_modules) > 64:
-			_, (_, _, expired) = _puppet_modules.popitem(last=False)
-			_discard_puppet_module(expired)
-	else:
-		_, puppet, module = cached
-		_puppet_modules.move_to_end(key)
+		raise RuntimeError('Frame module source changed')
+	puppet = _runtime_instance(context)
+	module = phase_module(context['document'], 'symbol_' + str(context['symbol_id']), context['label_layer'], context.get('module_frame', context['phase_frame']), source)
+
 	# A module initializer may have changed the active document/selection/phase.
 	if puppet._current()['source'] != approved_source:
 		raise RuntimeError('Puppet phase module changed during initialization')
@@ -1157,37 +867,6 @@ def _call_puppet(name, approved_source):
 	puppet, callback = _puppet_callback(name, approved_source)
 	callback(puppet)
 	return
-
-
-class PuppetParameter:
-	"""A live property descriptor. Components use the native Puppet control units."""
-	def __init__(self, puppet, descriptor):
-		self._puppet = puppet
-		self._descriptor = _copy.deepcopy(descriptor)
-		return
-
-	@property
-	def name(self):
-		return self._descriptor['name']
-
-	@property
-	def address(self):
-		return self._descriptor['address']
-
-	@property
-	def type(self):
-		return self._descriptor['type']
-
-	@property
-	def controls(self):
-		return _copy.deepcopy(self._descriptor['controls'])
-
-	@property
-	def value(self):
-		if not self.controls:
-			return _copy.deepcopy(self._descriptor.get("value"))
-		values = [self._puppet.get_value(control) for control in self.controls]
-		return values[0] if len(values) == 1 else values
 
 
 def _validate_puppet_change(source, expected_json, events_json):
@@ -1225,6 +904,14 @@ m._validate_puppet_change = _validate_puppet_change
 Puppet.__module__ = 'anicraft'
 m.Puppet = Puppet
 m._call_puppet = _call_puppet
+
+def selected_puppet():
+	context = _json.loads(_puppet_context())
+	phase_module(context['document'], 'symbol_' + str(context['symbol_id']), context['label_layer'], context.get('module_frame', context['phase_frame']), context['source'])
+	return _runtime_instance(context)
+
+
+m.selected_puppet = selected_puppet
 
 for _type in (PuppetChannel, PuppetChannels, PuppetClip, PuppetClips):
 	_type.__module__ = "anicraft"

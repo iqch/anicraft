@@ -14,6 +14,10 @@ pub fn specs() -> Vec<CommandSpec> {
         CommandSpec { id:"puppet.expose", label:"Expose Puppet Property", menu:"", shortcut:None, params:"{control:Control, enabled:bool} on the current named phase", mutates:true, run:expose },
         CommandSpec { id:"puppet.set_selectable", label:"Puppet Child Selectability", menu:"", shortcut:None, params:"{target:Target,enabled:bool} on current named phase", mutates:true, run:set_selectable },
         CommandSpec { id:"puppet.expose_many", label:"Expose Puppet Properties", menu:"", shortcut:None, params:"{controls:[Control],enabled:bool}", mutates:true, run:expose_many },
+        CommandSpec { id:"file.list_puppet_presets", label:"List Puppet Presets", menu:"", shortcut:None, params:"{directory:string}", mutates:false, run:list_presets },
+        CommandSpec { id:"file.read_puppet_preset", label:"Read Puppet Preset", menu:"", shortcut:None, params:"{directory:string,preset:string}", mutates:false, run:read_preset },
+        CommandSpec { id:"file.save_puppet_preset", label:"Save Puppet Preset", menu:"", shortcut:None, params:"{directory:string,preset:string,overwrite?:bool}", mutates:false, run:save_preset },
+        CommandSpec { id:"element.reset_puppet_channels", label:"Reset Channels", menu:"", shortcut:None, params:"{} reset the selected Puppet phase, keying only at existing keys", mutates:true, run:reset_channels },
         CommandSpec { id:"element.set_puppet_values", label:"Set Puppet Values", menu:"", shortcut:None, params:"{values:[{control,value:number|null}]}", mutates:true, run:set_values },
         CommandSpec { id:"element.remove_puppet_key", label:"Remove Puppet Property Key", menu:"", shortcut:None, params:"{controls:[Control]} at current motion key", mutates:true, run:remove_keys },
         CommandSpec { id:"element.set_puppet_ease", label:"Puppet Property Ease", menu:"", shortcut:None, params:"{controls:[Control],easing}", mutates:true, run:set_ease },
@@ -38,6 +42,7 @@ fn set_label_layer(s:&mut Session,p:&Value)->Result<Value> {
     for layer in &mut tl.layers {
         let on=layer.id==id;
         if layer.puppet_labels!=on { Arc::make_mut(layer).puppet_labels=on; }
+        Arc::make_mut(layer).discrete_phase=true;
     }
     Ok(json!({"layer":id.0}))
 }
@@ -82,6 +87,152 @@ fn set_selectable(s:&mut Session,p:&Value)->Result<Value>{
     if enabled{if key.puppet_selectable.len()>=puppet::MAX_CONTROLS{return Err(state("Too many selectable children"));}key.puppet_selectable.push(target);}
     Ok(json!({"enabled":enabled}))
 }
+impl Session {
+    /// Collect the complete phase independently of layout visibility and child selection.
+    pub fn puppet_reset_edits(&self) -> Result<Vec<(Control, Option<f32>)>> {
+        let selected = self.selected_elements();
+        let [(layer, el)] = selected.as_slice() else { return Err(state("Select one Puppet instance")); };
+        if *layer != self.layer || !self.selectable(*layer) { return Err(state("Select an editable Puppet instance")); }
+        let ElementKind::Symbol { symbol, playback, .. } = &el.kind else { return Err(state("Select a Puppet MovieClip")); };
+        let sym = self.doc.symbol(*symbol).filter(|s| puppet::ready(s)).ok_or_else(|| state("Puppet definition is not ready"))?;
+        let frame = playback.puppet_phase.ok_or_else(|| state("Select a Puppet phase"))?;
+        let phase = puppet::phase(&sym.timeline, frame).ok_or_else(|| state("Puppet phase missing"))?;
+        let mut controls = puppet::phase_controls(phase);
+        controls.extend(playback.puppet_values.iter().filter(|v| v.phase == phase.label && v.control.field == Field::ClipFrame).map(|v| v.control));
+        let mut seen = std::collections::HashSet::new();
+        Ok(controls.into_iter().filter(|c| seen.insert(*c)).filter_map(|c| {
+            let (_, value) = puppet::source_value(&self.doc, sym, frame, c)?;
+            Some((c, Some(value)))
+        }).collect())
+    }
+}
+
+fn preset_component(name: &str) -> Result<&str> {
+    if name.is_empty() || name.trim() != name || name.ends_with('.') || name.chars().any(|c| c.is_control() || "/\\:<>|?*\"".contains(c)) {
+        return Err(param("Invalid preset path component"));
+    }
+    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+    if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || (stem.len() == 4 && (stem.starts_with("COM") || stem.starts_with("LPT")) && stem.as_bytes()[3].is_ascii_digit()) {
+        return Err(param("Reserved preset path component"));
+    }
+    Ok(name)
+}
+
+fn preset_folder(s: &Session, p: &Value) -> Result<std::path::PathBuf> {
+    let selected = s.selected_elements();
+    let [(_, el)] = selected.as_slice() else { return Err(state("Select one Puppet instance")); };
+    let ElementKind::Symbol { symbol, playback, .. } = &el.kind else { return Err(state("Select a Puppet MovieClip")); };
+    let sym = s.doc.symbol(*symbol).filter(|s| puppet::ready(s)).ok_or_else(|| state("Puppet definition is not ready"))?;
+    let frame = playback.puppet_phase.ok_or_else(|| state("Select a Puppet phase"))?;
+    let phase = puppet::phase(&sym.timeline, frame).ok_or_else(|| state("Puppet phase missing"))?;
+    let directory = p["directory"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| param("Expected preset directory"))?;
+    Ok(std::path::Path::new(directory).join(preset_component(&sym.name)?).join(preset_component(&phase.label)?))
+}
+
+fn list_presets(s: &mut Session, p: &Value) -> Result<Value> {
+    let folder = preset_folder(s, p)?;
+    crate::access::check(&folder, crate::access::Access::Read)?;
+    let mut names: Vec<String> = crate::vfs::list(&folder, 100_000).into_iter().filter_map(|path| {
+        if path.extension()?.to_str()? != "json" || !crate::vfs::is_file(&path) { return None; }
+        let name = path.file_stem()?.to_str()?;
+        preset_component(name).ok().map(str::to_owned)
+    }).collect();
+    names.sort();
+    names.dedup();
+    Ok(json!({"presets":names}))
+}
+
+fn read_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    let folder = preset_folder(s, p)?;
+    let preset = preset_component(p["preset"].as_str().ok_or_else(|| param("Expected preset key"))?)?;
+    let bytes = crate::vfs::read_bounded(&folder.join(format!("{preset}.json")), 16 * 1024 * 1024)?;
+    let values: BTreeMap<String, Value> = serde_json::from_slice(&bytes).map_err(|e| EngineError::Format(e.to_string()))?;
+    let selected = s.selected_elements();
+    let [(_, el)] = selected.as_slice() else { return Err(state("Select one Puppet instance")); };
+    let ElementKind::Symbol { symbol, playback, .. } = &el.kind else { return Err(state("Select a Puppet MovieClip")); };
+    let sym = s.doc.symbol(*symbol).filter(|s| puppet::ready(s)).ok_or_else(|| state("Puppet definition is not ready"))?;
+    let frame = playback.puppet_phase.ok_or_else(|| state("Select a Puppet phase"))?;
+    let phase = puppet::phase(&sym.timeline, frame).ok_or_else(|| state("Puppet phase missing"))?;
+    let mut edits = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for control in puppet::phase_controls(phase) {
+        let address = puppet::channel_address(&s.doc, sym, frame, control);
+        let Some(raw) = values.get(&address) else { continue; };
+        if !seen.insert(address.clone()) { return Err(state("Duplicate published channel address")); }
+        let declared = puppet::declared_channel(phase, control);
+        let value = match control.field {
+            Field::Custom { kind: 3, .. } => declared.as_ref().and_then(|d| d.choices.iter().find(|(_, label)| raw.as_str() == Some(label.as_str()))).map(|(n, _)| *n as f32),
+            Field::Custom { kind: 4, .. } | Field::JointShowInClip => raw.as_bool().map(|v| if v { 1.0 } else { 0.0 }),
+            _ => raw.as_f64().map(|v| v as f32),
+        }.filter(|v| v.is_finite() && control.field.accepts(*v) && declared.as_ref().is_none_or(|d| d.accepts(*v)))
+            .ok_or_else(|| EngineError::Param(format!("Invalid preset value: {address}")))?;
+        edits.push(json!({"control":control,"value":value}));
+    }
+    Ok(json!({"values":edits,"ignored":values.len().saturating_sub(seen.len())}))
+}
+
+fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    let selected = s.selected_elements();
+    let [(_, el)] = selected.as_slice() else { return Err(state("Select one Puppet instance")); };
+    let ElementKind::Symbol { symbol, playback, .. } = &el.kind else { return Err(state("Select a Puppet MovieClip")); };
+    let sym = s.doc.symbol(*symbol).filter(|s| puppet::ready(s)).ok_or_else(|| state("Puppet definition is not ready"))?;
+    let frame = playback.puppet_phase.ok_or_else(|| state("Select a Puppet phase"))?;
+    let phase = puppet::phase(&sym.timeline, frame).ok_or_else(|| state("Puppet phase missing"))?;
+    let directory = p["directory"].as_str().filter(|v| !v.is_empty()).ok_or_else(|| param("Expected preset directory"))?;
+    let preset = preset_component(p["preset"].as_str().ok_or_else(|| param("Expected preset key"))?)?;
+    let folder = std::path::Path::new(directory).join(preset_component(&sym.name)?).join(preset_component(&phase.label)?);
+    let path = folder.join(format!("{preset}.json"));
+    let values: std::collections::HashMap<_, _> = playback.puppet_values.iter().filter(|v| v.phase == phase.label).map(|v| (v.control, v.value)).collect();
+    let mut channels = BTreeMap::new();
+    for control in puppet::phase_controls(phase) {
+        let (_, default) = puppet::source_value(&s.doc, sym, frame, control).ok_or_else(|| state("Published channel is unavailable"))?;
+        let address = puppet::channel_address(&s.doc, sym, frame, control);
+        let value = values.get(&control).copied().unwrap_or(default);
+        if !value.is_finite() { return Err(state("Non-finite channel value")); }
+        let choices = puppet::declared_channel(phase, control).map(|d| d.choices).unwrap_or_default();
+        let row = anicraft_doc::puppet_address::Row { control, address: address.clone(), name: String::new(), default, value: Some(value), key: false, animated: false, choices };
+        let typed = row.typed(value);
+        if typed.is_null() || channels.insert(address, typed).is_some() { return Err(state("Invalid or duplicate published channel address")); }
+    }
+    let data = serde_json::to_vec_pretty(&channels).map_err(|e| EngineError::Format(e.to_string()))?;
+    let overwrite = p["overwrite"].as_bool().unwrap_or(false);
+    if !overwrite && crate::vfs::exists(&path) { return Ok(json!({"exists":true,"path":path})); }
+    crate::vfs::create_dir_all(&folder)?;
+    if overwrite { crate::vfs::write(&path, data)?; } else { crate::vfs::write_new(&path, data)?; }
+    Ok(json!({"saved":true,"path":path,"channels":channels.len()}))
+}
+
+fn reset_channels(s: &mut Session, _: &Value) -> Result<Value> {
+    let edits = s.puppet_reset_edits()?;
+    if edits.is_empty() { return Ok(json!({"updated":0})); }
+    let (lid, id) = s.selection.first().ok_or_else(|| state("Select one Puppet instance"))?;
+    let layer = s.timeline().layer(lid).ok_or_else(|| state("Layer missing"))?;
+    let index = layer.keyframe_index_at(s.frame).ok_or_else(|| state("Missing Puppet span"))?;
+    let key = layer.keyframes.get(index).ok_or_else(|| state("Missing Puppet span"))?;
+    let offset = s.frame - key.start;
+    let motion = key.motion.as_ref().filter(|m| m.target_index(&key.elements)
+        .and_then(|i| key.elements.get(i)).is_some_and(|el| el.id == id));
+    if offset == 0 || motion.is_some_and(|m| m.key_frames().contains(&offset)) {
+        let child = s.puppet_child.take();
+        let result = write_values(s, &edits);
+        s.puppet_child = child;
+        return result;
+    }
+    // editable_keyframe would split a classic tween. Edit only the held base,
+    // leaving all existing tracks and their easing untouched.
+    if layer.locked || s.timeline().locked_by_folder(lid) { return Err(state("Layer locked")); }
+    let base = key.elements.iter().find(|el| el.id == id).ok_or_else(|| state("Missing Puppet instance"))?;
+    let ElementKind::Symbol { symbol, playback, .. } = &base.kind else { return Err(state("Select a Puppet MovieClip")); };
+    let selected = s.doc.symbol(*symbol).and_then(|sym| puppet::phase(&sym.timeline, playback.puppet_phase?))
+        .ok_or_else(|| state("Puppet phase missing"))?.label.clone();
+    let tl = crate::editing::edited_mut(&mut s.doc, s.scene, &s.editing)?;
+    let key = tl.layer_mut(lid).and_then(|l| l.keyframe_mut(index)).ok_or_else(|| state("Missing Puppet span"))?;
+    let el = key.elements_mut_where(|candidate| candidate == id).into_iter().next().ok_or_else(|| state("Missing Puppet instance"))?;
+    let ElementKind::Symbol { playback, .. } = &mut el.kind else { return Err(state("Select a Puppet MovieClip")); };
+    playback.puppet_values.retain(|v| v.phase != selected || !edits.iter().any(|(c, _)| *c == v.control));
+    Ok(json!({"updated":edits.len(),"keyed":false}))
+}
+
 fn set_value(s:&mut Session,p:&Value)->Result<Value>{set_values(s,&json!({"values":[p]}))}
 fn set_values(s:&mut Session,p:&Value)->Result<Value>{
     let rows=p["values"].as_array().filter(|r|!r.is_empty()&&r.len()<=puppet::MAX_CONTROLS).ok_or_else(||param("Expected Puppet values"))?;
@@ -92,7 +243,7 @@ fn set_values(s:&mut Session,p:&Value)->Result<Value>{
             Some(Value::Null)=>None,
             Some(v)=>{let raw=v.as_f64().ok_or_else(||param("Puppet value must be numeric"))?;
                 let n=raw as f32;
-                if matches!(c.field,Field::ClipFrame|Field::JointConstraint|Field::JointEffector) && f64::from(n)!=raw{return Err(param("Invalid Puppet choice"));}
+                if matches!(c.field,Field::ClipFrame|Field::JointShowInClip|Field::JointConstraint|Field::JointEffector) && f64::from(n)!=raw{return Err(param("Invalid Puppet choice"));}
                 if !c.field.accepts(n){return Err(param("Puppet value is outside its range"));}Some(n)},
             None=>return Err(param("Expected value or null")),
         };

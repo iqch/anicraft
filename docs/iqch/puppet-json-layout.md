@@ -1,3 +1,7 @@
+<!-- AC-R341 — Onscreen Puppet controls use an explicit drag grip and session-local Stage-relative positions. Overlay input is above the Stage; property widgets retain their own interaction. -->
+
+AC-R336 — Parallel harmonic bone fields (batches of four) and Jacobi grid updates (4096+ cells); parallel Delta Mush smoothing and detail restoration (256+ CVs). Preserve iteration barriers and influence order. Puppet sliders commit on release or after 100 ms without value changes while held; other widgets retain R314 timing. Thresholds are provisional.
+
 <!-- AC-R316 — Insert auto as a JSON boolean true; highlight supported tag buttons in #009900. Resolve animation status using the selected instance layer, including authored Puppet overrides at ordinary timeline keys and sampled Classic Tween channels. -->
 
 AC-R314 — Debounce interactive Puppet widget edits for 250 ms after the last change, with no commit while a pointer button is held. Draft values remain visible; accepted changes are committed after onChange. Automatic evaluation and Stage transforms retain their existing behavior.

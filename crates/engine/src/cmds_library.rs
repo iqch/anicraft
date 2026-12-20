@@ -348,9 +348,26 @@ pub(crate) fn remove(s: &mut Session, items: &[LibraryItem], folders: &[FolderId
                 uses += strip(&mut Arc::make_mut(scene).timeline, &gone);
             }
         }
+        // Collect the authored layer owners before removing their symbol timelines.
+        let mut removed_layers = HashSet::new();
+        for symbol in &s.doc.library {
+            if gone.contains(&LibraryItem::Symbol(symbol.id)) {
+                crate::cmds_scene::layer_ids_deep(&symbol.timeline, &mut removed_layers);
+            }
+        }
         s.doc.library.retain(|x| !gone.contains(&LibraryItem::Symbol(x.id)));
-        if s.doc.native_objects.iter().any(|o| matches!(o.owner, anicraft_doc::NativeOwner::Symbol(id) if gone.contains(&LibraryItem::Symbol(id)))) {
-            Arc::make_mut(&mut s.doc.native_objects).retain(|o| !matches!(o.owner, anicraft_doc::NativeOwner::Symbol(id) if gone.contains(&LibraryItem::Symbol(id))));
+        // Preserve any layer still present in a surviving timeline.
+        for timeline in s.doc.timelines() {
+            for layer in &timeline.layers {
+                removed_layers.remove(&layer.id);
+            }
+        }
+        let deleted_owner = |o: &anicraft_doc::native_nurbs::NativeNurbsObject| match o.owner {
+            anicraft_doc::NativeOwner::Symbol(id) => gone.contains(&LibraryItem::Symbol(id)),
+            anicraft_doc::NativeOwner::Layer(id) => removed_layers.contains(&id),
+        };
+        if s.doc.native_objects.iter().any(deleted_owner) {
+            Arc::make_mut(&mut s.doc.native_objects).retain(|o| !deleted_owner(o));
         }
         s.doc.prune_native_routing();
         if s.doc.native_objects.iter().any(|o| o.region_bitmap_ids().any(|id| gone.contains(&LibraryItem::Bitmap(BitmapId(id))))) {

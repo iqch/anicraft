@@ -215,6 +215,25 @@ impl Pushup {
     }
 }
 
+/// Independent, pre-skinning contour snapshots in timeline coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BindRegion {
+    pub contours: [serde_json::Value; 2],
+    pub active: bool,
+    pub value: f32,
+    pub mode: BindRegionMode,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BindRegionMode { Add, Mult, Replace }
+
+impl BindRegionMode {
+    pub fn label(self) -> &'static str {
+        match self { Self::Add => "Add", Self::Mult => "Mult", Self::Replace => "Replace" }
+    }
+}
+
 /// A bone: from a joint on its parent instance to its child instance, which it turns.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Bone {
@@ -283,6 +302,8 @@ pub struct Bone {
     /// Accumulated rest edit in T-pose; actual bone coordinates are authoritative.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rest_rotation: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bind_regions: Vec<BindRegion>,
 }
 
 fn default_attraction() -> f32 { 80.0 }
@@ -294,7 +315,7 @@ impl Bone {
 
     /// A bone as drawn: turning freely, not sliding, no spring, not pinned.
     pub fn new(id: BoneId, parent: ElementId, child: ElementId, head: Vec2, tail: Vec2, rest: Affine) -> Bone {
-        Bone { id, name: String::new(), parent, child, head, tail, rest, limits: None, pinned: false, slide_x: None, slide_y: None, spring: None, shape: None, native: None, layer_joint: false, color: None, attraction_head: default_attraction(), attraction_tail: default_attraction(), attraction_head_inner: None, attraction_tail_inner: None, pushup: Pushup::default(), rest_rotation: 0.0 }
+        Bone { id, name: String::new(), parent, child, head, tail, rest, limits: None, pinned: false, slide_x: None, slide_y: None, spring: None, shape: None, native: None, layer_joint: false, color: None, attraction_head: default_attraction(), attraction_tail: default_attraction(), attraction_head_inner: None, attraction_tail_inner: None, pushup: Pushup::default(), rest_rotation: 0.0, bind_regions: Vec::new() }
     }
 
     /// A bone inside `shape` as drawn (ADR 0071): from `parent` (the shape, or the joint node of
@@ -352,10 +373,12 @@ pub struct JointStyle {
     /// Accumulated rest edit in T-pose; actual bone coordinates are authoritative.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub rest_rotation: f32,
+    #[serde(default)]
+    pub show_in_clip: bool,
 }
 
 impl JointStyle {
-    pub fn new(joint: ElementId) -> Self { Self { joint, name: String::new(), color: None, pushup: Pushup::default(), rest_rotation: 0.0 } }
+    pub fn new(joint: ElementId) -> Self { Self { joint, name: String::new(), color: None, pushup: Pushup::default(), rest_rotation: 0.0, show_in_clip: false } }
 }
 
 /// Soft joint target: 1.0 would become a hard pin, so the permitted range is
@@ -515,10 +538,10 @@ impl From<ArmatureIn> for Armature {
         for b in &mut bones {
             if !b.layer_joint { continue; }
             if !joint_styles.iter().any(|j| j.joint == b.parent) {
-                joint_styles.push(JointStyle { joint: b.parent, name: String::new(), color: b.color, pushup: b.pushup, rest_rotation: 0.0 });
+                joint_styles.push(JointStyle { joint: b.parent, name: String::new(), color: b.color, pushup: b.pushup, rest_rotation: 0.0, show_in_clip: false });
             }
             if !joint_styles.iter().any(|j| j.joint == b.child) {
-                joint_styles.push(JointStyle { joint: b.child, name: String::new(), color: b.color, pushup: Pushup::default(), rest_rotation: 0.0 });
+                joint_styles.push(JointStyle { joint: b.child, name: String::new(), color: b.color, pushup: Pushup::default(), rest_rotation: 0.0, show_in_clip: false });
             }
             b.color = None;
             b.pushup = Pushup::default();
@@ -644,6 +667,41 @@ impl Armature {
                 pinned_roots.insert(current);
             }
         }
+        // Apply Sticky to the free branches before they respond to IK.
+        // Only actual pins reset angles. An IK boundary holds its solved bend.
+        let driven: HashSet<_> = pose.0.iter().filter(|j| j.effector_driven).map(|j| j.bone).collect();
+        let driven_roots: HashSet<_> = pose.0.iter().filter(|j| j.effector_slide).filter_map(|j| self.bone(j.bone).map(|b| b.parent)).collect();
+        let project = |result: &mut Pose| {
+            if !has_constraints { return; }
+            let mut soft = HashMap::<BoneId, f32>::new();
+            let mut sticky_roots = HashMap::<ElementId, f32>::new();
+            for item in &self.sticky_joints {
+                if self.joint_pinned(item.joint) || !self.contains(item.joint) { continue; }
+                let strength = if item.strength.is_finite() { item.strength.clamp(0.0, 0.99) } else { 0.0 };
+                if strength == 0.0 { continue; }
+                let mut current = item.joint;
+                while let Some(incoming) = self.bone_into(current).filter(|bone| bone.layer_joint) {
+                    soft.entry(incoming.id).and_modify(|value| *value = (*value).max(strength)).or_insert(strength);
+                    current = incoming.parent;
+                }
+                sticky_roots.entry(current).and_modify(|value| *value = (*value).max(strength)).or_insert(strength);
+            }
+            for b in self.bones.iter().filter(|b| b.layer_joint) {
+                if frozen.contains(&b.id) { result.set(b.id, 0.0); }
+                else if let Some(strength) = soft.get(&b.id).filter(|_| !driven.contains(&b.id)) {
+                    let softened = b.allow(result.angle(b.id) * (1.0 - strength));
+                    result.set(b.id, softened);
+                }
+                if self.bone_into(b.parent).is_none() {
+                    let strength = if pinned_roots.contains(&b.parent) { 1.0 } else if driven_roots.contains(&b.parent) { 0.0 } else { sticky_roots.get(&b.parent).copied().unwrap_or(0.0) };
+                    if strength > 0.0 {
+                        let slide = result.slide(b.id) * (1.0 - strength);
+                        result.set_slide(b.id, slide);
+                    }
+                }
+            }
+        };
+        if !driven.is_empty() { project(&mut result); }
         if has_springs {
             let sweeps = 24u32;
             for _ in 0..sweeps {
@@ -669,8 +727,8 @@ impl Armature {
                     let strength = 1.0 - (1.0 - link.stiffness.clamp(0.0, 1.0)).powf(1.0 / sweeps as f32);
                     let correction = wrapped_angle(link.rest_angle - rest - relative) * strength;
                     if !correction.is_finite() || correction.abs() <= 1e-6 { continue; }
-                    let first_free = !frozen.contains(&first);
-                    let second_free = !frozen.contains(&second);
+                    let first_free = !frozen.contains(&first) && !driven.contains(&first);
+                    let second_free = !frozen.contains(&second) && !driven.contains(&second);
                     let (da, db) = if sibling {
                         match (first_free, second_free) {
                             (true, true) => (-correction * 0.5, correction * 0.5),
@@ -703,38 +761,7 @@ impl Armature {
                 if largest_step < 1e-5 { break; }
             }
         }
-        // Pins and Sticky are applied after springs as positional priority.
-        // Sticky never becomes a hard pin: it only attenuates departures from
-        // the T-pose along the chain, whereas pin freezes its ancestry.
-        if has_constraints {
-            let mut soft = HashMap::<BoneId, f32>::new();
-            let mut sticky_roots = HashMap::<ElementId, f32>::new();
-            for item in &self.sticky_joints {
-                if self.joint_pinned(item.joint) || !self.contains(item.joint) { continue; }
-                let strength = if item.strength.is_finite() { item.strength.clamp(0.0, 0.99) } else { 0.0 };
-                if strength == 0.0 { continue; }
-                let mut current = item.joint;
-                while let Some(incoming) = self.bone_into(current).filter(|bone| bone.layer_joint) {
-                    soft.entry(incoming.id).and_modify(|value| *value = (*value).max(strength)).or_insert(strength);
-                    current = incoming.parent;
-                }
-                sticky_roots.entry(current).and_modify(|value| *value = (*value).max(strength)).or_insert(strength);
-            }
-            for b in self.bones.iter().filter(|b| b.layer_joint) {
-                if frozen.contains(&b.id) { result.set(b.id, 0.0); }
-                else if let Some(strength) = soft.get(&b.id) {
-                    let softened = b.allow(result.angle(b.id) * (1.0 - strength));
-                    result.set(b.id, softened);
-                }
-                if self.bone_into(b.parent).is_none() {
-                    let strength = if pinned_roots.contains(&b.parent) { 1.0 } else { sticky_roots.get(&b.parent).copied().unwrap_or(0.0) };
-                    if strength > 0.0 {
-                        let slide = result.slide(b.id) * (1.0 - strength);
-                        result.set_slide(b.id, slide);
-                    }
-                }
-            }
-        }
+        if driven.is_empty() { project(&mut result); }
         Cow::Owned(result)
     }
 
@@ -1044,6 +1071,11 @@ impl Armature {
 /// parent's axes (pixels, ADR 0084; 0 for a joint that doesn't slide).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct JointAngle {
+    /// Evaluation only. IK already resolved this channel in displayed space.
+    #[serde(skip)]
+    pub effector_driven: bool,
+    #[serde(skip)]
+    pub effector_slide: bool,
     pub bone: BoneId,
     pub angle: f32,
     /// Additional turn owned by the joint at this bone's end.
@@ -1072,7 +1104,7 @@ fn is_zero(v: &f32) -> bool {
 
 impl JointAngle {
     pub fn new(bone: BoneId, angle: f32) -> JointAngle {
-        JointAngle { bone, angle, turn: 0.0, root_turn: 0.0, x: 0.0, y: 0.0, push_along: 0.0, push_normal: 0.0, push_scale: 0.0 }
+        JointAngle { effector_driven: false, effector_slide: false, bone, angle, turn: 0.0, root_turn: 0.0, x: 0.0, y: 0.0, push_along: 0.0, push_normal: 0.0, push_scale: 0.0 }
     }
 
     pub fn slide(&self) -> Vec2 {
@@ -1174,7 +1206,7 @@ impl Pose {
                     } else { b.allow_slide(self.slide(b.id)) };
                     let pushup = if b.layer_joint { arm.joint_pushup(b.parent) } else { b.pushup };
                     let (a, n, scale) = pushup.allowed(self.pushup(b.id).0, self.pushup(b.id).1, self.pushup(b.id).2);
-                    JointAngle { bone: b.id, angle: b.allow(self.angle(b.id)), turn: self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn), root_turn: self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn), x: s.x, y: s.y, push_along: a, push_normal: n, push_scale: scale - 1.0 }
+                    JointAngle { effector_driven: false, effector_slide: false, bone: b.id, angle: b.allow(self.angle(b.id)), turn: self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn), root_turn: self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn), x: s.x, y: s.y, push_along: a, push_normal: n, push_scale: scale - 1.0 }
                 })
                 .collect(),
         )
@@ -1197,7 +1229,7 @@ impl Pose {
                     let q = o.pushup(b.id);
                     let pushup = if b.layer_joint { arm.joint_pushup(b.parent) } else { b.pushup };
                     let (a, n, scale) = pushup.allowed(anicraft_geom::lerp(p.0, q.0, t), anicraft_geom::lerp(p.1, q.1, t), anicraft_geom::lerp(p.2, q.2, t));
-                    JointAngle { bone: b.id, angle: b.allow(anicraft_geom::lerp(self.angle(b.id), o.angle(b.id), t)), turn: anicraft_geom::lerp(self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn), o.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn), t), root_turn: anicraft_geom::lerp(self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn), o.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn), t), x: s.x, y: s.y, push_along: a, push_normal: n, push_scale: scale - 1.0 }
+                    JointAngle { effector_driven: false, effector_slide: false, bone: b.id, angle: b.allow(anicraft_geom::lerp(self.angle(b.id), o.angle(b.id), t)), turn: anicraft_geom::lerp(self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn), o.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn), t), root_turn: anicraft_geom::lerp(self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn), o.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn), t), x: s.x, y: s.y, push_along: a, push_normal: n, push_scale: scale - 1.0 }
                 })
                 .collect(),
         )
@@ -1404,15 +1436,16 @@ pub(crate) fn apply_layer_rig(arm: &Armature, elements: &mut [Arc<Element>], pos
     let circles = active_layer_pushups(arm, pose);
     let active_pushups = !circles.is_empty();
     if transforms.values().all(|m| *m == Affine::IDENTITY) && !active_pushups { return false; }
-    let mut changed = false;
-    for element in elements {
+    let regions = skin::BindRegionFields::new(arm);
+    let deform = |element: &mut Arc<Element>| {
+        let mut changed = false;
         // A referenced clip is an independent controller even when authored
         // on the host artwork layer. Avoid following its own driven rig.
-        if arm.joint_effectors.iter().any(|target| target.clip == element.id) { continue; }
+        if arm.joint_effectors.iter().any(|target| target.clip == element.id) { return false; }
         let original = element.transform;
         match &element.kind {
             crate::ElementKind::Shape(shape) => {
-                let Some(inv) = original.inverse() else { continue };
+                let Some(inv) = original.inverse() else { return false };
                 let mut skin = skin::Skin::new(element.id, shape.path.clone());
                 skin.points = if arm.skinning_method == SkinningMethod::Harmonic {
                     skin::harmonic_path_bindings_with_capture(&skin.rest, &original, shape.fill_rule, shape.fill.is_some(), shape.stroke.as_ref().map(|s| s.width), &segments, &captures, arm.harmonic_iterations, arm.harmonic_open_width)
@@ -1420,6 +1453,7 @@ pub(crate) fn apply_layer_rig(arm: &Armature, elements: &mut [Arc<Element>], pos
                     skin::geodesic_filled_path_bindings_with_capture(&skin.rest, &original, shape.fill_rule, &segments, &captures)
                 } else { skin::geodesic_path_bindings_with_capture(&skin.rest, &original, &segments, &captures) };
                 let local_matrices: HashMap<BoneId, Affine> = transforms.iter().map(|(id, m)| (*id, inv.mul(m).mul(&original))).collect();
+                regions.apply(skin::anchors(&skin.rest).into_iter().map(|p| original.apply(p)), &mut skin.points);
                 let bent = skin::deform_with_matrices(&skin, &local_matrices);
                 let bent = if active_pushups {
                     let remap = |p: Vec2| { let q = original.apply(p); inv.apply(q + pushup_displacement(&circles, q)) };
@@ -1451,24 +1485,36 @@ pub(crate) fn apply_layer_rig(arm: &Armature, elements: &mut [Arc<Element>], pos
                 }
             }
         }
+        changed
+    };
+    // Avoid dispatching a layer containing only inexpensive rigid transforms.
+    if rayon::current_num_threads() > 1 && elements.iter().filter(|el| matches!(el.kind, crate::ElementKind::Shape(_))).take(2).count() == 2 {
+        use rayon::prelude::*;
+        elements.par_iter_mut().map(deform).reduce(|| false, |a, b| a | b)
+    } else {
+        elements.iter_mut().map(deform).fold(false, |a, b| a | b)
     }
-    changed
 }
 
 /// The pose layer `layer` has at `frame`: its covering keyframe's, or, inside a tween, the pose
 /// between that keyframe's and the next one's at the tween's eased time. Exact at keyframes.
 /// `None` without an armature or on an empty frame.
 pub fn pose_at(layer: &Layer, frame: u32) -> Option<Pose> {
-    let arm = layer.bone_data().filter(|_| layer.kind == crate::LayerKind::Armature)?;
+    let arm = layer.bone_data_at(frame).filter(|_| layer.kind == crate::LayerKind::Armature)?;
     if arm.t_pose { return Some(Pose::default()); }
     let idx = layer.keyframe_index_at(frame)?;
     let kf: &Keyframe = layer.keyframes.get(idx)?;
     let here = kf.pose.allowed(arm);
     let (Some(tween), None) = (&kf.tween, &kf.motion) else { return Some(here) };
     let Some(next) = layer.keyframes.get(idx + 1) else { return Some(here) };
-    if next.start != kf.end() || frame == kf.start {
+    if layer.discrete_phase || next.start != kf.end() || frame == kf.start {
         return Some(here);
     }
+    // A pose may interpolate only when both keys describe the same skeleton.
+    // Different bone sets or hierarchies are independent authored states.
+    let Some(next_arm) = layer.bone_data_at(next.start) else { return Some(here) };
+    let compatible = arm.bones.len() == next_arm.bones.len() && arm.bones.iter().zip(&next_arm.bones).all(|(a, b)| a.id == b.id && a.parent == b.parent && a.child == b.child && a.shape == b.shape && a.native == b.native && a.layer_joint == b.layer_joint);
+    if !compatible { return Some(here); }
     let t = tween.easing.apply((frame - kf.start) as f32 / kf.duration.max(1) as f32);
     Some(kf.pose.lerp(&next.pose, t, arm))
 }

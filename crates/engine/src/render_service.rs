@@ -702,7 +702,20 @@ type Scenes = HashMap<u64, Arc<DisplayList>>;
 
 /// [`render_batch`] with the service's rasterizer for the jobs made for it.
 fn render_batch_by(jobs: &[FrameJob], slot: &RasterSlot) -> Vec<FrameImage> {
-    render_batch_from(jobs, slot, &Scenes::new(), || false).0
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+        render_batch_from(jobs, slot, &Scenes::new(), || false).0))
+        .unwrap_or_else(|payload| failed_batch(jobs, payload))
+}
+
+fn failed_batch(jobs: &[FrameJob], payload: Box<dyn std::any::Any + Send>) -> Vec<FrameImage> {
+    let reason = payload.downcast_ref::<String>().map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied()).unwrap_or("unknown panic");
+    jobs.iter().map(|job| FrameImage {
+        key: job.key, set: job.set, frame: job.frame, width: 0, height: 0,
+        rgba_premul: Vec::new(), native: None, ms: 0.0, stats: RenderStats::default(),
+        error: Some(format!("Render panic (frame {}, scene {:x}): {reason}", job.frame, job.scene)),
+        gpu: false, fallback: None,
+    }).collect()
 }
 
 #[cfg(test)]
@@ -961,6 +974,11 @@ struct Queue {
     prefetch: VecDeque<FrameJob>,
     busy: HashSet<u64>,
     shutdown: bool,
+    started: u64,
+    completed: u64,
+    discarded: u64,
+    items: usize,
+    last_issue: String,
 }
 
 impl Queue {
@@ -988,6 +1006,7 @@ impl Queue {
                 if let Some(job) = pending.pop_front() { batch.push(job); }
             }
         }
+        self.started += 1;
         self.busy.extend(batch.iter().map(|job| job.key));
         batch
     }
@@ -1139,7 +1158,9 @@ impl RenderService {
             // No thread available: render here, so the caller still gets pictures.
             let imgs: Vec<Arc<FrameImage>> = match budget {
                 None => render_batch_by(&missing, &self.slot()).into_iter().map(Arc::new).collect(),
-                Some(budget) => self.render_within(&missing, budget),
+                Some(budget) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+                    self.render_within(&missing, budget))).unwrap_or_else(|payload|
+                        failed_batch(&missing, payload).into_iter().map(Arc::new).collect()),
             };
             let mut cache = self.cache();
             for img in &imgs {
@@ -1253,6 +1274,35 @@ impl RenderService {
         }
     }
 
+    /// Snapshot of background work, without evaluating any scene.
+    pub fn diagnostics(&self) -> String {
+        let q = self.queue();
+        let worker = match &self.worker {
+            None => "inline",
+            Some(w) if w.is_finished() => "stopped",
+            Some(_) if !q.busy.is_empty() => "rendering",
+            Some(_) => "idle",
+        };
+        format!("Worker: {} | batches started/completed: {}/{} | queued: {} | in flight: {} | discarded tiles: {} | last scene items: {} | {}",
+            worker, q.started, q.completed, q.urgent.len() + q.prefetch.len(), q.busy.len(), q.discarded, q.items, q.last_issue)
+    }
+
+    /// Recover a terminated worker without retaining its abandoned busy keys.
+    pub fn recover_worker(&mut self) {
+        if !self.worker.as_ref().is_some_and(|w| w.is_finished()) { return; }
+        if let Some(w) = self.worker.take() { let _ = w.join(); }
+        {
+            let mut q = self.queue();
+            q.busy.clear();
+            q.urgent.clear();
+            q.prefetch.clear();
+            q.last_issue = "Render worker terminated; restarted".into();
+        }
+        self.forget_pictures();
+        let s = self.shared.clone();
+        self.worker = std::thread::Builder::new().name("anicraft-render".into()).spawn(move || worker_loop(&s)).ok();
+    }
+
     /// Whether the worker has queued or in-flight work.
     pub fn busy(&self) -> bool {
         let q = self.queue();
@@ -1363,19 +1413,44 @@ fn worker_loop(s: &Shared) {
         let slot = s.raster.lock().unwrap_or_else(PoisonError::into_inner).clone();
         #[cfg(not(target_arch = "wasm32"))]
         let _trace = anicraft_render::lifecycle_trace::span("render_worker.batch");
-        let (imgs, evaluated) = render_batch_from(&todo, &slot, &scenes, || s.stopping.load(Ordering::Acquire));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
+            render_batch_from(&todo, &slot, &scenes, || s.stopping.load(Ordering::Acquire))));
+        let (imgs, evaluated) = match result {
+            Ok(result) => result,
+            Err(payload) => {
+                // Complete the failed work through the normal generation check and
+                // busy-key cleanup. Newer edits may already be waiting in urgent.
+                (failed_batch(&todo, payload), Scenes::new())
+            }
+        };
+        let items = evaluated.values().map(|dl| dl.items.len()).sum();
+        let mut discarded = jobs.len().saturating_sub(todo.len());
+        let mut issue = if discarded > 0 { "Cached or retired picture set" } else { "" };
+        let mut failure = None;
         scenes = evaluated;
         {
             let mut cache = s.cache.lock().unwrap_or_else(PoisonError::into_inner);
             // Cleared meanwhile (`forget_pictures`): these show a document put aside.
             if cache.cleared == cleared {
                 for img in imgs {
+                    if !cache.keeps(img.set) { discarded += 1; issue = "Retired picture set"; }
+                    else if let Some(error) = &img.error {
+                        issue = "Render returned an error";
+                        failure = Some(error.clone());
+                    }
                     cache.insert(Arc::new(img));
                 }
+            } else {
+                discarded += imgs.len();
+                issue = "Cache generation changed";
             }
         }
         {
             let mut q = s.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            q.completed += 1;
+            q.discarded += discarded as u64;
+            q.items = items;
+            if !issue.is_empty() { q.last_issue = failure.unwrap_or_else(|| issue.into()); }
             for j in &jobs {
                 q.busy.remove(&j.key);
             }

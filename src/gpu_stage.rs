@@ -234,6 +234,12 @@ impl NativeTile {
 }
 
 impl GpuStage {
+    /// Release the preview renderer while preserving the window device.
+    pub fn reset_preview(&mut self) {
+        #[cfg(gpu_stage)]
+        self.imp.reset_preview();
+    }
+
     pub fn state(&self) -> State {
         #[cfg(gpu_stage)]
         return self.imp.state.clone();
@@ -419,6 +425,14 @@ mod imp {
     }
 
     impl<D: StageDevice> Imp<D> {
+        pub(super) fn reset_preview(&mut self) {
+            self.renderer = None;
+            self.starting = None;
+            self.retry = Retry::default();
+            self.state = State::Off;
+            self.size = None;
+        }
+
         pub fn with(starter: Starter<D>, window_lost: fn() -> Option<String>) -> Self {
             Imp { state: State::Off, window: None, renderer: None, starting: None, retry: Retry::default(), size: None, starter, window_lost }
         }

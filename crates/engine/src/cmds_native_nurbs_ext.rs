@@ -353,7 +353,7 @@ fn bind_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let x = opt_f32(p, "x")?.ok_or_else(|| EngineError::Param("missing x".into()))?;
     let y = opt_f32(p, "y")?.ok_or_else(|| EngineError::Param("missing y".into()))?;
     let radius = opt_f32(p, "radius")?.ok_or_else(|| EngineError::Param("missing radius".into()))?;
-    let exists = s.doc.timelines().flat_map(|tl| tl.layers.iter()).any(|layer| layer.bone_data().is_some_and(|arm| arm.bone(bone).is_some()));
+    let exists = s.doc.timelines().flat_map(|tl| tl.layers.iter()).any(|layer| layer.bone_data_at(s.frame).is_some_and(|arm| arm.bone(bone).is_some()));
     if !exists { return Err(EngineError::Param("bone id not found in document armatures".into())); }
     let mut obj = editable(s, native)?;
     let anchor_id = s.doc.next_id.max(1);
@@ -962,7 +962,7 @@ fn conversion_source_with_rig(s: &Session, native: u64, operation: &str, allow_r
     if layer.locked || !layer.visible || !matches!(layer.kind, LayerKind::Normal | LayerKind::Mask) {
         return Err(EngineError::State(format!("{operation} requires an unlocked, visible ordinary artwork layer")));
     }
-    if !allow_rig && (layer.layer_rig.is_some() || layer.rig_parent.is_some() || s.timeline().bone_sublayer(s.layer).is_some()) {
+    if !allow_rig && (layer.is_layer_rig() || layer.rig_parent.is_some() || s.timeline().bone_sublayer(s.layer).is_some()) {
         return Err(EngineError::State(format!("{operation} requires an artwork layer without a rig")));
     }
     if obj.keyed && !layer.keyframe_at(s.frame).is_some_and(|key| key.native_ids.contains(&native)) {

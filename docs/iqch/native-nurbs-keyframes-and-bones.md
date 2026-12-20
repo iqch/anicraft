@@ -1,3 +1,15 @@
+AC-R339 — Bone keys store independent skeletons, poses and skin bindings. F6 copies the current rig and F7 starts an empty key. Older layer rigs migrate to keys on load. Puppet phases hold internal geometry and joint poses between labels. Placed puppets use the working pose and retain external control animation.
+
+AC-R337 — Library deletion removes native geometry owned by deleted symbol timelines, including nested group layers, while preserving surviving layer owners. Existing save validation remains enabled.
+
+AC-R336 — Parallel harmonic bone fields (batches of four) and Jacobi grid updates (4096+ cells); parallel Delta Mush smoothing and detail restoration (256+ CVs). Preserve iteration barriers and influence order. Puppet sliders commit on release or after 100 ms without value changes while held; other widgets retain R314 timing. Thresholds are provisional.
+
+<!-- AC-R335 — Fix R333 parallel deformation compilation: return false for a non-invertible Shape transform inside the worker closure; explicitly preserve the native object reference lifetime through the batch worker. No change to parallel scheduling or deformation math. -->
+
+<!-- AC-R334 — Parallel indexed NURBS CV deformation and Pushup (64+ controls), coordinate transforms (256+ controls), and legacy anchor displacement (64+ controls). Reuse Rayon; preserve influence order, ordered path updates and sequential Delta Mush. Thresholds are provisional; no build or benchmark. -->
+
+<!-- AC-R333 — Parallel bone deformation of independent native objects in bounded batches within a layer stack slot or symbol stratum; parallel LayerRig shape processing. Preserve ordered DisplayList emission, serial Puppet sampling and raster pixel budget. No change to skinning math or file format. -->
+
 > **Historical Native NURBS/bone-anchor development note.** This page captures the original pre-LayerRig integration: its statement that a native NURBS object cannot be rigged directly does **not** describe the later R148–R172 layered bone system. Do not implement new constraints from this old limitation. Refer to the current source and [upstream proposal](../../UPSTREAM_PROPOSAL.md) for later LayerRig behavior; new validation is still required.
 
 # Native NURBS: frame states, one-time import, and bone anchors
@@ -47,3 +59,8 @@ Stage, exports and native evaluation already share the same `sampled` path. Nati
 ## AC-R223: visible Colored NURBS gradient preview
 
 The Properties ramp no longer multiplies its color alpha by transverse opacity at the center of the stroke or by length opacity. These separate profiles remain active in Stage and export. The upper part of the existing swatch shows RGB at full opacity; the lower part shows intrinsic vertex/paint alpha over the checkerboard. Sampling uses the composed curve (including open pastes) and its placed length metric, with the selected RGB/HSV and Parameter/Length modes. Preview errors are displayed explicitly rather than as an empty checkerboard. Source-only fix; Windows UI and Rust tests remain unverified. No change to stroke tessellation, rendering or animation evaluation.
+
+
+## AC-R332: Geometry Pin source reuse
+
+AC-R332 — Reuse sampled and bone-deformed Geometry Pin source files and resolved paths across pins and layers within one timeline evaluation. Keep authored-CV and refined geometry separate; discard cache at evaluation end. No change to deformation math or document format. The bind operation also reuses its source paths. Cache keys distinguish native object, geometry representation and (for resolved paths) target; control indices do not trigger separate deformation. Missing sources are cached only for the current evaluation. Rendering and other deformation consumers remain separate. No build or runtime verification performed.

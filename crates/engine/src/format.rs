@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 /// The newest envelope version this build reads (v1 inline paths; v2 shared path table; v3
 /// named scene timelines; v4 mixed armatures, ADR 0098; v5 authored native NURBS; v6 animated native bindings).
-pub const FORMAT_VERSION: u32 = 18;
+pub const FORMAT_VERSION: u32 = 19;
 pub const RELOCATED_EFFECTOR_VERSION: u32 = 16;
 pub const NATIVE_REGION_STYLE_VERSION: u32 = 15;
 pub const FRAME_PYTHON_VERSION: u32 = 14;
@@ -38,6 +38,7 @@ pub const MIXED_ARMATURES_VERSION: u32 = 4;
 /// that uses nothing new still opens in earlier builds, and one that does is refused by them
 /// with a message naming the version instead of opening with parts missing.
 pub fn version_for(doc: &Document) -> u32 {
+    if doc.timelines().any(|t|t.layers.iter().any(|l|l.keyframes.iter().any(|k|k.skeleton().is_some()))) { return 19; }
     if has_rotation_keys(doc) { return 18; }
     if !doc.native_routing.clip_pins.is_empty() || !doc.native_routing.transient_debris.is_empty() { return 17; }
     if has_relocated_effectors(doc) { return RELOCATED_EFFECTOR_VERSION; }

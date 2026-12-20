@@ -41,6 +41,7 @@ mod cmds_layer;
 mod cmds_layer_transfer;
 mod cmds_object_api;
 pub mod object_api;
+pub mod puppet_context;
 pub mod fx_catalog;
 pub mod cmds_library;
 pub mod cmds_macro;
@@ -447,7 +448,14 @@ impl ToolStyle {
 /// A display list and the `(state, scene, frame, open symbol)` it was evaluated for.
 type CachedList = (StateId, usize, u32, Option<(editing::Opened, Option<(LayerId, ElementId)>, usize)>, Arc<DisplayList>);
 
+/// Owns the headless Python document registration, not render snapshots.
+pub struct PythonDocumentLease(u64);
+impl Drop for PythonDocumentLease {
+    fn drop(&mut self) { anicraft_doc::release_python_document(self.0); }
+}
+
 pub struct Session {
+    pub python_document_lease: Option<PythonDocumentLease>,
     /// The document: a persistent tree, so cloning it (undo, render thread) is cheap.
     pub doc: Document,
     /// The scene being edited (index into `doc.scenes`).
@@ -641,6 +649,7 @@ impl Session {
         let layer = doc.timeline(0).layers.first().map_or(LayerId(0), |l| l.id);
         let state = history::fresh_state();
         Session {
+            python_document_lease: None,
             doc,
             scene: 0,
             editing: Vec::new(),
@@ -692,6 +701,12 @@ impl Session {
             record_as: None,
             origin: transfer::fresh_origin(),
             brought: Vec::new(),
+        }
+    }
+
+    pub fn own_python_document(&mut self) {
+        if self.python_document_lease.is_none() {
+            self.python_document_lease = Some(PythonDocumentLease(self.doc.puppet_session_id));
         }
     }
 
@@ -793,6 +808,7 @@ impl Session {
 
     /// Replaces the document (new/open), clearing history.
     pub fn replace_document(&mut self, doc: Document, path: Option<PathBuf>) {
+        if self.doc.puppet_session_id != doc.puppet_session_id && self.python_document_lease.is_none() { anicraft_doc::release_python_document(self.doc.puppet_session_id); }
         let style = std::mem::take(&mut self.style);
         let rev = self.revision;
         let budget = self.history.budget_bytes;
@@ -883,7 +899,7 @@ impl Session {
         let tl = self.timeline();
         let Some(rig) = tl.bone_sublayer(target) else { return Ok(()); };
         let locked = tl.layer(target).is_some_and(|l| l.locked || tl.locked_by_folder(target));
-        if locked || !rig.bone_data().is_some_and(|arm| arm.t_pose) {
+        if locked || rig.bone_data_at(self.frame).is_some_and(|arm| !arm.is_empty() && !arm.t_pose) {
             return Err(EngineError::State("Geometry on a layer controlled by a skeleton is editable only in T-pose on an unlocked artwork layer".into()));
         }
         Ok(())
@@ -905,7 +921,7 @@ impl Session {
         self.group_allows(&spec)?;
         if self.puppet_child_target().is_none(){self.puppet_child=None;}
         if self.puppet_child.is_some(){
-            if matches!(id,"element.select"|"element.select_all"|"edit.select_all"|"edit.deselect"|"symbol.exit"|"timeline.select"|"layer.select") || id.starts_with("scene.") || id.starts_with("file.") {self.puppet_child=None;}
+            if matches!(id,"element.select"|"element.select_all"|"edit.select_all"|"edit.deselect"|"symbol.exit"|"timeline.select"|"layer.select") || id.starts_with("scene.") || (id.starts_with("file.") && !matches!(id,"file.list_puppet_presets"|"file.read_puppet_preset")) {self.puppet_child=None;}
             else if spec.mutates && !matches!(id,"element.translate"|"modify.transform"|"element.set_puppet_value"|"element.set_puppet_values"|"element.remove_puppet_key"|"element.set_puppet_ease") && !id.starts_with("timeline."){
                 return Err(EngineError::State("Puppet child: only exposed properties are editable. Select the outer instance for other edits.".into()));
             }
@@ -1594,11 +1610,12 @@ impl Session {
         if self.timeline().locked_by_folder(self.layer) {
             return Err(EngineError::State("the armature layer is in a locked folder".into()));
         }
+        let frame = self.frame;
         let layer = self.layer_mut(None)?;
         if layer.locked {
             return Err(EngineError::State(format!("layer '{}' is locked", layer.name)));
         }
-        Ok(layer.keyframes.iter_mut().flat_map(|k| Arc::make_mut(k).elements_mut_where(|id| sel.contains(&id))).collect())
+        Ok(layer.keyframes.iter_mut().filter(|k|k.covers(frame)).flat_map(|k| Arc::make_mut(k).elements_mut_where(|id| sel.contains(&id))).collect())
     }
 
     /// JSON summary used by `doc.info` and the CLI.

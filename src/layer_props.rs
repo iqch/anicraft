@@ -19,6 +19,7 @@ pub struct LayerPropsDialog {
     pub post_visibility: OutsideFrameMode,
     pub motion_blur: MotionBlur,
     pub locked: bool,
+    pub delta_mush: bool,
     /// `normal`, `mask`, `masked`, `guide`, `guided`, or a kind that can't change (`folder`,
     /// `camera`, `armature`).
     pub ty: String,
@@ -59,6 +60,7 @@ fn load(app: &mut App, id: LayerId, focus: bool) -> Option<LayerPropsDialog> {
         post_visibility: l.post_visibility,
         motion_blur: l.motion_blur.clone(),
         locked: l.locked,
+        delta_mush: l.delta_mush,
         ty: p.get("type").and_then(Value::as_str).unwrap_or("normal").to_string(),
         color: [c.r(), c.g(), c.b()],
         mask: l.mask_mode.key().to_string(),
@@ -273,6 +275,11 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                     crate::theme::checkbox(ui, &mut d.visible, tr!("Show"));
                     crate::theme::checkbox(ui, &mut d.locked, tr!("Lock"));
                 });
+                if matches!(kind, LayerKind::Normal | LayerKind::Mask | LayerKind::Guide) {
+                    form_row(ui, FORM_LABEL_DIALOG, tr!("Delta Mush"), |ui| {
+                        crate::theme::checkbox(ui, &mut d.delta_mush, tr!("Enabled"));
+                    });
+                }
                 form_row(ui, FORM_LABEL_DIALOG, tr!("Type"), |ui| {
                     if fixed {
                         ui.label(text(Type::Body, type_label(&d.ty)));
@@ -301,7 +308,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                             }).response.set_name(tr!("Layer type"));
                     }
                 });
-                if let Some(saved_opacity) = app.s.timeline().layer(d.layer).and_then(|l| l.bone_data()).map(|a| a.display_opacity * 100.0) {
+                if let Some(saved_opacity) = app.s.timeline().layer(d.layer).and_then(|l| l.bone_data_at(app.s.frame)).map(|a| a.display_opacity * 100.0) {
                     let mut opacity = saved_opacity;
                     form_row(ui, FORM_LABEL_DIALOG, tr!("Skeleton opacity"), |ui| {
                         ui.add(egui::Slider::new(&mut opacity, 0.0..=100.0).suffix(" %")).named(tr!("Skeleton overlay opacity"))
@@ -311,7 +318,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                         app.run("bone.set_display_opacity", json!({"layer":d.layer.0,"opacity":opacity}));
                     }
                 }
-                if let Some(saved_width) = app.s.timeline().layer(d.layer).and_then(|l| l.bone_data()).map(|a| a.display_width * 100.0) {
+                if let Some(saved_width) = app.s.timeline().layer(d.layer).and_then(|l| l.bone_data_at(app.s.frame)).map(|a| a.display_width * 100.0) {
                     let mut width = saved_width;
                     form_row(ui, FORM_LABEL_DIALOG, tr!("Bone width"), |ui| {
                         ui.add(egui::Slider::new(&mut width, 50.0..=300.0).suffix(" %")).named(tr!("Skeleton bone overlay width"))
@@ -321,7 +328,7 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                         app.run("bone.set_display_width", json!({"layer":d.layer.0,"width":width}));
                     }
                 }
-                if let Some((saved_method, saved_iterations, saved_width)) = app.s.timeline().layer(d.layer).and_then(|l| l.bone_data()).filter(|a| a.is_layer_rig()).map(|a| (a.skinning_method, a.harmonic_iterations, a.harmonic_open_width)) {
+                if let Some((saved_method, saved_iterations, saved_width)) = app.s.timeline().layer(d.layer).and_then(|l| l.bone_data_at(app.s.frame)).filter(|a| a.is_layer_rig()).map(|a| (a.skinning_method, a.harmonic_iterations, a.harmonic_open_width)) {
                     // This UI belongs to the Armature child layer, not to a bone or joint.
                     let mut method = saved_method;
                     let mut iterations = u32::from(saved_iterations);
@@ -518,6 +525,7 @@ pub fn changes(d: &LayerPropsDialog) -> Value {
         "post_visibility": d.post_visibility.key(),
         "motion_blur": d.motion_blur,
         "locked": d.locked,
+        "delta_mush": d.delta_mush,
         "type": d.ty,
         "color": color,
         "outline": d.outline,

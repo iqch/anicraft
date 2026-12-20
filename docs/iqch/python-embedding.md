@@ -1,3 +1,5 @@
+<!-- AC-R327 — Shared phase module registry for automatic and interactive callbacks; eager preparation on GUI document revision; initialize replacement before editor Save; selected_puppet exposes the module. Separate live and sampled Puppet handles remain. -->
+
 # Embedded Python 3.14, REPL, menus and PySide6
 
 > **Original implementation note:** R76 (2026-11-30); reviewed for the R173 documentation refresh (2026-12-08). **Status:** Available in desktop builds compiled with the `python` feature; historical tests do not validate every subsequent change.  

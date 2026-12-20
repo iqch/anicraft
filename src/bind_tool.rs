@@ -105,7 +105,7 @@ fn shown(app: &App) -> Vec<Points> {
         .iter()
         .enumerate()
         .filter(|(i, l)| l.kind == LayerKind::Armature && !l.is_layer_rig() && l.visible && !tl.hidden_by_folder(*i))
-        .filter_map(|(_, l)| Some((l, l.armature.as_deref()?, evaluate_layer_elements(l, app.s.frame)?.1)))
+        .filter_map(|(_, l)| Some((l, l.bone_data_at(app.s.frame)?, evaluate_layer_elements(l, app.s.frame)?.1)))
         .flat_map(|(l, arm, els)| arm.skins.iter().map(move |skin| (l, skin, els.clone())).collect::<Vec<_>>())
         .map(|(l, skin, els)| {
             let at = points_shown(skin, &els);
@@ -157,14 +157,14 @@ fn mode(shift: bool, command: bool) -> &'static str {
 /// The picked bone, when it is inside shape `shape` on layer `layer`.
 fn picked_in(app: &App, layer: LayerId, shape: ElementId) -> Option<BoneId> {
     let id = app.bone_sel?;
-    app.s.timeline().layer(layer)?.armature.as_ref().filter(|a| a.bone(id).is_some_and(|b| b.shape == Some(shape))).map(|_| id)
+    app.s.timeline().layer(layer)?.bone_data_at(app.s.frame).filter(|a| a.bone(id).is_some_and(|b| b.shape == Some(shape))).map(|_| id)
 }
 
 /// The picked bone when it is inside a shape (any layer).
 fn picked_shape_bone(app: &App) -> Option<BoneId> {
     let id = app.bone_sel?;
     let tl = app.s.timeline();
-    tl.layers.iter().enumerate().any(|(i,l)| l.visible && !l.locked && !tl.hidden_by_folder(i) && !tl.locked_by_folder(l.id) && !l.is_layer_rig() && l.armature.as_ref().is_some_and(|a| a.skin_of(id).is_some())).then_some(id)
+    tl.layers.iter().enumerate().any(|(i,l)| l.visible && !l.locked && !tl.hidden_by_folder(i) && !tl.locked_by_folder(l.id) && !l.is_layer_rig() && l.bone_data_at(app.s.frame).is_some_and(|a| a.skin_of(id).is_some())).then_some(id)
 }
 
 fn bind(app: &mut App, bone: BoneId, points: Vec<usize>, shift: bool, command: bool) {
@@ -279,7 +279,7 @@ pub fn paint_to(app: &mut App, last: Pos2, cur: Pos2) -> Pos2 {
 pub fn paint_end(app: &mut App) {
     app.s.end_gesture();
     if let Some(bone) = picked_shape_bone(app) {
-        let n = app.s.timeline().layers.iter().find_map(|l| l.armature.as_ref().filter(|a| a.skin_of(bone).is_some()).map(|a| a.bound_count(bone)));
+        let n = app.s.timeline().layers.iter().find_map(|l| l.bone_data_at(app.s.frame).filter(|a| a.skin_of(bone).is_some()).map(|a| a.bound_count(bone)));
         if let Some(n) = n {
             app.status_ok(trn!("The bone moves {n} point. {undo} to undo the stroke.", "The bone moves {n} points. {undo} to undo the stroke.", n, undo = app.undo_key()));
         }
@@ -390,7 +390,7 @@ mod tests {
     }
 
     fn weights(app: &App, bone: BoneId) -> Vec<f32> {
-        app.s.timeline().layers.iter().find_map(|l| l.armature.as_ref().and_then(|a| a.skin_of(bone))).map(|k| k.points.iter().map(|b| b.weight(bone)).collect()).unwrap_or_default()
+        app.s.timeline().layers.iter().find_map(|l| l.bone_data_at(app.s.frame).and_then(|a| a.skin_of(bone))).map(|k| k.points.iter().map(|b| b.weight(bone)).collect()).unwrap_or_default()
     }
 
     #[test]

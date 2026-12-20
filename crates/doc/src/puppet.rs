@@ -78,7 +78,7 @@ pub enum Target { Element { layer: LayerId, id: ElementId }, Native { id: u64 },
 pub enum Field {
     ClipFrame,
     Custom { id:u64, kind:u8, component:u8 },
-    RigAngle, JointX, JointY, JointRotation, JointColor(u8), JointConstraint, JointEffector, EffectorStrength, PushAlong, PushNormal, PushScale,
+    RigAngle, JointX, JointY, JointRotation, JointColor(u8), JointShowInClip, JointConstraint, JointEffector, EffectorStrength, PushAlong, PushNormal, PushScale,
     Motion(Property), StrokeWidth, FillComponent(u8), StrokeComponent(u8),
     NativeStrokeWidth(u64), NativeCurveOpacity(u64), NativeMiter(u64),
     Attachment { target: N, param: AttachmentParam },
@@ -92,6 +92,7 @@ impl Field {
             Self::Custom{kind:2,component,..} => component_name(component).into(),
             Self::Custom{..} => "Value".into(),
             Self::JointColor(i) => format!("Joint color {}",component_name(i)),
+            Self::JointShowInClip => "Show in Clip".into(),
             Self::JointConstraint => "Joint constraint".into(),
             Self::JointEffector => "Effector".into(),
             Self::EffectorStrength => "Effector strength".into(),
@@ -134,6 +135,7 @@ impl Field {
             Self::Custom{kind:3,..} => 0.0..=16_777_215.0,
             Self::Custom{kind:1,..} => -16_777_216.0..=16_777_216.0,
             Self::Custom{..} => -f32::MAX..=f32::MAX,
+            Self::JointShowInClip => 0.0..=1.0,
             Self::JointConstraint => 0.0..=2.0,
             Self::JointEffector => -1.0..=16_777_216.0,
             Self::JointColor(_) | Self::EffectorStrength => 0.0..=1.0,
@@ -156,7 +158,7 @@ impl Field {
             Self::Custom{kind:0,component:0,..} => true,
             Self::Custom{kind:2,component,..} => component<4,
             Self::Custom{..} => false,
-            Self::ClipFrame | Self::JointConstraint | Self::JointEffector => v.fract()==0.0,
+            Self::ClipFrame | Self::JointShowInClip | Self::JointConstraint | Self::JointEffector => v.fract()==0.0,
             Self::JointColor(i) | Self::FillComponent(i) | Self::StrokeComponent(i) => i < 4,
             Self::Attachment{target,param} => param.channel(target).is_some() || (param == AttachmentParam::Position && matches!(target,N::Debris(_)|N::Paste{..})),
             Self::NativeControl {component,..} => component < 7,
@@ -339,7 +341,7 @@ fn channel_address_impl(doc:&Document,sym:&Symbol,frame:u32,control:Control,addr
     match control.target {
         Target::Bone { layer,.. } | Target::Joint { layer,.. } => {
             let Some(l)=sym.timeline.layer(layer) else {return legacy};
-            let Some(arm)=l.bone_data() else {return legacy};
+            let Some(arm)=l.bone_data_at(frame) else {return legacy};
             let (name,fallback)=match control.target {
                 Target::Bone{id,..} => (arm.bone(id).map(|b|b.name.as_str()).unwrap_or(""),format!("#bone{}",id.0)),
                 Target::Joint{id,..} => (arm.joint_style(id).map(|j|j.name.as_str()).unwrap_or(""),format!("#joint{}",id.0)),
@@ -404,9 +406,9 @@ pub fn source_value(doc: &Document, sym: &Symbol, frame: u32, control: Control) 
     let tl = posed.as_ref();
     match control.target {
         Target::Bone { layer,.. } | Target::Joint { layer,.. } => {
-            let l=tl.layer(layer)?; let arm=l.bone_data()?;
-            if !l.is_layer_rig() {return None;}
-            let pose=crate::armature::pose_at(l,l.displayed_frame(frame)?).unwrap_or_default();
+            let l=tl.layer(layer)?; let arm=l.bone_data_at(frame)?;
+            if !l.is_layer_rig_at(frame) {return None;}
+            let pose=l.keyframe_at(l.displayed_frame(frame)?)?.pose.clone();
             let address=channel_address(doc,sym,frame,control);
             let name=address.rsplit_once('.').map_or(address.as_str(),|(prefix,_)|prefix).to_owned();
             Some((name,rig_value(arm,&pose,control,l.color)?))
@@ -423,6 +425,8 @@ pub fn source_value(doc: &Document, sym: &Symbol, frame: u32, control: Control) 
         }
         Target::Native { id } => {
             let obj = doc.native_object(id)?;
+            let held=obj.held_at(frame.saturating_add(1));
+            let obj=held.as_ref();
             match obj.owner {
                 NativeOwner::Symbol(owner) if owner == sym.id => {},
                 NativeOwner::Layer(layer) if visible_layer(tl,layer) => {
@@ -508,7 +512,7 @@ impl PuppetTrack {
     }
 }
 fn blend_value(field:Field,a:f32,b:f32,t:f32)->f32{
-    if matches!(field,Field::ClipFrame|Field::JointConstraint|Field::JointEffector|Field::Custom{kind:1|3|4,..}) || matches!(field,Field::Motion(p) if p.is_stepped()){return a;}
+    if matches!(field,Field::ClipFrame|Field::JointShowInClip|Field::JointConstraint|Field::JointEffector|Field::Custom{kind:1|3|4,..}) || matches!(field,Field::Motion(p) if p.is_stepped()){return a;}
     let v=(a+(b-a)*t).clamp(*field.range().start(),*field.range().end());
     if field.accepts(v){v}else if t<0.5{a}else{b}
 }
@@ -583,6 +587,7 @@ fn rig_value(arm:&crate::armature::Armature,pose:&crate::armature::Pose,c:Contro
         Target::Bone{id,..} if c.field==Field::RigAngle => Some(arm.bone(id)?.allow(pose.angle(id)).to_degrees()),
         Target::Joint{id,..} if arm.contains(id) => Some(match c.field {
             Field::JointColor(i)=>component(arm.joint_color(id).unwrap_or(color),i)?,
+            Field::JointShowInClip if arm.bone_into(id).is_none()=>if arm.joint_style(id).is_some_and(|s|s.show_in_clip){1.0}else{0.0},
             Field::JointConstraint=>if arm.joint_pinned(id){1.0}else if arm.joint_stickiness(id).is_some(){2.0}else{0.0},
             Field::JointEffector=>if arm.joint_effector(id).is_some(){-1.0}else{0.0},
             Field::EffectorStrength=>arm.joint_effector(id).map_or(1.0,|e|e.strength),
@@ -671,6 +676,10 @@ impl<'a> Scope<'a> {
                         let arm=copy.get_or_insert_with(||source.clone());
                         set_component(arm.joint_style_mut(id).color.get_or_insert(layer.color),i,v);
                     }
+                    Field::JointShowInClip if source.bone_into(id).is_none()=>{
+                        let arm=copy.get_or_insert_with(||source.clone());
+                        arm.joint_style_mut(id).show_in_clip=v==1.0;
+                    }
                     Field::JointConstraint=>{
                         let arm=copy.get_or_insert_with(||source.clone());
                         arm.set_joint_pin(id,v==1.0);
@@ -752,6 +761,8 @@ impl<'a> Scope<'a> {
         }
     }
     pub(crate) fn sample_native(self, obj:&NativeNurbsObject, time:f32, instance:Option<u64>) -> Result<(NativeNurbsObject,craft_nurbs::CurveFile),String> {
+        let held=obj.held_at(time.floor() as u32);
+        let obj=held.as_ref();
         use AttachmentParam::*;
         let fields:Vec<_> = self.values(Target::Native{id:obj.id}).filter_map(|(field,v)| {
             if let Field::Attachment{target,param}=field { Some((target,param,v)) } else { None }

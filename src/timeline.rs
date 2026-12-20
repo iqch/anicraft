@@ -883,9 +883,9 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
         let open = !app.tl_collapsed.contains(&layer.id);
         // Toggles and targets fit a short row.
         let tg = TOGGLE.min(base_h - 2.0);
-        let chevron = Rect::from_center_size(pos2(x0 + 6.0, left.center().y), vec2(tg, tg));
+        let chevron = Rect::from_center_size(pos2(x0 + 6.0, left.center().y), vec2(tg.min(20.0), tg));
         // Every layer has its type's icon; double-click it for Layer Properties (ADR 0061).
-        let (icon_x, name_x, icon) = match layer.kind {
+        let (mut icon_x, mut name_x, icon) = match layer.kind {
             LayerKind::Folder => (x0 + 24.0, x0 + 37.0, if open { Icon::FolderOpen } else { Icon::Folder }),
             LayerKind::Mask => (x0 + 7.0, x0 + 20.0, Icon::Mask),
             LayerKind::Normal if layer.editor_only => (x0 + 7.0, x0 + 20.0, Icon::Guide),
@@ -895,6 +895,11 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
             LayerKind::Armature => (x0 + 7.0, x0 + 20.0, Icon::Bone),
             LayerKind::Normal => (x0 + 7.0, x0 + 20.0, Icon::Layer),
         };
+        // Rig hosts and Bones with Effectors need the same separate disclosure slot as folders.
+        if has_children && !is_folder {
+            icon_x = x0 + 24.0;
+            name_x = x0 + 37.0;
+        }
         if has_children {
             icons::paint(&painter, Rect::from_center_size(chevron.center(), vec2(12.0, 12.0)), if open { Icon::ChevronDown } else { Icon::ChevronRight }, T.text_dim);
         }
@@ -943,7 +948,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
             painter.text(rect.center(), Align2::CENTER_CENTER, "FX", font(Type::DataSmall), if layer.fx_stack.iter().any(|fx| fx.enabled) { T.accent_text } else { c_off });
         }
         if let Some(rect) = t_pose_t {
-            icons::paint(&painter, glyph(rect), Icon::Puppet, if layer.layer_rig.as_ref().is_some_and(|r| r.0.t_pose) { T.accent_text } else { c_off });
+            icons::paint(&painter, glyph(rect), Icon::Puppet, if layer.bone_data_at(app.s.frame).is_some_and(|arm| arm.t_pose) { T.accent_text } else { c_off });
         }
         if let Some(sp) = speaker {
             icons::paint(&painter, glyph(sp), if layer.muted { Icon::SoundOff } else { Icon::Sound }, if layer.muted { T.accent_text } else { c_off });
@@ -1052,7 +1057,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
         for (r, id, salt, label, on) in [(eye, "layer.toggle_visible", "eye", tr!("Show {name}", name = name), layer.visible), (lock, "layer.toggle_lock", "lock", tr!("Lock {name}", name = name), layer.locked), (outl, "layer.toggle_outline", "outline", tr!("Outline {name}", name = name), layer.outline)].into_iter().take(if is_camera { 2 } else { 3 }) {
             let rr = ui.interact(r, ui.scope_id().with((salt, layer.id.0)), Sense::click());
             a11y::control(ui, &rr, Role::CheckBox, &label, Some(on));
-            let rr = if salt == "outline" { rr.on_hover_text(tr!("View as outlines in the layer's colour (on the stage only)")) } else { rr };
+            let rr = if salt == "outline" { rr.on_hover_text(tr!("View as outlines in the layer's colour (on the stage only)")) } else if salt == "lock" && layer.kind == LayerKind::Armature { rr.on_hover_text("Lock Bones editing independently of artwork") } else if salt == "lock" && layer.editor_only { rr.on_hover_text("Lock Effectors editing independently of artwork") } else if salt == "lock" && tl_now.bone_sublayer(layer.id).is_some() { rr.on_hover_text("Lock geometry editing independently of Bones and Effectors") } else { rr };
             if rr.clicked() {
                 if is_inherited && salt == "eye" {
                     app.run("scene.inherit_override", json!({"layer":layer.id.0,"visible":!layer.visible}));
@@ -1062,7 +1067,7 @@ fn show_body(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         if let Some(rect) = t_pose_t {
-            let enabled = layer.layer_rig.as_ref().is_some_and(|r| r.0.t_pose);
+            let enabled = layer.bone_data_at(app.s.frame).is_some_and(|arm| arm.t_pose);
             let rr = ui.interact(rect, ui.scope_id().with(("tpose", layer.id.0)), Sense::click());
             a11y::control(ui, &rr, Role::CheckBox, &tr!("T-pose: {name}", name = name), Some(enabled));
             if rr.on_hover_text(tr!("Edit the authored skeleton and geometry in rest pose; ignore animation until T-pose is turned off")).clicked() {

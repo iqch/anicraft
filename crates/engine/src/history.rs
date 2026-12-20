@@ -355,7 +355,7 @@ pub fn unique_bytes(old: &Document, new: &Document) -> usize {
 
 /// Estimated total bytes of a document (as if nothing were shared). Used for reporting.
 pub fn document_bytes(doc: &Document) -> usize {
-    let empty = Document { puppet_session_id: doc.puppet_session_id, stage: doc.stage, scenes: Vec::new(), library: Vec::new(), native_objects: Default::default(), native_routing: Default::default(), resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), resolved_scene_sources: Vec::new(), resolved_native_objects: Vec::new(), references: Default::default(), sequence: Default::default(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Default::default(), document_class: String::new(), user_metadata: serde_json::Value::Null, publish: Default::default(), aids: doc.aids.clone(), swatches: doc.swatches.clone(), eases: doc.eases.clone(), data: Default::default(), next_id: doc.next_id };
+    let empty = Document { puppet_session_id: doc.puppet_session_id, authoring_preview_symbol: None, stage: doc.stage, scenes: Vec::new(), library: Vec::new(), native_objects: Default::default(), native_routing: Default::default(), resolved_symbols: Vec::new(), resolved_bitmaps: Vec::new(), resolved_scene_sources: Vec::new(), resolved_native_objects: Vec::new(), references: Default::default(), sequence: Default::default(), bitmaps: Vec::new(), sounds: Vec::new(), library_tree: Default::default(), document_class: String::new(), user_metadata: serde_json::Value::Null, publish: Default::default(), aids: doc.aids.clone(), swatches: doc.swatches.clone(), eases: doc.eases.clone(), data: Default::default(), next_id: doc.next_id };
     unique_bytes(doc, &empty)
 }
 

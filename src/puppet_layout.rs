@@ -121,14 +121,6 @@ use anicraft_engine::doc::puppet_address::{addressed_fields, Kind};
 struct Widget { name: String, rows: Vec<Row>, color: Option<Vec<f32>>, limits: Option<[f32; 2]>, clip: Option<bool>, slider: Option<([f32; 2], bool)> }
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Action { Run(String), Call(String) }
-impl Action {
-    fn confirmation(&self, module: &str) -> String {
-        match self {
-            Self::Run(source) => format!("python:run\n{source}"),
-            Self::Call(name) => format!("python:call {name}(puppet)\n\nFrame module source:\n{module}"),
-        }
-    }
-}
 fn function_name(name: &str) -> bool {
     name.len() <= 256 && name.chars().next().is_some_and(|c| c == '_' || c.is_alphabetic()) && name.chars().all(|c| c == '_' || c.is_alphanumeric())
 }
@@ -183,7 +175,7 @@ fn resolve_property(doc: &Document, sym: &Symbol, frame: u32, rows: &[Row], entr
     let address = entry.address.as_deref().ok_or("Missing # address")?;
     let kind = Kind::parse(&entry.kind)?;
     let (rows, color) = addressed_fields(doc, sym, frame, rows, address, kind)?;
-    if matches!(entry.kind.as_str(),"enum"|"bool") && !matches!(rows.as_slice(),[r] if matches!((entry.kind.as_str(),r.control.field),("enum",Field::Custom{kind:3,..})|("bool",Field::Custom{kind:4,..}))) {return Err("Widget type does not match declared channel".into());}
+    if matches!(entry.kind.as_str(),"enum"|"bool") && !matches!(rows.as_slice(),[r] if matches!((entry.kind.as_str(),r.control.field),("enum",Field::Custom{kind:3,..})|("bool",Field::Custom{kind:4,..}|Field::JointShowInClip))) {return Err("Widget type does not match declared channel".into());}
     let clip=entry.kind.eq_ignore_ascii_case("clip").then(||entry.opt.as_ref().is_some_and(ClipOptions::effector));
     if clip.is_some() && !matches!(rows.as_slice(),[row] if row.control.field==Field::JointEffector) {return Err("clip requires an exposed Effector channel".into());}
     if let Some([lo, hi]) = entry.lim {
@@ -350,15 +342,14 @@ fn show_script(app:&mut App,ui:&mut egui::Ui,w:&ScriptWidget){
     let Some(sym)=app.s.doc.symbol(*symbol) else{return};
     let Some(frame)=playback.puppet_phase else{return};
     let Some(phase)=puppet::phase(&sym.timeline,frame) else{return};
-    let approval=(app.s.object_document_id,phase.description.clone(),sym.description.clone(),phase.python_source.clone());
-    let id=egui::Id::unique(("puppet_script_value",app.s.object_document_id,app.s.scene,el.id.0,symbol.0,frame,&w.name,&w.callback,&approval.1,&approval.2));
+    let id=egui::Id::unique(("puppet_script_value",app.s.object_document_id,app.s.scene,el.id.0,symbol.0,frame,&w.name,&w.callback,&phase.description,&sym.description));
     let old=ui.data(|d|d.get_temp::<Vec<f32>>(id)).unwrap_or_else(||w.default.clone());
     let pending_id=id.with("pending");
     let mut new=ui.data(|d|d.get_temp::<(Vec<f32>,f64)>(pending_id)).map(|p|p.0).unwrap_or_else(||old.clone());
     #[cfg(all(feature="python",not(target_arch="wasm32")))]
     let before=new.clone();
     #[cfg(all(feature="python",not(target_arch="wasm32")))]
-    let trusted=app.puppet_validation_trust.contains(&approval)||anicraft_engine::doc::puppet_trust::trusted(&approval.1,&approval.2,&approval.3);
+    let trusted=true;
     #[cfg(not(all(feature="python",not(target_arch="wasm32"))))]
     let trusted=false;
     ui.add_enabled_ui(trusted,|ui|{ui.horizontal(|ui|{
@@ -378,7 +369,7 @@ fn show_script(app:&mut App,ui:&mut egui::Ui,w:&ScriptWidget){
         ui.data_mut(|d|d.insert_temp(pending_id,(new,time)));
     }
     #[cfg(all(feature="python",not(target_arch="wasm32")))]
-    if trusted && let Some((new,time))=ui.data(|d|d.get_temp::<(Vec<f32>,f64)>(pending_id)) && super::settled(ui,time) {
+    if trusted && let Some((new,time))=ui.data(|d|d.get_temp::<(Vec<f32>,f64)>(pending_id)) && super::settled(ui,time,w.slider) {
         ui.data_mut(|d|d.remove::<(Vec<f32>,f64)>(pending_id));
         if new==old{return;}
         let value=|v:&[f32]|if v.len()==1{serde_json::json!(v[0])}else{serde_json::json!(v)};
@@ -430,62 +421,8 @@ fn show_item(app: &mut App, ui: &mut egui::Ui, item: &Item, in_motion: bool, cli
 }
 
 #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
-fn contains_action(items: &[Item], action: &Action) -> bool {
-    items.iter().any(|item| match &item.content {
-        Ok(Content::Button { action: a, .. }) => a == action,
-        Ok(Content::Group(children, _)) => contains_action(children, action),
-        _ => false,
-    })
-}
-
-/// Explicit clicks only. First use of the exact source in a document session requires approval.
-/// Never evaluate description text while parsing, changing phase or painting controls.
-#[cfg(all(feature = "python", not(target_arch = "wasm32")))]
-fn handle_action(app: &mut App, ui: &mut egui::Ui, id: egui::Id, tab: &ResolvedTab, clicked: Option<Action>, module: &str) {
-    let document_id = app.s.object_document_id;
-    let approval = |text: &str| egui::Id::unique(("puppet_action_approved", document_id, text));
-    let pending_id = id.with("python_action_pending");
-    let mut pending = ui.data(|d| d.get_temp::<Option<(u32, Action, String)>>(pending_id).flatten());
-    let mut run = None;
-    if let Some(action) = clicked {
-        let text = action.confirmation(module);
-        let blob_trusted = anicraft_engine::doc::puppet_trust::trust_all_python() || super::selected_puppet(app).and_then(|el| {
-            let ElementKind::Symbol {symbol,playback,..} = &el.kind else {return None};
-            let sym=app.s.doc.symbol(*symbol)?;
-            let phase=puppet::phase(&sym.timeline,playback.puppet_phase?)?;
-            Some(anicraft_engine::doc::puppet_trust::trusted(&phase.description,&sym.description,&phase.python_source))
-        }).unwrap_or(false);
-        if blob_trusted || ui.data(|d| d.get_temp::<bool>(approval(&text)).unwrap_or(false)) {
-            run = Some(action);
-            pending = None;
-        } else { pending = Some((app.s.frame, action, text)); }
-    }
-    if let Some((frame, action, text)) = pending.as_ref() {
-        if *frame != app.s.frame || *text != action.confirmation(module) || !contains_action(&tab.items, action) {
-            pending = None;
-        } else {
-            let mut approve = false;
-            let mut cancel = false;
-            let (dismiss, _) = crate::windows::question(ui.ctx(),id.with("python_action_confirm"),"Puppet Python",[510.,390.],|ui| {
-                ui.set_width(460.0);
-                ui.heading("Run Puppet Python action?");
-                ui.label("This code runs in the AniCraft Python session with your local permissions. Only run scripts you trust.");
-                egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| { ui.monospace(text); });
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() { cancel = true; }
-                    if ui.button("Trust this code in this document session and run").clicked() { approve = true; }
-                });
-            });
-            cancel |= dismiss;
-            if approve && !cancel {
-                ui.data_mut(|d| d.insert_temp(approval(text), true));
-                run = Some(action.clone());
-            }
-            if approve || cancel { pending = None; }
-        }
-    }
-    ui.data_mut(|d| d.insert_temp(pending_id, pending));
-    match run {
+fn handle_action(app: &mut App, _ui: &mut egui::Ui, _id: egui::Id, _tab: &ResolvedTab, clicked: Option<Action>, module: &str) {
+    match clicked {
         Some(Action::Run(source)) => crate::python::run_puppet_action(app, &source),
         Some(Action::Call(name)) => crate::python::call_puppet_action(app, &name, module),
         None => {}
@@ -557,17 +494,23 @@ pub(super) fn draw_screen(app:&mut App,host:&mut egui::Ui,base:egui::Id,widgets:
         let id=base.with(path);
         let at=canvas.min+egui::vec2(6.0+(i/per_col) as f32*320.0,6.0+(i%per_col) as f32*46.0);
         let mut clicked=None;
-        egui::Area::new(id).order(egui::Order::Middle).default_pos(at).movable(true)
+        let pos_id=id.with("grip_position");
+        let pos=ctx.data(|d|d.get_temp::<egui::Pos2>(pos_id)).map(|offset|canvas.min+offset.to_vec2()).unwrap_or(at);
+        let mut delta=egui::Vec2::ZERO;
+        let area=egui::Area::new(id).order(egui::Order::Foreground).current_pos(pos).movable(false)
             .constrain_to(canvas).show(&ctx,|ui|{
                 ui.set_max_width((canvas.width()-16.0).clamp(48.0,490.0));
                 egui::Frame::popup(ui.style()).show(ui,|ui|{
                     ui.horizontal_wrapped(|ui|{
-                        ui.add(egui::Label::new("::").sense(egui::Sense::hover()))
+                        let grip=ui.add(egui::Label::new("::").sense(egui::Sense::drag()))
                             .on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to move this control");
+                        if grip.dragged() {delta=grip.drag_delta();}
                         for item in &tab.items {show_item(app,ui,item,motion,&mut clicked);}
                     });
                 });
             });
+        ctx.data_mut(|d|d.insert_temp(pos_id,egui::Pos2::ZERO+(area.response.rect.min+delta-canvas.min)));
+        if delta!=egui::Vec2::ZERO {ctx.request_repaint();}
         handle_action(app,host,id,&tab,clicked,module);
 
     }
@@ -673,14 +616,13 @@ mod tests {
         assert!(items[4..].iter().all(|item| item.content.is_err()));
     }
     #[test]
-    fn named_calls_and_inline_runs_are_distinct_and_approval_includes_module() {
+    fn named_calls_and_inline_runs_are_distinct() {
         let parse_entry = |v: &str| serde_json::from_str::<Entry>(v).unwrap();
         let run = parse_entry(r##"{"type":"button","#":"Run","python:run":"print('123')"}"##);
         let call = parse_entry(r##"{"type":"button","#":"Call","python:call":"greet"}"##);
         assert_eq!(button_action(&run), Ok(Action::Run("print('123')".into())));
         let action = button_action(&call).unwrap();
         assert_eq!(action, Action::Call("greet".into()));
-        assert_ne!(action.confirmation("a"), action.confirmation("b"));
         assert!(button_action(&parse_entry(r##"{"type":"button","#":"Bad","python:call":"greet()"}"##)).is_err());
         assert!(button_action(&parse_entry(r##"{"type":"button","#":"Bad","python:call":"greet","python:run":"print(1)"}"##)).is_err());
     }

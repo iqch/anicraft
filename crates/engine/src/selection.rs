@@ -196,7 +196,7 @@ impl Session {
     pub fn selectable(&self, layer: LayerId) -> bool {
         let tl = self.timeline();
         let Some(i) = tl.layers.iter().position(|l| l.id == layer) else { return false };
-        if tl.bone_sublayer(layer).is_some_and(|rig| !rig.bone_data().is_some_and(|a| a.t_pose)) { return false; }
+        if tl.bone_sublayer(layer).is_some_and(|rig| rig.bone_data_at(self.frame).is_some_and(|a| !a.is_empty() && !a.t_pose)) { return false; }
         let Some(row) = tl.layers.get(i) else { return false };
         let controller = self.inherited_effector(layer);
         let hydra = !controller && row.locked && self.doc.scenes.get(self.scene).is_some_and(|scene| scene.extension.is_some())

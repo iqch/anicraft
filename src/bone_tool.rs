@@ -48,14 +48,14 @@ pub fn shown(app: &App) -> Vec<Shown> {
         .rev()
         .filter(|(i, l)| l.kind == LayerKind::Armature && l.visible && !tl.hidden_by_folder(*i) && tool_accepts_layer(app, l))
         .filter_map(|(_, l)| {
-            let arm = l.bone_data()?;
+            let arm = l.bone_data_at(app.s.frame)?;
             // Exactly the same final pose as the host artwork: bone keys,
             // springs, Pinned/Sticky and clip-driven joint effectors. Without
             // this, a clip can deform the artwork while the visible skeleton
             // (and hit testing) remains frozen at its keyed pose.
             let (_, els) = evaluate_shown(l, app.s.frame, None, app.s.doc.stage.fps)?;
             let pose = anicraft_engine::doc::layer_rig_pose(&app.s.doc, tl, l, l.parent.unwrap_or(l.id), app.s.frame);
-            Some(Shown { layer: l.id, color: to_color32(l.color), opacity: arm.display_opacity, width: arm.display_width, locked: l.locked || tl.locked_by_folder(l.id) || l.parent.and_then(|parent| tl.layer(parent)).is_some_and(|parent| parent.locked), bones: armature::bones_at(arm, &els, &pose) })
+            Some(Shown { layer: l.id, color: to_color32(l.color), opacity: arm.display_opacity, width: arm.display_width, locked: l.locked || tl.locked_by_folder(l.id), bones: armature::bones_at(arm, &els, &pose) })
         })
         .collect()
 }
@@ -99,7 +99,7 @@ pub enum RigPick {
 /// bone child). Look at all visible endpoints rather than only bone tails.
 pub fn hit_joint(app: &App, xf: Xf, p: Pos2) -> Option<(LayerId, ElementId)> {
     for s in shown(app).iter().rev().filter(|s| !s.locked && s.opacity > 0.001) {
-        let Some(arm) = app.s.timeline().layer(s.layer).filter(|l| l.is_layer_rig()).and_then(|l| l.bone_data()) else { continue };
+        let Some(arm) = app.s.timeline().layer(s.layer).filter(|l| l.is_layer_rig_at(app.s.frame)).and_then(|l| l.bone_data_at(app.s.frame)) else { continue };
         let mut nearest: Option<(ElementId, f32)> = None;
         for at in &s.bones {
             let Some(bone) = arm.bone(at.id) else { continue };
@@ -195,7 +195,7 @@ fn bone_guide_color(color: Color32, opacity: f32, picked: bool) -> Color32 {
 /// Springs remain explicit hit targets; clicking their arcs never drags the bones.
 fn hit_angle_link(app: &App, xf: Xf, p: Pos2) -> Option<(LayerId, u64)> {
     for shown in shown(app).iter().rev().filter(|shown| !shown.locked && shown.opacity > 0.001) {
-        let Some(arm) = app.s.timeline().layer(shown.layer).and_then(|layer| layer.bone_data()) else { continue };
+        let Some(arm) = app.s.timeline().layer(shown.layer).and_then(|layer| layer.bone_data_at(app.s.frame)) else { continue };
         for (index, link) in arm.angle_links.iter().enumerate() {
             if spring_arc(arm, &shown.bones, link, index, xf).is_some_and(|curve| curve.windows(2).any(|edge| segment_distance(p, edge[0], edge[1]) <= 7.5)) {
                 return Some((shown.layer, link.id));
@@ -213,10 +213,10 @@ fn segment_distance(p: Pos2, a: Pos2, b: Pos2) -> f32 {
 
 /// What a Bone tool press can start a bone on: an instance, a shape on a normal layer, or a
 /// shape of an armature.
-fn rig_target(l: &Layer, e: &Element) -> bool {
+fn rig_target(app: &App, l: &Layer, e: &Element) -> bool {
     match e.kind {
         ElementKind::Symbol { .. } => true,
-        ElementKind::Shape(_) => l.kind == LayerKind::Normal || l.bone_data().is_some_and(|a| a.contains(e.id)),
+        ElementKind::Shape(_) => l.kind == LayerKind::Normal || l.bone_data_at(app.s.frame).is_some_and(|a| a.contains(e.id)),
         _ => false,
     }
 }
@@ -260,7 +260,7 @@ pub fn select(app: &mut App, layer: LayerId, bone: Option<BoneId>) {
         app.run("layer.select", json!({"layer": layer.0}));
     }
     // (A bone inside a shape moves points, and a bone into a whole shape has no such look.)
-    let child = bone.and_then(|b| app.s.timeline().layer(layer).and_then(|l| l.bone_data()).and_then(|a| a.bone(b)).filter(|b| b.shape.is_none()).map(|b| b.child));
+    let child = bone.and_then(|b| app.s.timeline().layer(layer).and_then(|l| l.bone_data_at(app.s.frame)).and_then(|a| a.bone(b)).filter(|b| b.shape.is_none()).map(|b| b.child));
     if let Some(child) = child.filter(|c| is_shape(app, *c) == Some(false)) {
         app.run("element.select", json!({"ids": [child.0], "layer": layer.0}));
     }
@@ -269,8 +269,8 @@ pub fn select(app: &mut App, layer: LayerId, bone: Option<BoneId>) {
 /// Select a node, not one of the bones touching it. In particular this works
 /// at a layer rig's root where no incoming bone exists.
 pub fn select_joint(app: &mut App, layer: LayerId, joint: ElementId) {
-    let exists = app.s.timeline().layer(layer).and_then(|l| l.bone_data()).is_some_and(|arm| arm.contains(joint));
-    if !exists || !app.s.timeline().layer(layer).is_some_and(Layer::is_layer_rig) { return; }
+    let exists = app.s.timeline().layer(layer).and_then(|l| l.bone_data_at(app.s.frame)).is_some_and(|arm| arm.contains(joint));
+    if !exists || !app.s.timeline().layer(layer).is_some_and(|l|l.is_layer_rig_at(app.s.frame)) { return; }
     app.bone_sel = None;
     app.bone_multi.clear();
     app.angle_link_sel = None;
@@ -281,7 +281,7 @@ pub fn select_joint(app: &mut App, layer: LayerId, joint: ElementId) {
 
 /// Select an independent angle spring. Its two bones stay intact.
 pub fn select_link(app: &mut App, layer: LayerId, id: u64) {
-    if !app.s.timeline().layer(layer).and_then(|l| l.bone_data()).is_some_and(|arm| arm.angle_links.iter().any(|link| link.id == id)) { return; }
+    if !app.s.timeline().layer(layer).and_then(|l| l.bone_data_at(app.s.frame)).is_some_and(|arm| arm.angle_links.iter().any(|link| link.id == id)) { return; }
     app.bone_sel = None;
     app.bone_multi.clear();
     app.joint_sel = None;
@@ -293,7 +293,7 @@ pub fn select_link(app: &mut App, layer: LayerId, id: u64) {
 /// Ctrl-click toggles a bone without manipulating its animation or the other
 /// selected bones. Exactly two bones may be linked by the Properties command.
 fn toggle_bone(app: &mut App, layer: LayerId, id: BoneId) {
-    let same_layer = app.bone_sel.is_some_and(|current| app.s.timeline().layer(layer).and_then(|l| l.bone_data()).is_some_and(|arm| arm.bone(current).is_some()));
+    let same_layer = app.bone_sel.is_some_and(|current| app.s.timeline().layer(layer).and_then(|l| l.bone_data_at(app.s.frame)).is_some_and(|arm| arm.bone(current).is_some()));
     if !same_layer || app.angle_link_sel.is_some() { app.bone_multi.clear(); }
     if app.bone_multi.is_empty() { if same_layer { if let Some(current) = app.bone_sel { app.bone_multi.push(current); } } }
     if let Some(index) = app.bone_multi.iter().position(|bone| *bone == id) { app.bone_multi.remove(index); }
@@ -354,7 +354,7 @@ pub fn geometry_editable(app: &App, layer_id: LayerId) -> bool {
     if app.s.inherited_effector(layer_id) { return layer.editor_only; }
     if layer.locked || timeline.locked_by_folder(layer_id) { return false; }
     if let Some(skeleton) = timeline.bone_sublayer(layer_id) {
-        return skeleton.bone_data().is_some_and(|arm| arm.t_pose);
+        return skeleton.bone_data_at(app.s.frame).is_none_or(|arm| arm.is_empty() || arm.t_pose);
     }
     layer.kind != LayerKind::Armature
 }
@@ -374,8 +374,8 @@ pub fn attraction_hit(app: &App, xf: Xf, point: Pos2) -> Option<(BoneId, bool, b
     let id = app.bone_sel?;
     let shown = shown(app).into_iter().find(|s| !s.locked && s.bones.iter().any(|b| b.id == id))?;
     let layer = app.s.timeline().layer(shown.layer)?;
-    let arm = layer.bone_data()?;
-    if !layer.is_layer_rig() || !arm.t_pose { return None; }
+    let arm = layer.bone_data_at(app.s.frame)?;
+    if !layer.is_layer_rig_at(app.s.frame) || !arm.t_pose { return None; }
     let model = arm.bone(id)?;
     let at = shown.bones.iter().find(|b| b.id == id)?;
     [(false, false, model.attraction_head), (true, false, model.attraction_tail),
@@ -395,8 +395,8 @@ pub fn falloff_hit(app: &App, xf: Xf, press: Pos2) -> Option<BoneId> {
     if app.bone_draft.is_some() { return None; }
     if let Some((layer, joint)) = app.joint_sel {
         let rig = app.s.timeline().layer(layer)?;
-        let arm = rig.bone_data()?;
-        if rig.is_layer_rig() && arm.t_pose {
+        let arm = rig.bone_data_at(app.s.frame)?;
+        if rig.is_layer_rig_at(app.s.frame) && arm.t_pose {
             let driver = arm.bones.iter().find(|b| b.parent == joint).or_else(|| arm.bones.iter().find(|b| b.child == joint))?.id;
             let center = joint_rest(arm, joint)?;
             let circle = armature::pushup_circles(arm, &[], &anicraft_engine::doc::Pose::default()).into_iter()
@@ -427,7 +427,7 @@ fn volume_grip(circle: &BoneAt) -> Vec2 {
 fn pushup_radius_hit(app: &App, xf: Xf, press: Pos2) -> Option<(LayerId, ElementId)> {
     let (layer, joint) = app.joint_sel?;
     let rig = app.s.timeline().layer(layer)?;
-    let arm = rig.bone_data().filter(|arm| rig.is_layer_rig() && arm.t_pose)?;
+    let arm = rig.bone_data_at(app.s.frame).filter(|arm| rig.is_layer_rig_at(app.s.frame) && arm.t_pose)?;
     let center = joint_rest(arm, joint)?;
     let circle = armature::pushup_circles(arm, &[], &anicraft_engine::doc::Pose::default()).into_iter()
         .find(|circle| circle.head.distance(center) < 0.1)?;
@@ -450,7 +450,7 @@ fn falloff_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
 /// rotation stays available in both T-pose and animated modes.
 fn joint_rotation_handle(app: &App, xf: Xf) -> Option<(LayerId, ElementId, Pos2)> {
     let (layer, joint) = app.joint_sel?;
-    let arm = app.s.timeline().layer(layer)?.bone_data()?;
+    let arm = app.s.timeline().layer(layer)?.bone_data_at(app.s.frame)?;
     if !arm.is_layer_rig() { return None; }
     let center = shown(app).iter().find(|shown| shown.layer == layer)?.bones.iter().find_map(|at| {
         let bone = arm.bone(at.id)?;
@@ -472,8 +472,8 @@ fn joint_rotation_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag>
 
 pub fn tpose_joint_drag(app: &mut App, xf: Xf, press: Pos2, subtree: bool) -> Option<Drag> {
     let (layer, joint) = hit_joint(app, xf, press)?;
-    let rig = app.s.timeline().layer(layer)?.bone_data()?;
-    if !app.s.timeline().layer(layer)?.is_layer_rig() || !rig.t_pose { return None; }
+    let rig = app.s.timeline().layer(layer)?.bone_data_at(app.s.frame)?;
+    if !app.s.timeline().layer(layer)?.is_layer_rig_at(app.s.frame) || !rig.t_pose { return None; }
     let (bone, end) = joint_handle(rig, joint)?;
     let rest = joint_rest(rig, joint)?;
     let pressed = xf.to_stage(press);
@@ -486,7 +486,7 @@ pub fn tpose_joint_drag(app: &mut App, xf: Xf, press: Pos2, subtree: bool) -> Op
 fn legacy_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Drag {
     if let Some(d) = falloff_drag_start(app, xf, press) { return d; }
     if let Some((layer, parent, Part::End)) = hit(app, xf, press) {
-        let Some(bone) = app.s.timeline().layer(layer).and_then(|l| l.bone_data()).and_then(|arm| arm.bone(parent)) else { return Drag::None; };
+        let Some(bone) = app.s.timeline().layer(layer).and_then(|l| l.bone_data_at(app.s.frame)).and_then(|arm| arm.bone(parent)) else { return Drag::None; };
         let Some(at) = shown(app).into_iter().find(|s| s.layer == layer).and_then(|s| s.bones.into_iter().find(|b| b.id == parent)) else { return Drag::None; };
         let head = pos2(at.tail.x, at.tail.y);
         if let Some(native) = bone.native {
@@ -511,7 +511,7 @@ fn legacy_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Drag {
         }
         return Drag::None;
     }
-    if let Some((_, from)) = item_at(app, point, 3.0 / xf.zoom.max(1e-3), None, rig_target) {
+    if let Some((_, from)) = item_at(app, point, 3.0 / xf.zoom.max(1e-3), None, |l,e| rig_target(app,l,e)) {
         return Drag::Bone { from, parent: None, head, cur: head };
     }
     Drag::None
@@ -569,10 +569,10 @@ pub fn draft_click(app: &mut App, xf: Xf, screen: Pos2) {
         app.status_ok(tr!("Select an artwork layer, or its Bones sublayer, to construct an armature."));
         return;
     };
-    let rig = app.s.timeline().bone_sublayer(host).and_then(|l| l.bone_data());
+    let rig = app.s.timeline().bone_sublayer(host).and_then(|l| l.bone_data_at(app.s.frame));
     let start_joint = app.joint_sel.and_then(|(layer, joint)| {
         app.s.timeline().bone_sublayer(host).filter(|l| l.id == layer)
-            .and_then(|l| l.bone_data()).filter(|a| a.contains(joint)).map(|_| joint)
+            .and_then(|l| l.bone_data_at(app.s.frame)).filter(|a| a.contains(joint)).map(|_| joint)
     });
     let parent = if start_joint.is_some() { None } else {
         app.bone_sel.and_then(|id| rig.and_then(|a| a.bone(id).filter(|b| b.layer_joint).map(|b| (id, b.tail))))
@@ -743,7 +743,7 @@ pub fn select_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
     if let Some(d) = falloff_drag_start(app, xf, press) { return Some(d); }
     if let Some(d) = tpose_joint_drag(app, xf, press, false) { return Some(d); }
     if let Some((layer, joint)) = hit_joint(app, xf, press) {
-        let rig = app.s.timeline().layer(layer).and_then(|l| l.bone_data())?;
+        let rig = app.s.timeline().layer(layer).and_then(|l| l.bone_data_at(app.s.frame))?;
         let modern = rig.is_layer_rig() && !rig.t_pose;
         let pinned = rig.joint_pinned(joint);
         let world = shown(app).iter().find(|s| s.layer == layer).and_then(|s| {
@@ -762,7 +762,7 @@ pub fn select_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
     // In LayerRig animation mode, the body rotates only that bone. It must
     // not be passed to bone.solve, which would pull its end with IK instead.
     if let Some((layer, bone, Part::Body)) = hit(app, xf, press) {
-        let rig = app.s.timeline().layer(layer).and_then(|l| l.bone_data())?;
+        let rig = app.s.timeline().layer(layer).and_then(|l| l.bone_data_at(app.s.frame))?;
         if rig.is_layer_rig() {
             let can_rotate = !rig.t_pose && !armature::movable_chain(rig, bone).is_empty();
             let head = shown(app).iter().find(|s| s.layer == layer)
@@ -783,7 +783,7 @@ pub fn select_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
         // make the chain jump, #239); on the joint a root's bone starts at, the armature moves.
         Some((layer, id, Part::Body)) => {
             let l = tl.layer(layer)?;
-            let arm = l.bone_data()?;
+            let arm = l.bone_data_at(app.s.frame)?;
             let (_, els) = evaluate_layer_elements(l, app.s.frame)?;
             let pose = armature::pose_at(l, app.s.frame).unwrap_or_default();
             let from_root = arm.bone(id).is_some_and(|b| arm.bone_into(b.parent).is_none());
@@ -795,9 +795,9 @@ pub fn select_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
             }
         }
         None => {
-            let (layer, el) = item_at(app, sp, 3.0 / xf.zoom.max(1e-3), None, rig_target).filter(|(l, _)| tl.layer(*l).is_some_and(|l| l.kind == LayerKind::Armature))?;
+            let (layer, el) = item_at(app, sp, 3.0 / xf.zoom.max(1e-3), None, |l,e| rig_target(app,l,e)).filter(|(l, _)| tl.layer(*l).is_some_and(|l| l.kind == LayerKind::Armature))?;
             let l = tl.layer(layer)?;
-            let into = l.bone_data().and_then(|a| a.bone_into(el)).map(|b| b.id);
+            let into = l.bone_data_at(app.s.frame).and_then(|a| a.bone_into(el)).map(|b| b.id);
             // The point grabbed, in the instance's own space: it follows the pointer.
             let w = evaluate_layer_elements(l, app.s.frame).and_then(|(_, els)| els.iter().find(|e| e.id == el).map(|e| e.transform))?;
             (layer, into, w.inverse().map(|m| m.apply(sp)))
@@ -806,7 +806,7 @@ pub fn select_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
     match bone {
         Some(id) => {
             select(app, layer, Some(id));
-            let arm = app.s.timeline().layer(layer).and_then(|l| l.bone_data().cloned()).map(std::sync::Arc::new)?;
+            let arm = app.s.timeline().layer(layer).and_then(|l| l.bone_data_at(app.s.frame).cloned()).map(std::sync::Arc::new)?;
             if armature::movable_chain(&arm, id).is_empty() {
                 app.status_ok(tr!("That bone is pinned (or hangs from a pinned bone): unpin it in Properties to drag it."));
                 return Some(Drag::None);
@@ -869,7 +869,7 @@ pub fn drag_to(app: &mut App, drag: &mut Drag, c: Pos2) {
         },
         Drag::PushupFalloff { bone } => {
             if let Some((layer, joint)) = app.joint_sel {
-                if let Some(arm) = app.s.timeline().layer(layer).and_then(|l| l.bone_data()) {
+                if let Some(arm) = app.s.timeline().layer(layer).and_then(|l| l.bone_data_at(app.s.frame)) {
                     if let Some(center) = joint_rest(arm, joint) {
                         let radius = (Vec2::new(c.x, c.y) - center).length().clamp(1.0, armature::MAX_PUSHUP_RADIUS);
                         app.run("bone.set_pushup", json!({"joint":joint.0,"layer":layer.0,"falloff_radius":radius}));
@@ -881,7 +881,7 @@ pub fn drag_to(app: &mut App, drag: &mut Drag, c: Pos2) {
             }
         }
         Drag::PushupRadius { layer, joint } => {
-            if let Some(arm) = app.s.timeline().layer(*layer).and_then(|l| l.bone_data()) {
+            if let Some(arm) = app.s.timeline().layer(*layer).and_then(|l| l.bone_data_at(app.s.frame)) {
                 if let Some(center) = joint_rest(arm, *joint) {
                     let radius = (Vec2::new(c.x, c.y) - center).length().clamp(1.0, armature::MAX_PUSHUP_RADIUS);
                     app.run("bone.set_pushup", json!({"joint":joint.0,"layer":layer.0,"radius":radius}));
@@ -971,13 +971,13 @@ fn joint_navigation(arm: &Armature, node: ElementId, direction: Key) -> Option<E
 
 fn navigate(app: &mut App, direction: Key) -> bool {
     if let Some((layer, node)) = app.joint_sel {
-        let next = app.s.timeline().layer(layer).and_then(|l| l.bone_data())
+        let next = app.s.timeline().layer(layer).and_then(|l| l.bone_data_at(app.s.frame))
             .and_then(|arm| joint_navigation(arm, node, direction));
         if let Some(next) = next { select_joint(app, layer, next); return true; }
         return false;
     }
     let Some(id) = app.bone_sel else { return false; };
-    let result = app.s.timeline().layers.iter().find_map(|l| l.bone_data()
+    let result = app.s.timeline().layers.iter().find_map(|l| l.bone_data_at(app.s.frame)
         .and_then(|arm| arm.bone(id).and_then(|_| bone_navigation(arm, id, direction))).map(|node| (l.id, node)));
     match result {
         Some((layer, RigNode::Joint(node))) => { select_joint(app, layer, node); true },
@@ -1035,20 +1035,19 @@ pub fn upkeep(app: &mut App) {
     let filter_system = matches!(app.tool, Tool::Bone | Tool::Bind);
     let visible = |id: LayerId| tl.layers.iter().position(|layer| layer.id == id).is_some_and(|i| {
         (!filter_system || system.accepts(tl.layers[i].is_layer_rig())) && tl.layers[i].visible && !tl.layers[i].locked && !tl.hidden_by_folder(i) && !tl.locked_by_folder(id)
-            && !tl.layers[i].parent.and_then(|parent| tl.layer(parent)).is_some_and(|parent| parent.locked)
     });
     if let Some(id) = app.bone_sel {
-        if !tl.layers.iter().any(|l| visible(l.id) && l.kind == LayerKind::Armature && l.bone_data().is_some_and(|a| a.bone(id).is_some())) {
+        if !tl.layers.iter().any(|l| visible(l.id) && l.kind == LayerKind::Armature && l.bone_data_at(app.s.frame).is_some_and(|a| a.bone(id).is_some())) {
             app.bone_sel = None;
         }
     }
-    app.bone_multi.retain(|id| tl.layers.iter().any(|l| visible(l.id) && l.bone_data().is_some_and(|arm| arm.bone(*id).is_some())));
+    app.bone_multi.retain(|id| tl.layers.iter().any(|l| visible(l.id) && l.bone_data_at(app.s.frame).is_some_and(|arm| arm.bone(*id).is_some())));
     if app.bone_sel.is_none() { app.bone_multi.clear(); }
     if let Some((layer, id)) = app.angle_link_sel {
-        if !visible(layer) || !tl.layer(layer).and_then(|l| l.bone_data()).is_some_and(|arm| arm.angle_links.iter().any(|link| link.id == id)) { app.angle_link_sel = None; }
+        if !visible(layer) || !tl.layer(layer).and_then(|l| l.bone_data_at(app.s.frame)).is_some_and(|arm| arm.angle_links.iter().any(|link| link.id == id)) { app.angle_link_sel = None; }
     }
     if let Some((layer, joint)) = app.joint_sel {
-        if !visible(layer) || !tl.layer(layer).and_then(|l| l.bone_data()).is_some_and(|arm| arm.contains(joint)) {
+        if !visible(layer) || !tl.layer(layer).and_then(|l| l.bone_data_at(app.s.frame)).is_some_and(|arm| arm.contains(joint)) {
             app.joint_sel = None;
         }
     }
@@ -1060,7 +1059,7 @@ pub fn upkeep(app: &mut App) {
 fn key_changes(layer: &Layer, frame: u32) -> (std::collections::HashSet<BoneId>, std::collections::HashSet<ElementId>) {
     let mut bones = std::collections::HashSet::new();
     let mut joints = std::collections::HashSet::new();
-    let Some(arm) = layer.bone_data().filter(|a| !a.t_pose) else { return (bones, joints); };
+    let Some(arm) = layer.bone_data_at(frame).filter(|a| !a.t_pose) else { return (bones, joints); };
     let Some(index) = layer.keyframe_starting_at(frame) else { return (bones, joints); };
     let neutral = armature::Pose::default();
     let now = &layer.keyframes[index].pose;
@@ -1089,7 +1088,7 @@ fn key_changes(layer: &Layer, frame: u32) -> (std::collections::HashSet<BoneId>,
 fn changed_effector_keys(app: &App) -> std::collections::HashSet<ElementId> {
     let mut changed = std::collections::HashSet::new();
     let tl = app.s.timeline();
-    let clips: std::collections::HashSet<_> = tl.layers.iter().filter_map(|l| l.bone_data().filter(|a| !a.t_pose))
+    let clips: std::collections::HashSet<_> = tl.layers.iter().filter_map(|l| l.bone_data_at(app.s.frame).filter(|a| !a.t_pose))
         .flat_map(|arm| arm.joint_effectors.iter().map(|item| item.clip)).collect();
     if clips.is_empty() { return changed; }
     for layer in &tl.layers {
@@ -1113,28 +1112,29 @@ fn reset_target(app: &App) -> Option<(serde_json::Value, bool)> {
         && layer.keyframe_starting_at(app.s.frame).is_some();
     if let Some((lid,joint)) = app.joint_sel {
         let layer = tl.layer(lid)?;
-        let arm = layer.bone_data().filter(|a| a.is_layer_rig() && a.contains(joint))?;
+        let arm = layer.bone_data_at(app.s.frame).filter(|a| a.is_layer_rig() && a.contains(joint))?;
         return Some((json!({"layer":lid.0,"joint":joint.0}), ready(layer) && !arm.t_pose));
     }
     if let Some(id) = app.bone_sel {
-        let layer = tl.layers.iter().find(|l| l.bone_data().is_some_and(|a| a.bone(id).is_some()))?;
-        let arm = layer.bone_data()?;
+        let layer = tl.layers.iter().find(|l| l.bone_data_at(app.s.frame).is_some_and(|a| a.bone(id).is_some()))?;
+        let arm = layer.bone_data_at(app.s.frame)?;
         let ids = if app.bone_multi.is_empty() { vec![id.0] } else { app.bone_multi.iter().map(|b| b.0).collect() };
         return Some((json!({"layer":layer.id.0,"bones":ids}), ready(layer) && !arm.t_pose));
     }
     let mut selected = app.s.selection.iter();
     let (lid,clip) = selected.next()?;
     if selected.next().is_some() { return None; }
-    let mut owners = tl.layers.iter().filter_map(|l| l.bone_data()).filter(|a| a.joint_effectors.iter().any(|e| e.clip == clip));
+    let mut owners = tl.layers.iter().filter_map(|l| l.bone_data_at(app.s.frame)).filter(|a| a.joint_effectors.iter().any(|e| e.clip == clip));
     let owner = owners.next()?;
     let unique = owners.next().is_none() && owner.joint_effectors.iter().filter(|e| e.clip == clip).count() == 1;
     Some((json!({"layer":lid.0,"clip":clip.0}), ready(tl.layer(lid)?) && !owner.t_pose && unique))
 }
 
 pub fn reset_button(app: &mut App, ui: &mut egui::Ui) -> bool {
-    let Some((params, enabled)) = reset_target(app) else { return false; };
+    let Some((mut params, enabled)) = reset_target(app) else { return false; };
     if ui.add_enabled(enabled, egui::Button::new(tr!("Reset to T-pose")))
-        .on_hover_text(tr!("Reset selected pose channels at this key only. Rest geometry, other keys and constraints are unchanged.")).clicked() {
+        .on_hover_text(tr!("Reset this branch and its effectors at the current key. Hold Ctrl to reset only the selected target. Rest geometry and other keys are unchanged.")).clicked() {
+        params["subtree"] = json!(!ui.input(|i| i.modifiers.ctrl));
         app.run("bone.reset_pose", params);
         return true;
     }
@@ -1143,6 +1143,11 @@ pub fn reset_button(app: &mut App, ui: &mut egui::Ui) -> bool {
 
 /// The bones of every visible armature, and the bone being drawn.
 pub fn draw(app: &App, painter: &egui::Painter, xf: Xf) {
+    for &(head, tail, a, b, opacity, width) in &app.s.display_list().clip_bones {
+        if opacity > 0.001 {
+            wedge_gradient(painter, xf.to_screen(head), xf.to_screen(tail), bone_guide_color(to_color32(a), opacity, false), bone_guide_color(to_color32(b), opacity, false), false, width);
+        }
+    }
     draw_tpose_onion(app, painter, xf);
     draw_selected_weights(app, painter, xf);
     draw_joint_pushup_coverage(app, painter, xf);
@@ -1154,7 +1159,7 @@ pub fn draw(app: &App, painter: &egui::Painter, xf: Xf) {
     let changes: std::collections::HashMap<_,_> = visible.iter().filter_map(|s| {
         let layer = app.s.timeline().layer(s.layer)?;
         let (bones,mut joints) = key_changes(layer,app.s.frame);
-        if let Some(arm) = layer.bone_data().filter(|a| !a.t_pose) {
+        if let Some(arm) = layer.bone_data_at(app.s.frame).filter(|a| !a.t_pose) {
             joints.extend(arm.joint_effectors.iter().filter(|e| effector_changes.contains(&e.clip)).map(|e| e.joint));
         }
         Some((s.layer,(bones,joints)))
@@ -1162,7 +1167,7 @@ pub fn draw(app: &App, painter: &egui::Painter, xf: Xf) {
     for s in visible.iter().filter(|s| s.opacity > 0.001) {
         for b in &s.bones {
             let picked = app.bone_sel == Some(b.id) || app.bone_multi.contains(&b.id);
-            let arm = app.s.timeline().layer(s.layer).and_then(|l| l.bone_data());
+            let arm = app.s.timeline().layer(s.layer).and_then(|l| l.bone_data_at(app.s.frame));
             let model = arm.and_then(|arm| arm.bone(b.id));
             let modern = arm.is_some_and(|arm| arm.is_layer_rig());
             let head = if modern { model.and_then(|m| arm.and_then(|a| a.joint_color(m.parent))) }
@@ -1186,7 +1191,7 @@ pub fn draw(app: &App, painter: &egui::Painter, xf: Xf) {
     }
     // Minimal arcs between each connected pair, rather than large circular icons.
     for shown in visible.iter().filter(|shown| shown.opacity > 0.001) {
-        let Some(arm) = app.s.timeline().layer(shown.layer).and_then(|layer| layer.bone_data()) else { continue };
+        let Some(arm) = app.s.timeline().layer(shown.layer).and_then(|layer| layer.bone_data_at(app.s.frame)) else { continue };
         for (index, link) in arm.angle_links.iter().enumerate() {
             let Some(curve) = spring_arc(arm, &shown.bones, link, index, xf) else { continue };
             let picked = app.angle_link_sel == Some((shown.layer, link.id));
@@ -1205,7 +1210,7 @@ pub fn draw(app: &App, painter: &egui::Painter, xf: Xf) {
     // Joint selection is independent of bone selection. A ring, not the
     // filled wedge, marks the root and all other selected joints.
     for s in visible.iter().filter(|s| s.opacity > 0.001) {
-        let Some(arm) = app.s.timeline().layer(s.layer).and_then(|l| l.bone_data()) else { continue };
+        let Some(arm) = app.s.timeline().layer(s.layer).and_then(|l| l.bone_data_at(app.s.frame)) else { continue };
         let mut marked = std::collections::HashSet::new();
         for b in &s.bones {
             let Some(model) = arm.bone(b.id) else { continue };
@@ -1235,7 +1240,7 @@ pub fn draw(app: &App, painter: &egui::Painter, xf: Xf) {
     }
     if let Some((layer, joint)) = app.joint_sel.filter(|(layer, _)| visible.iter().any(|s| s.layer == *layer && s.opacity > 0.001)) {
         if let Some(bones) = app.s.timeline().layer(layer) {
-            if let Some(arm) = bones.bone_data().filter(|a| a.is_layer_rig()) {
+            if let Some(arm) = bones.bone_data_at(app.s.frame).filter(|a| a.is_layer_rig()) {
                 let current_joint = visible.iter().find(|s| s.layer == layer).and_then(|s| {
                     s.bones.iter().find_map(|at| {
                         let model = arm.bone(at.id)?;
@@ -1276,16 +1281,18 @@ pub fn draw(app: &App, painter: &egui::Painter, xf: Xf) {
 /// only snapshots authored geometry (once per edit), never runs a geodesic
 /// distance field while a native control is under the mouse.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct PreviewKey { layer: LayerId, frame: u32, document_id: u64, generation: u64, method: u8, iterations: u16, width_bits: u32 }
+struct PreviewKey { symbol: Option<anicraft_engine::doc::SymbolId>, layer: LayerId, frame: u32, document_id: u64, generation: u64, method: u8, iterations: u16, width_bits: u32 }
 
 struct PreviewResult {
     key: PreviewKey,
     controls: Vec<(Vec2, anicraft_engine::doc::skin::Binding)>,
+    native_controls: Vec<(usize, Vec2)>,
 }
 
 struct PreviewTask {
     key: PreviewKey,
     host: Layer,
+    arm: armature::Armature,
     natives: Vec<anicraft_engine::doc::NativeNurbsObject>,
     segments: Vec<(BoneId, Vec2, Vec2)>,
     captures: Vec<anicraft_engine::doc::skin::Capture>,
@@ -1329,51 +1336,64 @@ pub fn set_binding_preview_dragging(editing: bool) {
 
 fn preview_task(app: &App, key: PreviewKey) -> Option<PreviewTask> {
     let layer = app.s.timeline().layer(key.layer)?;
-    let arm = layer.bone_data().filter(|arm| arm.t_pose && arm.is_layer_rig())?;
+    let arm = layer.bone_data_at(app.s.frame).filter(|arm| arm.is_layer_rig())?;
     let host = app.s.timeline().layer(layer.parent?)?;
     if !host.visible { return None; }
     let segments = armature::layer_segments(arm);
     if segments.is_empty() { return None; }
     let captures = armature::layer_captures(arm);
     let natives = app.s.doc.native_objects.iter()
-        .filter(|obj| obj.visible && obj.owner == anicraft_engine::doc::NativeOwner::Layer(host.id)).cloned().collect();
-    Some(PreviewTask { key, host: host.clone(), natives, segments, captures, method: arm.skinning_method, harmonic_iterations: arm.harmonic_iterations, harmonic_open_width: arm.harmonic_open_width })
+        .filter(|obj| obj.visible && obj.owner == anicraft_engine::doc::NativeOwner::Layer(host.id) && (!obj.keyed || host.displayed_frame(key.frame).and_then(|f| host.keyframe_at(f)).is_some_and(|k| k.native_ids.contains(&obj.id)))).cloned().collect();
+    Some(PreviewTask { key, host: host.clone(), arm: (*arm).clone(), natives, segments, captures, method: arm.skinning_method, harmonic_iterations: arm.harmonic_iterations, harmonic_open_width: arm.harmonic_open_width })
 }
 
 fn calculate_preview(task: PreviewTask) -> PreviewResult {
     let mut controls = Vec::new();
+    let mut native_controls = Vec::new();
+    let regions = anicraft_engine::doc::skin::BindRegionFields::new(&task.arm);
     if let Some((_, elements)) = evaluate_layer_elements(&task.host, task.key.frame) {
         for element in elements.iter() {
             if let ElementKind::Shape(shape) = &element.kind {
-                let bindings = if task.method == armature::SkinningMethod::Harmonic {
+                let mut bindings = if task.method == armature::SkinningMethod::Harmonic {
                     anicraft_engine::doc::skin::harmonic_path_bindings_with_capture(&shape.path, &element.transform, shape.fill_rule, shape.fill.is_some(), shape.stroke.as_ref().map(|s| s.width), &task.segments, &task.captures, task.harmonic_iterations, task.harmonic_open_width)
                 } else if shape.fill.is_some() {
                     anicraft_engine::doc::skin::geodesic_filled_path_bindings_with_capture(&shape.path, &element.transform, shape.fill_rule, &task.segments, &task.captures)
                 } else {
                     anicraft_engine::doc::skin::geodesic_path_bindings_with_capture(&shape.path, &element.transform, &task.segments, &task.captures)
                 };
-                controls.extend(anicraft_engine::doc::skin::anchors(&shape.path).into_iter().zip(bindings).map(|(point, binding)| (element.transform.apply(point), binding)));
+                let sites: Vec<_> = anicraft_engine::doc::skin::anchors(&shape.path).into_iter().map(|point| element.transform.apply(point)).collect();
+                regions.apply(sites.iter().copied(), &mut bindings);
+                controls.extend(sites.into_iter().zip(bindings));
             }
         }
     }
     for object in &task.natives {
-        let Ok((sampled, file)) = object.sampled(task.key.frame as f32 + 1.0, None) else { continue };
+        let Ok((sampled, file)) = object.sampled(task.host.display_clock(task.key.frame).unwrap_or(task.key.frame) as f32 + 1.0, None) else { continue };
         if file.curve(file.root).is_none() { continue; }
         let Ok(refined) = anicraft_engine::doc::native_motion::layer_root_bind_geometry(&file, &sampled) else { continue };
-        let Ok((sites, bindings)) = anicraft_engine::doc::native_motion::layer_curve_sites_and_bindings_with_capture(&refined, &sampled, &task.segments, &task.captures, task.method, task.harmonic_iterations, task.harmonic_open_width) else { continue };
+        let Ok((sites, mut bindings)) = anicraft_engine::doc::native_motion::layer_curve_sites_and_bindings_with_capture(&refined, &sampled, &task.segments, &task.captures, task.method, task.harmonic_iterations, task.harmonic_open_width) else { continue };
+        regions.apply(sites.iter().copied(), &mut bindings);
+        let start = controls.len();
+        native_controls.extend(refined.path.controls().iter().enumerate().map(|(i, cp)| {
+            let p = refined.xf * cp.position;
+            (start + i, sampled.transform.apply(Vec2::new(p.x as f32, p.y as f32)))
+        }));
         controls.extend(sites.into_iter().zip(bindings));
     }
-    PreviewResult { key: task.key, controls }
+    PreviewResult { key: task.key, controls, native_controls }
 }
 
 fn current_preview(app: &App, painter: &egui::Painter) -> Option<std::sync::Arc<PreviewResult>> {
     let timeline = app.s.timeline();
-    let layer = timeline.layers.iter().find(|layer| layer.is_layer_rig() && tool_accepts_layer(app, layer) && layer.parent == Some(app.s.layer) && layer.bone_data().is_some_and(|arm| arm.t_pose))
-        .or_else(|| timeline.layers.iter().find(|layer| layer.is_layer_rig() && tool_accepts_layer(app, layer) && layer.bone_data().is_some_and(|arm| arm.t_pose)))?;
+    let puppet = crate::puppet_ui::active_context(app, painter.ctx());
+    let eligible = |layer: &Layer| layer.is_layer_rig() && layer.visible && tool_accepts_layer(app, layer)
+        && layer.bone_data_at(app.s.frame).is_some_and(|arm| arm.t_pose || (puppet && (app.bone_sel.is_some_and(|id| arm.bone(id).is_some()) || app.bone_multi.iter().any(|id| arm.bone(*id).is_some()))));
+    let layer = timeline.layers.iter().filter(|layer| eligible(layer.as_ref())).find(|layer| layer.id == app.s.layer || layer.parent == Some(app.s.layer))
+        .or_else(|| timeline.layers.iter().find(|layer| eligible(layer.as_ref())))?;
     PREVIEW.with(|cell| {
         let mut state = cell.borrow_mut();
-        let arm = layer.bone_data()?;
-        let key = PreviewKey { layer: layer.id, frame: app.s.frame, document_id: app.s.object_document_id, generation: state.generation,
+        let arm = layer.bone_data_at(app.s.frame)?;
+        let key = PreviewKey { symbol: app.s.editing_symbol(), layer: layer.id, frame: app.s.frame, document_id: app.s.object_document_id, generation: state.generation,
             method: u8::from(arm.skinning_method == armature::SkinningMethod::Harmonic), iterations: arm.harmonic_iterations, width_bits: arm.harmonic_open_width.to_bits() };
         if let Some(receiver) = state.receive.as_ref() {
             match receiver.try_recv() {
@@ -1429,7 +1449,7 @@ fn current_preview(app: &App, painter: &egui::Painter) -> Option<std::sync::Arc<
 /// across them.
 fn draw_selected_weights(app: &App, painter: &egui::Painter, xf: Xf) {
     let Some(preview) = current_preview(app, painter) else { return };
-    let Some(arm) = app.s.timeline().layer(preview.key.layer).and_then(|layer| layer.bone_data()) else { return };
+    let Some(arm) = app.s.timeline().layer(preview.key.layer).and_then(|layer| layer.bone_data_at(app.s.frame)) else { return };
     if arm.display_opacity <= 0.001 { return; }
     let mut selected: Vec<BoneId> = app.bone_multi.iter().copied().filter(|id| arm.bone(*id).is_some()).collect();
     if let Some(id) = app.bone_sel.filter(|id| arm.bone(*id).is_some()) {
@@ -1446,9 +1466,37 @@ fn draw_selected_weights(app: &App, painter: &egui::Painter, xf: Xf) {
             bone.tail,
         ))
     }).collect();
-    for (point, binding) in preview.controls.iter().take(16_384) {
+    let puppet = crate::puppet_ui::active_context(app, painter.ctx());
+    let posed = puppet && !arm.t_pose;
+    let pose = posed.then(|| anicraft_engine::doc::layer_rig_pose(&app.s.doc, app.s.timeline(), app.s.timeline().layer(preview.key.layer).unwrap(), app.s.timeline().layer(preview.key.layer).and_then(|l| l.parent).unwrap_or(preview.key.layer), app.s.frame));
+    let matrices = pose.as_ref().map(|pose| armature::place(arm, &[], pose));
+    let circles = pose.as_ref().map(|pose| armature::pushup_circles(arm, &[], pose)).unwrap_or_default();
+    let pointer = painter.ctx().input(|i| i.pointer.hover_pos()).filter(|p| painter.clip_rect().contains(*p));
+    let mut hover = None;
+    let mut hover_distance = 8.0f32;
+    let mut native = preview.native_controls.iter().peekable();
+    for (index, (point, binding)) in preview.controls.iter().take(16_384).enumerate() {
+        let mut point = point;
+        if native.peek().is_some_and(|entry| entry.0 == index) {
+            if let Some((_, cv)) = native.next() { if puppet { point = cv; } }
+        }
         if !point.is_finite() { continue; }
-        let at = xf.to_screen(*point);
+        let mut position = *point;
+        if let Some(matrices) = &matrices {
+            for &anicraft_engine::doc::skin::Influence(id, weight) in &binding.bones {
+                if let Some(matrix) = arm.bone(id).and_then(|bone| matrices.get(&bone.child)) {
+                    position = position + (matrix.apply(*point) - *point) * weight;
+                }
+            }
+            position = position + armature::pushup_displacement(&circles, position);
+        }
+        let at = xf.to_screen(position);
+        if puppet && !infos.is_empty() {
+            if let Some(pointer) = pointer {
+                let distance = pointer.distance(at);
+                if distance < hover_distance { hover_distance = distance; hover = Some((at, binding)); }
+            }
+        }
         if binding.bones.is_empty() {
             for (a, b) in [(egui::vec2(-3.0, -3.0), egui::vec2(3.0, 3.0)), (egui::vec2(-3.0, 3.0), egui::vec2(3.0, -3.0))] {
                 painter.line_segment([at + a, at + b], Stroke::new(2.4, fade_guide(Color32::WHITE, arm.display_opacity)));
@@ -1473,7 +1521,10 @@ fn draw_selected_weights(app: &App, painter: &egui::Painter, xf: Xf) {
             green += weight * mix(first.g(), last.g());
             blue += weight * mix(first.b(), last.b());
         }
-        if total <= 0.0 { continue; }
+        if total <= 0.0 {
+            if puppet { painter.circle_stroke(at, 2.5, Stroke::new(1.0, fade_guide(Color32::GRAY, arm.display_opacity))); }
+            continue;
+        }
         let clamped = total.clamp(0.0, 1.0);
         let inv = 1.0 / total;
         let color = Color32::from_rgba_unmultiplied(
@@ -1486,6 +1537,17 @@ fn draw_selected_weights(app: &App, painter: &egui::Painter, xf: Xf) {
         painter.circle_filled(at, radius, fade_guide(color, arm.display_opacity));
         painter.circle_stroke(at, radius, Stroke::new(0.75, fade_guide(Color32::BLACK, arm.display_opacity)));
     }
+    if let Some((at, binding)) = hover {
+        let text = infos.iter().filter_map(|(id, ..)| arm.bone(*id).map(|bone| format!("{}: {:.6}", bone.name, binding.weight(*id)))).collect::<Vec<_>>().join("\n");
+        let galley = painter.layout_no_wrap(text, crate::theme::font(crate::theme::Type::Data), T.text);
+        let size = galley.size() + egui::vec2(12.0, 8.0);
+        let clip = painter.clip_rect();
+        let origin = pos2((at.x + 12.0).min(clip.max.x - size.x).max(clip.min.x), (at.y + 12.0).min(clip.max.y - size.y).max(clip.min.y));
+        let rect = egui::Rect::from_min_size(origin, size);
+        let overlay = painter.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("puppet_bind_weight")));
+        overlay.rect_filled(rect, 4.0, T.panel);
+        overlay.galley(origin + egui::vec2(6.0, 4.0), galley, T.text);
+    }
 }
 
 /// Post-skin Pushup preview: marks all authored attachments within the
@@ -1495,7 +1557,7 @@ fn draw_joint_pushup_coverage(app: &App, painter: &egui::Painter, xf: Xf) {
     let Some((layer_id, joint)) = app.joint_sel else { return; };
     let tl = app.s.timeline();
     let Some(layer) = tl.layer(layer_id) else { return; };
-    let Some(arm) = layer.bone_data().filter(|arm| arm.is_layer_rig() && arm.t_pose && arm.display_opacity > 0.001) else { return };
+    let Some(arm) = layer.bone_data_at(app.s.frame).filter(|arm| arm.is_layer_rig() && arm.t_pose && arm.display_opacity > 0.001) else { return };
     let Some(center) = joint_rest(arm, joint) else { return; };
     let Some(host) = layer.parent.and_then(|id| tl.layer(id)) else { return; };
     let pushup = arm.joint_pushup(joint);
@@ -1510,8 +1572,8 @@ fn draw_joint_pushup_coverage(app: &App, painter: &egui::Painter, xf: Xf) {
             }
         }
     }
-    for object in app.s.doc.native_objects.iter().filter(|o| o.owner == anicraft_engine::doc::NativeOwner::Layer(host.id) && o.visible) {
-        let Ok((sampled, file)) = object.sampled(app.s.frame as f32 + 1.0, None) else { continue; };
+    for object in app.s.doc.native_objects.iter().filter(|o| o.owner == anicraft_engine::doc::NativeOwner::Layer(host.id) && o.visible && (!o.keyed || host.displayed_frame(app.s.frame).and_then(|f| host.keyframe_at(f)).is_some_and(|k| k.native_ids.contains(&o.id)))) {
+        let Ok((sampled, file)) = object.sampled(host.display_clock(app.s.frame).unwrap_or(app.s.frame) as f32 + 1.0, None) else { continue; };
         // Pushup coverage is a preview of the same base-control attachments.
         // Debris is driven indirectly by the base and has no joint-owned sites.
         if file.curve(file.root).is_some() {
@@ -1590,12 +1652,12 @@ fn draw_tpose_onion(app: &App, painter: &egui::Painter, xf: Xf) {
     let mut hosts = Vec::new();
     for child in &mut timeline.layers {
         if !tool_accepts_layer(app, child) { continue; }
-        if let Some(arm) = child.bone_data().filter(|a| a.t_pose && child.is_layer_rig()) {
+        if let Some(arm) = child.bone_data_at(app.s.frame).filter(|a| a.t_pose && child.is_layer_rig()) {
             if let Some(host) = child.parent {
                 hosts.push(host);
                 let mut next = arm.clone();
                 next.t_pose = false;
-                std::sync::Arc::make_mut(child).set_bone_data(next);
+                std::sync::Arc::make_mut(child).set_bone_data_at(app.s.frame, next);
             }
         }
     }

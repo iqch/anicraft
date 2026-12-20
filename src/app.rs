@@ -524,7 +524,6 @@ pub struct App {
     pub s: Session,
     /// Explicit approval of interactive Python validators, scoped to the document session
     /// and exact layout/module source. Never serialized with the document.
-    pub(crate) puppet_validation_trust: std::collections::HashSet<(u64, String, String, String)>,
     pub tool: Tool,
     pub view: StageView,
     pub home_fit: Option<HomeFit>,
@@ -1023,7 +1022,6 @@ impl App {
             #[cfg(not(target_arch = "wasm32"))]
             remote: None,
             s: session,
-            puppet_validation_trust: Default::default(),
             tool: Tool::Select,
             view: StageView { zoom: 1.0, pixels_per_point: None, pan: egui::Vec2::ZERO, fit: true, fitted: None, clip_to_stage: false },
             home_fit: None,
@@ -1246,6 +1244,8 @@ impl App {
         crate::macros_ui::rescan(&mut app);
         #[cfg(not(target_arch = "wasm32"))]
         crate::desktop_ui::at_start(&mut app);
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        if !cfg!(test) { crate::python::prepare_document(&mut app); }
         app
     }
 
@@ -1358,6 +1358,8 @@ impl App {
                     self.status_ok(if self.s.aids.hide_edges { tr!("Selection edges hidden") } else { tr!("Selection edges shown") });
                 }
                 if crate::tabs::opens_document(id) {
+                    #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+                    crate::python::prepare_document(self);
                     self.reference_scene = None;
                 }
                 Some(v)

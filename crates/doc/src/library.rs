@@ -602,6 +602,19 @@ pub fn fresh_ids(tl: &Timeline, alloc: &mut dyn FnMut() -> u64) -> Timeline {
             }
             for k in &mut l.keyframes {
                 let k = Arc::make_mut(k);
+                for arm in [k.armature.as_mut().map(Arc::make_mut), k.layer_rig.as_mut().map(|r| &mut Arc::make_mut(r).0)].into_iter().flatten() {
+                    for b in &mut arm.bones {
+                        b.parent = el(b.parent);
+                        b.child = el(b.child);
+                        b.shape = b.shape.map(el);
+                    }
+                    for skin in &mut arm.skins { skin.shape = el(skin.shape); }
+                    for target in &mut arm.joint_effectors {
+                        target.joint = el(target.joint);
+                        target.clip = el(target.clip);
+                    }
+                    for link in &mut arm.angle_links { link.joint = el(link.joint); }
+                }
                 for e in &mut k.elements {
                     Arc::make_mut(e).id = el(e.id);
                 }

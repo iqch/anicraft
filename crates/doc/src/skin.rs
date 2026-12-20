@@ -141,6 +141,65 @@ impl Binding {
     }
 }
 
+/// Prepared region fields for the current key only. Normalize jointly after all corrections.
+pub struct BindRegionFields(Vec<(BoneId, crate::armature::BindRegionMode, f32, craft_nurbs::geom::BezPath, craft_nurbs::region::Field)>);
+
+impl BindRegionFields {
+    pub fn new(arm: &Armature) -> Self {
+        use craft_nurbs::{CurveFile, geom::BezPath};
+        let outline = |value: &serde_json::Value| -> Option<BezPath> {
+            let file: CurveFile = serde_json::from_value(value.clone()).ok()?;
+            let curve = file.curve(file.root)?;
+            let mut path = curve.path.to_bezpath(0.025).ok()?;
+            path.apply_affine(curve.xf);
+            Some(path)
+        };
+        let mut fields = Vec::new();
+        for bone in arm.bones.iter().filter(|b| b.layer_joint) {
+            for region in bone.bind_regions.iter().filter(|r| r.active && r.value.is_finite()) {
+                let (Some(inner), Some(outer)) = (outline(&region.contours[0]), outline(&region.contours[1])) else { continue };
+                let profile = craft_nurbs::colored::Profile { points: vec![[0.0, 1.0], [1.0, 0.0]] };
+                if let Ok(field) = craft_nurbs::region::Field::new(&outer, &inner, profile, 0.025) {
+                    fields.push((bone.id, region.mode, region.value, outer, field));
+                }
+            }
+        }
+        Self(fields)
+    }
+
+    pub fn apply(&self, sites: impl IntoIterator<Item = Vec2>, bindings: &mut [Binding]) -> bool {
+        use crate::armature::BindRegionMode;
+        use craft_nurbs::geom::{Point, Shape};
+        let mut corrected = false;
+        for (site, binding) in sites.into_iter().zip(bindings) {
+            let point = Point::new(f64::from(site.x), f64::from(site.y));
+            for (bone, mode, value, outer, field) in &self.0 {
+                if outer.winding(point) == 0 { continue; }
+                let alpha = field.alpha(point) as f32;
+                let old = binding.weight(*bone);
+                let weight = match mode {
+                    BindRegionMode::Add => old + *value * alpha,
+                    BindRegionMode::Mult => old * (1.0 + (*value - 1.0) * alpha),
+                    BindRegionMode::Replace => *value,
+                };
+                if !weight.is_finite() { continue; }
+                corrected = true;
+                if let Some(i) = binding.bones.iter_mut().find(|i| i.0 == *bone) { i.1 = weight; }
+                else if weight != 0.0 { binding.bones.push(Influence(*bone, weight)); }
+            }
+            binding.bones.retain(|i| i.1.is_finite() && i.1 > 0.0);
+            let sum: f64 = binding.bones.iter().map(|i| f64::from(i.1)).sum();
+            if sum > 0.0 {
+                for i in &mut binding.bones {
+                    i.1 = (f64::from(i.1) / sum) as f32;
+                }
+                binding.bones.retain(|i| i.1 > 0.0);
+            }
+        }
+        corrected
+    }
+}
+
 /// How a shape is bound to its armature's bones.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Skin {
@@ -435,7 +494,7 @@ pub fn matrices(arm: &Armature, skin: &Skin, pose: &Pose) -> HashMap<BoneId, Aff
 
 /// The blend of `binding`'s bone matrices; `None` when it doesn't move (no bones, or every one
 /// of them at rest), so a point at rest is kept bit for bit.
-fn blend(binding: &Binding, m: &HashMap<BoneId, Affine>) -> Option<Affine> {
+fn blend(binding: &Binding, m: &HashMap<BoneId, Affine>, raw: bool) -> Option<Affine> {
     let mut moved = false;
     let mut acc = [0.0f32; 6];
     let mut total = 0.0f32;
@@ -446,6 +505,11 @@ fn blend(binding: &Binding, m: &HashMap<BoneId, Affine>) -> Option<Affine> {
             *a += w * v;
         }
         total += w;
+    }
+    if raw {
+        if !moved { return None; }
+        let identity = Affine::IDENTITY.m;
+        return Some(Affine { m: std::array::from_fn(|i| acc[i] + (1.0 - total) * identity[i]) });
     }
     if !moved || total <= 0.0 {
         return None;
@@ -480,12 +544,17 @@ pub fn deform(arm: &Armature, skin: &Skin, pose: &Pose) -> Arc<Path> {
 /// Apply a precomputed rest-to-pose transform for each bone. Shared by traditional
 /// per-shape skins and automatic layer-wide skinning (no extra Shape proxies).
 pub fn deform_with_matrices(skin: &Skin, m: &HashMap<BoneId, Affine>) -> Arc<Path> {
+    deform_with_region_matrices(skin, m, false)
+}
+
+/// Preserve corrected region weights without renormalizing when raw is enabled.
+pub fn deform_with_region_matrices(skin: &Skin, m: &HashMap<BoneId, Affine>, raw: bool) -> Arc<Path> {
     if m.values().all(|x| *x == Affine::IDENTITY) {
         return skin.rest.clone();
     }
     let none = Binding::default();
     let mut idx = 0usize;
-    let at = |i: usize| blend(skin.points.get(i).unwrap_or(&none), &m);
+    let at = |i: usize| blend(skin.points.get(i).unwrap_or(&none), m, raw);
     let on = |x: Option<Affine>, p: Vec2| x.map_or(p, |x| x.apply(p));
     let mut prev: Option<Affine> = None;
     let mut cmds = Vec::with_capacity(skin.rest.cmds.len());

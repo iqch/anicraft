@@ -17,7 +17,10 @@ fn mode_id(app: &App) -> Option<egui::Id> {
     Some(egui::Id::unique(("puppet_authoring",app.s.object_document_id,sym.id.0)))
 }
 pub fn active(app:&App,ui:&egui::Ui)->bool {
-    mode_id(app).is_some_and(|id| ui.data(|d|d.get_temp::<bool>(id).unwrap_or(false))) && puppet::phase(app.s.timeline(),app.s.frame).is_some()
+    active_context(app, ui.ctx())
+}
+pub(crate) fn active_context(app: &App, ctx: &egui::Context) -> bool {
+    mode_id(app).is_some_and(|id| ctx.data(|d|d.get_temp::<bool>(id).unwrap_or(false))) && puppet::phase(app.s.timeline(),app.s.frame).is_some()
 }
 pub fn toolbar(app:&mut App,ui:&mut egui::Ui) {
     let Some(id)=mode_id(app) else {return};
@@ -148,12 +151,13 @@ struct PendingValues { edits: Vec<Option<f32>>, time: f64 }
 fn queue_values(ui: &egui::Ui, id: egui::Id, edits: Vec<Option<f32>>) {
     let time=ui.input(|i|i.time);
     ui.data_mut(|d|d.insert_temp(id,PendingValues{edits,time}));
-    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(CHANGE_DELAY));
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(0.1));
 }
-fn settled(ui:&egui::Ui, time:f64)->bool {
+fn settled(ui:&egui::Ui, time:f64, slider:bool)->bool {
     let (now,down)=ui.input(|i|(i.time,i.pointer.any_down()));
-    if down || now-time<CHANGE_DELAY {
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(CHANGE_DELAY));
+    let delay = if slider { 0.1 } else { CHANGE_DELAY };
+    if (down || now-time<delay) && (!slider || (down && now-time<delay)) {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(if !slider && down { delay } else { (delay-(now-time)).max(0.001) }));
         false
     } else {true}
 }
@@ -178,8 +182,8 @@ fn controls_inline_impl(app:&mut App,ui:&mut egui::Ui,label:&str,rows:&[Row],col
                 }
             });
             let mut reset=false;
-            if let [row]=rows && matches!(row.control.field,Field::Custom{kind:3|4,..}) {
-                if matches!(row.control.field,Field::Custom{kind:4,..}) { let mut v=row.shown()!=0.0; let r=ui.scope(|ui|{value_background(ui,rows);ui.checkbox(&mut v,"")}).inner;reset=r.double_clicked();if r.changed()&&!reset{queue_values(ui,id,vec![Some(if v{1.0}else{0.0})]);} }
+            if let [row]=rows && matches!(row.control.field,Field::Custom{kind:3|4,..}|Field::JointShowInClip) {
+                if matches!(row.control.field,Field::Custom{kind:4,..}|Field::JointShowInClip) { let mut v=row.shown()!=0.0; let r=ui.scope(|ui|{value_background(ui,rows);ui.checkbox(&mut v,"")}).inner;reset=r.double_clicked();if r.changed()&&!reset{queue_values(ui,id,vec![Some(if v{1.0}else{0.0})]);} }
                 else { let current=row.shown(); let title=row.choices.iter().find(|(n,_)|*n as f32==current).map(|(_,s)|s.as_str()).unwrap_or("Missing value"); let response=ui.scope(|ui|{value_background(ui,rows);egui::ComboBox::from_id_salt("enum_choice").selected_text(title).show_ui(ui,|ui|{for (n,s) in &row.choices {if ui.selectable_label(*n as f32==current,s).clicked(){queue_values(ui,id,vec![Some(*n as f32)]);ui.close();}}}).response}).inner;reset=response.double_clicked(); }
             }else if let [row]=rows && matches!(row.control.field,Field::JointConstraint|Field::JointEffector){
                 let mut options=Vec::new();
@@ -232,7 +236,7 @@ fn controls_inline_impl(app:&mut App,ui:&mut egui::Ui,label:&str,rows:&[Row],col
                 for (index,r) in rows.iter().enumerate(){ui.horizontal(|ui|{ui.label(r.control.field.label());let (v,changed,reset)=numeric(ui,r,false,limits,None);if reset||changed{let mut edits=rows.iter().map(|r|r.value).collect::<Vec<_>>();edits[index]=if reset{None}else{Some(v)};queue_values(ui,id,edits);}});}
             }).response.on_hover_text("Individual channels");}
             if let Some(p)=ui.data(|d|d.get_temp::<PendingValues>(id)) {
-                if settled(ui,p.time) {
+                if settled(ui,p.time,slider.is_some()) {
                     ui.data_mut(|d|d.remove::<PendingValues>(id));
                     let edits:Vec<_>=controls.iter().copied().zip(p.edits).collect();
                     if edits.iter().all(|(c,v)|v.is_none_or(|v|c.field.accepts(v))) && validation::allow(app,&edits) {
@@ -286,7 +290,6 @@ pub(crate) fn controls_panel(app: &mut App, ui: &mut egui::Ui) {
         child_heading(app, ui);
     }
     let target = app.s.puppet_child_target();
-    validation::trust_ui(app, ui, &element);
     instance_values_for(app, ui, &element, target, false);
 }
 fn phase_selector(app: &mut App, ui: &mut egui::Ui, element: &Element) -> bool {
@@ -298,6 +301,10 @@ fn phase_selector(app: &mut App, ui: &mut egui::Ui, element: &Element) -> bool {
     let title = phases.iter().find(|(f, _)| *f == current).map(|(_, name)| name.clone())
         .unwrap_or_else(|| format!("Unavailable ({})", current + 1));
     let mut chosen = None;
+    let mut reset = false;
+    let mut save_preset = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut loaded = false;
     crate::theme::form_row(ui, crate::theme::FORM_LABEL_DOCK, tr!("Phase"), |ui| {
         ui.add_enabled_ui(!phases.is_empty(), |ui| {
             egui::ComboBox::from_id_salt(("puppet_phases", element.id.0)).selected_text(title).show_ui(ui, |ui| {
@@ -312,7 +319,32 @@ fn phase_selector(app: &mut App, ui: &mut egui::Ui, element: &Element) -> bool {
             layout_editor::open(app,ui.ctx(),*symbol,current);
             app.show_panel(crate::dock::Panel::PuppetUiEditor);
         }
+        save_preset = ui.add_enabled(!cfg!(target_arch = "wasm32") && phases.iter().any(|(f, _)| *f == current), egui::Button::new(tr!("Save Preset…"))).clicked();
+        #[cfg(not(target_arch = "wasm32"))]
+        if phases.iter().any(|(f, _)| *f == current) { loaded = preset_selector(app, ui, element, current); }
+        reset = ui.add_enabled(phases.iter().any(|(f, _)| *f == current), egui::Button::new("Reset Channels"))
+            .on_hover_text("Reset all channels of this phase. Between keys, reset base values and preserve animation.").clicked();
     });
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        preset_dialog(app, ui, element, current, save_preset);
+        if loaded { return true; }
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = save_preset;
+    if reset {
+        match app.s.puppet_reset_edits() {
+            Ok(edits) => {
+                if !edits.is_empty() && validation::allow(app, &edits)
+                    && app.run("element.reset_puppet_channels", json!({})).is_some()
+                {
+                    ui.ctx().request_repaint();
+                    return true;
+                }
+            }
+            Err(error) => app.status_err(error.to_string()),
+        }
+    }
     if phases.is_empty() { ui.small("Puppet label layer is missing or incomplete; return to Movie Clip or repair the labels."); }
     if let Some(frame) = chosen {
         // The engine intentionally rejects ordinary instance edits while a child is selected.
@@ -325,6 +357,90 @@ fn phase_selector(app: &mut App, ui: &mut egui::Ui, element: &Element) -> bool {
     }
     false
 }
+#[cfg(not(target_arch = "wasm32"))]
+fn preset_selector(app: &mut App, ui: &mut egui::Ui, element: &Element, phase: u32) -> bool {
+    let configured = app.s.doc.scenes.get(app.s.scene).map(|s| s.presets_dir.clone()).unwrap_or_default();
+    let mut directory = if configured.trim().is_empty() { std::env::var("ANICRAFT_SCENE_PRESETS").unwrap_or_default() } else { configured };
+    if directory.trim().is_empty() {
+        if !ui.button(tr!("Choose presets directory…")).clicked() { return false; }
+        let Some(path) = crate::platform::native_file_dialog(|| crate::platform::file_picker().set_title(tr!("Choose scene presets directory")).pick_folder()) else { return false; };
+        let Some(path) = path.to_str() else { app.status_err("Invalid preset directory encoding"); return false; };
+        if app.run("scene.set_presets_dir", json!({"directory":path})).is_none() { return false; }
+        directory = path.to_owned();
+    }
+    let mut chosen = None;
+    egui::ComboBox::from_id_salt(("puppet_presets", app.s.object_document_id, element.id.0, phase))
+        .selected_text(tr!("Presets…")).show_ui(ui, |ui| {
+            if let Some(result) = app.run("file.list_puppet_presets", json!({"directory":directory})) {
+                if let Some(names) = result["presets"].as_array() {
+                    if names.is_empty() { ui.label(tr!("No presets")); }
+                    for name in names.iter().filter_map(|v| v.as_str()) {
+                        if ui.selectable_label(false, name).clicked() { chosen = Some(name.to_owned()); ui.close(); }
+                    }
+                }
+            }
+        });
+    let Some(preset) = chosen else { return false; };
+    let params = json!({"directory":directory,"preset":preset});
+    let Some(result) = app.run("file.read_puppet_preset", params.clone()) else { return false; };
+    let Some(rows) = result["values"].as_array() else { return false; };
+    let edits: Vec<(Control, Option<f32>)> = rows.iter().filter_map(|row| Some((serde_json::from_value(row["control"].clone()).ok()?, Some(row["value"].as_f64()? as f32)))).collect();
+    if edits.len() != rows.len() || edits.is_empty() { app.status_err("Preset has no applicable channels"); return false; }
+    let context = (app.s.object_document_id, app.s.scene, app.s.frame);
+    if !validation::allow(app, &edits) { return false; }
+    if context != (app.s.object_document_id, app.s.scene, app.s.frame) { return false; }
+    let selected = app.s.selected_elements();
+    if !matches!(selected.as_slice(), [(_, el)] if el.id == element.id && matches!(&el.kind, ElementKind::Symbol { playback, .. } if playback.puppet_phase == Some(phase))) { return false; }
+    if app.run("file.read_puppet_preset", params).as_ref() != Some(&result) { app.status_err("Preset changed during validation"); return false; }
+    app.s.clear_puppet_child();
+    if app.run("element.set_puppet_values", json!({"values":rows})).is_some() {
+        app.status_ok(format!("Preset loaded: {preset}"));
+        ui.ctx().request_repaint();
+        return true;
+    }
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn preset_dialog(app: &mut App, ui: &mut egui::Ui, element: &Element, phase: u32, start: bool) {
+    let id = egui::Id::unique(("puppet_save_preset", app.s.object_document_id, app.s.scene, app.s.frame, element.id.0, phase));
+    type Draft = (String, String, bool);
+    if start {
+        let configured = app.s.doc.scenes.get(app.s.scene).map(|s| s.presets_dir.clone()).unwrap_or_default();
+        let directory = if configured.trim().is_empty() { std::env::var("ANICRAFT_SCENE_PRESETS").unwrap_or_default() } else { configured };
+        let directory = if directory.trim().is_empty() {
+            let Some(path) = crate::platform::native_file_dialog(|| crate::platform::file_picker().set_title(tr!("Choose scene presets directory")).pick_folder()) else { return; };
+            let Some(directory) = path.to_str() else { app.status_err("Invalid preset directory encoding"); return; };
+            if app.run("scene.set_presets_dir", json!({"directory":directory})).is_none() { return; }
+            directory.to_owned()
+        } else { directory };
+        ui.data_mut(|d| d.insert_temp(id, (directory, String::new(), false)));
+    }
+    let Some((directory, mut key, mut overwrite)) = ui.data(|d| d.get_temp::<Draft>(id)) else { return; };
+    let mut open = true;
+    let mut save = false;
+    let mut cancel = false;
+    egui::Window::new(tr!("Save Preset…")).id(id.with("window")).collapsible(false).open(&mut open).show(ui.ctx(), |ui| {
+        ui.label(&directory);
+        ui.label(tr!("Preset key"));
+        let response = ui.text_edit_singleline(&mut key);
+        if start { response.request_focus(); }
+        if response.changed() { overwrite = false; }
+        if overwrite { ui.label(tr!("Preset already exists. Replace it?")); }
+        ui.horizontal(|ui| {
+            save = ui.add_enabled(!key.trim().is_empty(), egui::Button::new(if overwrite { tr!("Replace") } else { tr!("Save") })).clicked();
+            cancel = ui.button(tr!("Cancel")).clicked();
+        });
+    });
+    if save {
+        if let Some(result) = app.run("file.save_puppet_preset", json!({"directory":directory,"preset":key,"overwrite":overwrite})) {
+            if result["exists"].as_bool() == Some(true) { overwrite = true; }
+            else if result["saved"].as_bool() == Some(true) { app.status_ok(format!("Preset saved: {}", result["path"].as_str().unwrap_or(""))); open = false; }
+        }
+    }
+    ui.data_mut(|d| { if open && !cancel { d.insert_temp(id, (directory, key, overwrite)); } else { d.remove::<Draft>(id); } });
+}
+
 fn attachment_label(app:&App,frame:u32,control:Control,label:&str)->String {
     use anicraft_engine::doc::{NativeTarget as N,native_attachments as att};
     let (Target::Native{id},Field::Attachment{target,..})=(control.target,control.field) else {return label.into()};

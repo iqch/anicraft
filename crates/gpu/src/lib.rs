@@ -504,7 +504,7 @@ fn inject_custom_layers(dl: &DisplayList, view: &View, scene: &mut anicraft_rend
         }).collect();
         let list = DisplayList {
             items, clip_parents, clip_modes: dl.clip_modes.clone(), groups: dl.groups.clone(),
-            links, left_out: dl.left_out,
+            links, clip_bones: Vec::new(), left_out: dl.left_out,
         };
         // Render outside the requested tile as well: neighboring pixels are needed
         // for blur, shadow, bevel and arbitrary WGSL kernels. Only the visible tile

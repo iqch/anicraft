@@ -1,3 +1,23 @@
+## AC-R351 — Fix Puppet binding preview compilation: adapt layer iterator predicates to Arc<Layer> and use the current egui unique tooltip ID API. No binding math changes.
+
+## AC-R350 — Bind Regions: discard nonpositive final weights after all region operations, then normalize positive weights jointly per vertex without an influence cap. Shape, NURBS, pins and binding diagnostics share the result. Unbound vertices retain their rest skinning position. Supersedes R343 raw-weight behavior.
+
+## AC-R344 — Fix R343 Shape skinning compilation: expose region-aware deformation with an explicit raw-weight flag; preserve normalized legacy entry point.
+
+## AC-R343 — Active Bind Regions correct modern layer-rig weights in stored order using Craft NURBS R17 default distance profile (first contour inner, second outer). Add uses value to zero; Mult value to one; Replace constant value. Only sites inside outer contour are affected, including previously unbound sites. Zero final weights are removed; no renormalization or influence cap after correction. Shape and native deformation and T-pose diagnostics share the correction. Invalid region snapshots are skipped. Legacy skinning unchanged.
+
+<!-- AC-R341 — Onscreen Puppet controls use an explicit drag grip and session-local Stage-relative positions. Overlay input is above the Stage; property widgets retain their own interaction. -->
+
+AC-R339 — Bone keys store independent skeletons, poses and skin bindings. F6 copies the current rig and F7 starts an empty key. Older layer rigs migrate to keys on load. Puppet phases hold internal geometry and joint poses between labels. Placed puppets use the working pose and retain external control animation.
+
+AC-R336 — Parallel harmonic bone fields (batches of four) and Jacobi grid updates (4096+ cells); parallel Delta Mush smoothing and detail restoration (256+ CVs). Preserve iteration barriers and influence order. Puppet sliders commit on release or after 100 ms without value changes while held; other widgets retain R314 timing. Thresholds are provisional.
+
+<!-- AC-R327 — Shared phase module registry for automatic and interactive callbacks; eager preparation on GUI document revision; initialize replacement before editor Save; selected_puppet exposes the module. Separate live and sampled Puppet handles remain. -->
+
+AC-R326 — Remove Puppet Python trust gates, approval dialogs and trust epoch. Retain previous interactive module until replacement initialization succeeds. Unified runtime and eager initialization remain pending.
+
+AC-R325 — Share the automatic Python evaluator across threads; retain one user module and Puppet per document, symbol, instance and phase. Refresh sampled context and clear writes for each evaluation; recreate on source or trust epoch changes. Serialize Python evaluation across workers. Runtime objects remain until process exit; interactive Python path unchanged.
+
 <!-- AC-R316 — Insert auto as a JSON boolean true; highlight supported tag buttons in #009900. Resolve animation status using the selected instance layer, including authored Puppet overrides at ordinary timeline keys and sampled Classic Tween channels. -->
 
 AC-R314 — Debounce interactive Puppet widget edits for 250 ms after the last change, with no commit while a pointer button is held. Draft values remain visible; accepted changes are committed after onChange. Automatic evaluation and Stage transforms retain their existing behavior.

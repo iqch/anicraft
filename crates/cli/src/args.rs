@@ -68,6 +68,9 @@ pub(crate) enum Command {
     /// FILE; with --sample, the first argument is the script.
     #[command(after_help = DOCUMENT_NOTE, override_usage = "anicraft-cli run [OPTIONS] <FILE> <SCRIPT>\n       anicraft-cli run [OPTIONS] --sample <SCRIPT>")]
     Run(RunArgs),
+    /// Execute a Python script against a headless document session.
+    #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+    Python { file: PathBuf, script: PathBuf },
     /// Run one command on a document and print its result
     ///
     /// With FILE, the arguments are FILE, the command id and its JSON params; with --sample, the

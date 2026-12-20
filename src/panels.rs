@@ -564,6 +564,9 @@ pub fn status_bar(app: &mut App, ui: &mut egui::Ui) {
                 ui.label(small(a)).on_hover_text(tr!("A recovery copy of your unsaved work. If AniCraft closes unexpectedly, the next start offers it back."));
                 ui.add_space(12.0);
             }
+            if ui.small_button("Render Diagnostics").clicked() {
+                app.fx_panel.diagnostics.open = true;
+            }
             if wide {
                 if let Some((n, mb, hit)) = app.stage_cache.stats() {
                     ui.label(small(tr!("cache {frames} fr · {size} MB · {hit}% hit", frames = n, size = format!("{mb:.0}"), hit = format!("{hit:.0}"))));
@@ -998,31 +1001,6 @@ fn description_props(app: &mut App, ui: &mut egui::Ui, address: Value, mut value
         });
 }
 
-#[cfg(all(feature="python",not(target_arch="wasm32")))]
-fn puppet_trust_button(app:&mut App,ui:&mut egui::Ui,address:Value,description:&str,symbol_description:&str,source:&str) {
-    use anicraft_engine::doc::puppet_trust as trust;
-    ui.menu_button("Trust key…", |ui| {
-        ui.label("Authorize this exact phase Description and Python module locally. Keep trust folders private. Editing the code or Description requires a new blob.");
-        for dir in trust::directories() {
-            if ui.button(format!("Create / replace key in {}",dir.display())).clicked() {
-                let result=(|| -> Result<(),String> {
-                    let mut root=if description.trim().is_empty(){json!({})}else if description.trim_start().starts_with('{'){serde_json::from_str::<Value>(description).map_err(|e|e.to_string())?}else{json!({"description":description})};
-                    if !root.is_object(){return Err("Description must be an object".into());}
-                    root["trust key"]=json!(trust::new_key()?);
-                    let text=serde_json::to_string_pretty(&root).map_err(|e|e.to_string())?;
-                    let path=trust::create(dir,&text,symbol_description,source)?;
-                    let mut params=address.clone();params["text"]=json!(text);
-                    if app.run("description.set",params).is_none(){let _=std::fs::remove_file(path);return Err("Could not update Description".into());}
-                    app.status_ok(format!("Puppet trust blob saved: {}",path.display()));
-                    Ok(())
-                })();
-                if let Err(e)=result{app.status_err(e);}
-                ui.close();
-            }
-        }
-    });
-}
-
 /// Frame Python is edited separately from Actions and Description, and never runs here.
 fn frame_python_props(app: &mut App, ui: &mut egui::Ui, address: Value, source: &str, writable: bool) {
     let id = egui::Id::unique(("frame_python", app.s.object_document_id, address.to_string()));
@@ -1039,7 +1017,7 @@ fn frame_python_props(app: &mut App, ui: &mut egui::Ui, address: Value, source: 
             let native = ui.ctx().viewport_id() != egui::ViewportId::ROOT;
             ui.set_width(if native { ui.available_width() } else { (area.width()-48.0).max(200.0) });
             ui.heading("Frame Python module");
-            ui.label("Defines functions for explicit Puppet calls. Editing does not execute the module.");
+            ui.label("Defines functions for frame and Puppet calls. Save initializes the replacement module.");
             let editor_id = id.with("editor");
             let height = (if native { ui.available_height() } else { area.height()-100.0 } - 40.0).max(60.0);
             let width = (ui.available_width()-14.0).max(1.0);
@@ -1060,6 +1038,12 @@ fn frame_python_props(app: &mut App, ui: &mut egui::Ui, address: Value, source: 
         });
         close |= dismiss;
         if save && writable && !dismiss {
+            #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+            if let Err(error) = crate::python::prepare_frame_edit(app, &address, code) {
+                app.status_err(format!("Frame Python: {error}"));
+                ui.data_mut(|d| d.insert_temp(id, draft));
+                return;
+            }
             let mut params = address;
             params["source"] = json!(code);
             if app.run("frame.python.set", params).is_some() { app.status_ok("Frame Python module saved"); }
@@ -1113,7 +1097,7 @@ pub(crate) fn properties(app: &mut App, ui: &mut egui::Ui) {
 
     // Angle springs are distinct editable rig objects, not bone settings.
     if let Some((layer, id)) = app.angle_link_sel {
-        if app.s.timeline().layer(layer).and_then(|l| l.bone_data()).is_some_and(|arm| arm.angle_links.iter().any(|link| link.id == id)) {
+        if app.s.timeline().layer(layer).and_then(|l| l.bone_data_at(app.s.frame)).is_some_and(|arm| arm.angle_links.iter().any(|link| link.id == id)) {
             section(ui, "prop_angle_spring", Section::Rule, tr!("Angle Spring"), None, |ui| angle_spring_props(app, ui, layer, id));
             return;
         }
@@ -1132,12 +1116,12 @@ pub(crate) fn properties(app: &mut App, ui: &mut egui::Ui) {
     }
     // ---- the bone picked on the stage (ADR 0043) ----
     if let Some((layer, joint)) = app.joint_sel {
-        if app.s.timeline().layer(layer).and_then(|l| l.bone_data()).is_some_and(|a| a.contains(joint)) {
+        if app.s.timeline().layer(layer).and_then(|l| l.bone_data_at(app.s.frame)).is_some_and(|a| a.contains(joint)) {
             section(ui, "prop_joint", Section::Rule, tr!("Joint"), None, |ui| joint_props(app, ui, layer, joint));
             return;
         }
     } else if let Some(id) = app.bone_sel {
-        let name = app.s.timeline().layers.iter().find_map(|l| l.bone_data().and_then(|a| a.bone(id)).map(|b| b.name.clone()));
+        let name = app.s.timeline().layers.iter().find_map(|l| l.bone_data_at(app.s.frame).and_then(|a| a.bone(id)).map(|b| b.name.clone()));
         if let Some(name) = name {
             let title = if name.is_empty() { tr!("Bone").to_string() } else { tr!("Bone: {name}", name = name) };
             section(ui, "prop_bone", Section::Rule, &title, None, |ui| bone_props(app, ui, id));
@@ -3104,11 +3088,11 @@ fn warp_props(app: &mut App, ui: &mut egui::Ui, target: Option<anicraft_engine::
 /// root node has no incoming bone but can still be pinned and edited in T-pose.
 fn joint_props(app: &mut App, ui: &mut egui::Ui, layer_id: anicraft_engine::doc::LayerId, joint: anicraft_engine::doc::ElementId) {
     let Some(layer) = app.s.timeline().layer(layer_id).cloned() else { return };
-    let Some(arm) = layer.bone_data() else { return };
+    let Some(arm) = layer.bone_data_at(app.s.frame) else { return };
     // Puppet declarations are available in both rest and animation editing modes.
     if layer.is_layer_rig() {
         use anicraft_engine::doc::puppet::{Target,Field};
-        row(ui,"Puppet",|ui|crate::puppet_ui::grouped_menu(app,ui,Target::Joint{layer:layer_id,id:joint},[Field::JointX,Field::JointY,Field::JointRotation,Field::JointColor(0),Field::JointColor(1),Field::JointColor(2),Field::JointColor(3),Field::JointConstraint,Field::JointEffector,Field::EffectorStrength,Field::PushAlong,Field::PushNormal,Field::PushScale]));
+        row(ui,"Puppet",|ui|crate::puppet_ui::grouped_menu(app,ui,Target::Joint{layer:layer_id,id:joint},[Field::JointX,Field::JointY,Field::JointRotation,Field::JointColor(0),Field::JointColor(1),Field::JointColor(2),Field::JointColor(3),Field::JointShowInClip,Field::JointConstraint,Field::JointEffector,Field::EffectorStrength,Field::PushAlong,Field::PushNormal,Field::PushScale]));
     }
     crate::bone_tool::reset_button(app, ui);
     // The control is offered before constraints: the most common operation
@@ -3124,6 +3108,12 @@ fn joint_props(app: &mut App, ui: &mut egui::Ui, layer_id: anicraft_engine::doc:
                 live(app, tr_noop!("Rename Joint"), "bone.rename_joint", json!({"layer":layer_id.0,"joint":joint.0,"name":name}));
             }
         });
+    }
+    if arm.bone_into(joint).is_none() {
+        let mut enabled = arm.joint_style(joint).is_some_and(|style| style.show_in_clip);
+        if ui.checkbox(&mut enabled, tr!("Show in Clip")).changed() {
+            app.run("bone.show_in_clip", json!({"layer":layer_id.0,"joint":joint.0,"enabled":enabled}));
+        }
     }
     // Pin and Sticky are mutually exclusive; neither changes Timeline keys.
     let previous_mode = if arm.joint_pinned(joint) { 1u8 } else if arm.joint_stickiness(joint).is_some() { 2 } else { 0 };
@@ -3263,7 +3253,7 @@ fn joint_props(app: &mut App, ui: &mut egui::Ui, layer_id: anicraft_engine::doc:
 /// Ctrl-select exactly two incident bones to author the common T-pose angle.
 fn bone_pair_props(app: &mut App, ui: &mut egui::Ui) {
     let [first, second] = [app.bone_multi[0], app.bone_multi[1]];
-    let Some((layer, arm)) = app.s.timeline().layers.iter().find_map(|layer| layer.bone_data().filter(|arm| arm.bone(first).is_some() && arm.bone(second).is_some()).map(|arm| (layer.id, arm.clone()))) else {
+    let Some((layer, arm)) = app.s.timeline().layers.iter().find_map(|layer| layer.bone_data_at(app.s.frame).filter(|arm| arm.bone(first).is_some() && arm.bone(second).is_some()).map(|arm| (layer.id, arm.clone()))) else {
         ui.label(tr!("Choose two bones on the same armature layer."));
         return;
     };
@@ -3290,7 +3280,7 @@ fn bone_pair_props(app: &mut App, ui: &mut egui::Ui) {
 }
 
 fn angle_spring_props(app: &mut App, ui: &mut egui::Ui, layer: anicraft_engine::doc::LayerId, id: u64) {
-    let Some(link) = app.s.timeline().layer(layer).and_then(|l| l.bone_data()).and_then(|arm| arm.angle_links.iter().find(|link| link.id == id)).cloned() else { return; };
+    let Some(link) = app.s.timeline().layer(layer).and_then(|l| l.bone_data_at(app.s.frame)).and_then(|arm| arm.angle_links.iter().find(|link| link.id == id)).cloned() else { return; };
     ui.label(text(Type::Caption, format!("Bone #{}  ·  Joint #{}  ·  Bone #{}", link.first.0, link.joint.0, link.second.0)));
     let mut name = link.name.clone();
     row(ui, tr!("Name"), |ui| {
@@ -3323,7 +3313,7 @@ fn angle_spring_props(app: &mut App, ui: &mut egui::Ui, layer: anicraft_engine::
 
 fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId) {
     let tl = app.s.timeline();
-    let Some((layer, bone)) = tl.layers.iter().find_map(|l| l.bone_data().and_then(|a| a.bone(id)).map(|b| (l.clone(), b.clone()))) else { return };
+    let Some((layer, bone)) = tl.layers.iter().find_map(|l| l.bone_data_at(app.s.frame).and_then(|a| a.bone(id)).map(|b| (l.clone(), b.clone()))) else { return };
     if layer.is_layer_rig() {
         use anicraft_engine::doc::puppet::{Target,Field};
         row(ui,"Puppet",|ui|crate::puppet_ui::grouped_menu(app,ui,Target::Bone{layer:layer.id,id},[Field::RigAngle]));
@@ -3338,11 +3328,11 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
     let pose = anicraft_engine::doc::armature::pose_at(&layer, app.s.frame).unwrap_or_default();
     let mut angle = bone.allow(pose.angle(id)).to_degrees();
     row(ui, tr!("Angle"), |ui| {
-        if ui.add_enabled(!layer.bone_data().is_some_and(|a| a.t_pose), crate::numeric_drag::DragValue::new(&mut angle).suffix("°").speed(0.5).max_decimals(1)).named(tr!("Bone angle")).on_hover_text(tr!("The joint's turn from where the bone was drawn, measured from the bone it hangs from")).changed() {
+        if ui.add_enabled(!layer.bone_data_at(app.s.frame).is_some_and(|a| a.t_pose), crate::numeric_drag::DragValue::new(&mut angle).suffix("°").speed(0.5).max_decimals(1)).named(tr!("Bone angle")).on_hover_text(tr!("The joint's turn from where the bone was drawn, measured from the bone it hangs from")).changed() {
             live(app, tr_noop!("Pose Bone"), "bone.pose", json!({"bone": id.0, "angle": angle}));
         }
     });
-    let t_pose = layer.bone_data().is_some_and(|a| a.t_pose);
+    let t_pose = layer.bone_data_at(app.s.frame).is_some_and(|a| a.t_pose);
     if layer.is_layer_rig() {
         let mut head = bone.attraction_head;
         let mut tail = bone.attraction_tail;
@@ -3375,6 +3365,35 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
             if ui.color_edit_button_srgba(&mut chosen).changed() {
                 app.run("bone.set_color", json!({"bone":id.0,"color":format!("#{:02x}{:02x}{:02x}",chosen.r(),chosen.g(),chosen.b())}));
             }
+        });
+    }
+    ui.separator();
+    ui.label(tr!("Bind Regions"));
+    let sources = crate::native_tool::selected_ids(app);
+    if ui.add_enabled(sources.len() == 2, egui::Button::new(tr!("Create Bind Region"))).on_hover_text(tr!("Select two closed NURBS and a bone; capture independent contour copies")).clicked() {
+        app.run("bone.bind_region_add", json!({"bone":id.0,"natives":sources}));
+    }
+    use anicraft_engine::doc::armature::BindRegionMode;
+    for (index, region) in bone.bind_regions.iter().enumerate() {
+        let mut active = region.active;
+        let mut value = region.value;
+        let mut mode = region.mode;
+        ui.push_id(("bind_region", id.0, index), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!("{} {}", tr!("Region"), index + 1));
+                let a = crate::theme::checkbox(ui, &mut active, tr!("Active")).changed();
+                let v = ui.add(crate::numeric_drag::DragValue::new(&mut value).speed(0.01).range(-1e7..=1e7)).named(tr!("Value")).changed();
+                egui::ComboBox::from_id_salt("mode").selected_text(crate::i18n::t(mode.label())).show_ui(ui, |ui| {
+                    for choice in [BindRegionMode::Add, BindRegionMode::Mult, BindRegionMode::Replace] {
+                        ui.selectable_value(&mut mode, choice, crate::i18n::t(choice.label()));
+                    }
+                });
+                if ui.button(tr!("Remove")).clicked() {
+                    app.run("bone.bind_region_remove", json!({"bone":id.0,"index":index}));
+                } else if a || v || mode != region.mode {
+                    live(app, tr_noop!("Edit Bind Region"), "bone.bind_region_set", json!({"bone":id.0,"index":index,"active":active,"value":value,"mode":mode}));
+                }
+            });
         });
     }
     let mut constrain = bone.limits.is_some();
@@ -3496,14 +3515,14 @@ fn bone_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
             live(app, tr_noop!("Bone Spring"), "bone.set_spring", json!({"bone": id.0, "damping": damping}));
         }
     });
-    let mut springs = layer.bone_data().is_some_and(|a| !a.springs_off);
+    let mut springs = layer.bone_data_at(app.s.frame).is_some_and(|a| !a.springs_off);
     row_prose(ui, tr!("Springs"), |ui| {
         if crate::theme::checkbox(ui, &mut springs, tr!("Enable")).named(tr!("Enable springs")).on_hover_text(tr!("Turn off to see and pose the armature's keyed poses without the springs' swing; every export plays them on")).changed() {
             app.run("bone.enable_springs", json!({"layer": layer.id.0, "enabled": springs}));
         }
     });
     // A bone inside a shape (ADR 0071): how many of the shape's points it moves.
-    let skin = layer.bone_data().and_then(|a| a.skin_of(id).map(|k| (a.bound_count(id), k.points.len())));
+    let skin = layer.bone_data_at(app.s.frame).and_then(|a| a.skin_of(id).map(|k| (a.bound_count(id), k.points.len())));
     if let Some((mine, total)) = skin {
         row(ui, tr!("Points"), |ui| {
             ui.label(text(Type::Data, format!("{mine} / {total}"))).on_hover_text(tr!("How many of the shape's points this bone moves. Adjust them with the Bind tool"));
@@ -3570,7 +3589,7 @@ fn bind_props(app: &mut App, ui: &mut egui::Ui, id: anicraft_engine::doc::BoneId
             app.bind.point = Some(shown.saturating_sub(1).min(total - 1));
         }
     });
-    let arm = layer.bone_data();
+    let arm = layer.bone_data_at(app.s.frame);
     let binding = arm.and_then(|a| a.skin_of(id)).and_then(|k| k.points.get(point)).cloned().unwrap_or_default();
     let mut w = binding.weight(id) * 100.0;
     row(ui, tr!("Weight"), |ui| {
@@ -3656,11 +3675,6 @@ fn frame_props(app: &mut App, ui: &mut egui::Ui, layer: &anicraft_engine::doc::L
                 if let Some(symbol) = app.s.editing_symbol() {
                     let writable = app.s.doc.library.iter().any(|s| s.id == symbol);
                     description_props(app, ui, json!({"symbol": symbol.0, "layer": layer.id.0, "frame": k.start}), k.description.clone(), writable);
-                    #[cfg(all(feature="python",not(target_arch="wasm32")))]
-                    if writable {
-                        let symbol_description=app.s.doc.symbol(symbol).filter(|sym| anicraft_engine::doc::puppet::label_layer(&sym.timeline).is_some_and(|l|l.id==layer.id)).map(|sym|sym.description.clone());
-                        if let Some(desc)=symbol_description { puppet_trust_button(app,ui,json!({"symbol":symbol.0,"layer":layer.id.0,"frame":k.start}),&k.description,&desc,&k.python_source); }
-                    }
                     frame_python_props(app, ui, json!({"symbol": symbol.0, "layer": layer.id.0, "frame": k.start}), &k.python_source, writable);
                 } else if app.s.editing.is_empty() {
                     let scene = app.s.scene;

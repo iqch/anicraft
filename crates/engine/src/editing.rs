@@ -309,6 +309,9 @@ impl Session {
             tl.layers.push(placed(&mut doc, hit_timeline(&open), at, frame, ColorEffect::Advanced(hit_tint(tint, alpha))));
         }
         let layer = placed(&mut doc, open.clone(), at, self.frame, ColorEffect::default());
+        doc.authoring_preview_symbol = layer.keyframes.iter().flat_map(|k| k.elements.iter()).find_map(|e| match e.kind {
+            ElementKind::Symbol { symbol, .. } => Some(symbol), _ => None,
+        });
         copy_direct_native_for_picture(&mut doc, self.editing_symbol(), &layer);
         let mut front = Front { layer: layer.id, timeline: open, frame: self.frame, at, parent: None };
         tl.layers.push(layer);

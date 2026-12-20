@@ -264,6 +264,13 @@ pub fn begin(dir: Option<PathBuf>) -> Vec<String> {
     std::panic::set_hook(Box::new(move |info| {
         // Never waits: the panic may have happened while the log was being written.
         write(&format!("panic: {info}"), false);
+        #[cfg(not(target_arch = "wasm32"))]
+        if panic_text(info.payload()).contains("RefCell") {
+            static TRACED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !TRACED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                write(&format!("RefCell panic at {:?}\n{}", info.location(), std::backtrace::Backtrace::force_capture()), false);
+            }
+        }
         previous(info);
     }));
     let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());

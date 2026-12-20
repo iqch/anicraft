@@ -2,7 +2,43 @@ import json as _json
 import json
 import copy as _copy
 import types
+import sys
 import builtins
+import threading as _threading
+
+_runtimes = {}
+_modules = {}
+_failed = {}
+_active = _threading.local()
+
+def phase_module(document, owner, layer, frame, source, strict=False):
+	key = (document, owner, layer, frame)
+	with _runtime_lock:
+		previous = _modules.get(key)
+		if previous is not None and previous[0] == source:
+			return previous[1]
+		if not strict and _failed.get(key) == source:
+			if previous is not None:
+				return previous[1]
+			raise RuntimeError("Frame module initialization failed")
+		name = f'_anicraft_frame_{document}_{owner}_{layer}_{frame}'
+		module = types.ModuleType(name)
+		module.__file__ = f'<{name}>'
+		if 'anicraft' in sys.modules:
+			module.anicraft = sys.modules['anicraft']
+		try:
+			exec(compile(source, module.__file__, 'exec'), module.__dict__)
+		except BaseException:
+			_failed[key] = source
+			if previous is not None and not strict:
+				return previous[1]
+			raise
+		_failed.pop(key, None)
+		_modules[key] = (source, module)
+		sys.modules[name] = module
+		return module
+
+_runtime_lock = _threading.RLock()
 
 class PuppetClip:
 	def __init__(self, puppet, row):
@@ -222,16 +258,58 @@ class PuppetParameter:
 
 
 class Puppet:
-	def __init__(self, context):
-		self.context = context
-		self.name, self.phase, self.phase_frame = context['name'], context['phase'], context['phase_frame']
-		self.changes = []
+	def __init__(self, identity):
+		self._identity = identity
+		self._closed = False
 		return
+
+	def _sample(self):
+		return getattr(_active, 'samples', {}).get(self._identity)
+
 	def _current(self):
-		return self.context
+		if self._closed:
+			raise ReferenceError('Puppet document closed')
+		sample = self._sample()
+		if sample is not None:
+			return sample[0]
+		from _anicraft import _puppet_context
+		data = json.loads(_puppet_context())
+		if instance_identity(data) != self._identity:
+			raise ReferenceError('Puppet is no longer selected')
+		return data
+
+	@property
+	def module(self):
+		if self._closed:
+			raise ReferenceError('Puppet document closed')
+		document, symbol, _, layer, frame, _ = self._identity
+		return _modules[(document, 'symbol_' + str(symbol), layer, frame)][1]
+
+	@property
+	def name(self):
+		return self._current()['name']
+	@property
+	def phase(self):
+		return self._identity[-1]
+	@property
+	def phase_frame(self):
+		return self._identity[-2]
+	@property
+	def id(self):
+		return self._identity[2][-1]
+	@property
+	def symbol_id(self):
+		return self._identity[1]
+	@property
+	def document(self):
+		import anicraft
+		return anicraft.Document(self._current()['identity']['document'])
+	@property
+	def frame(self):
+		return self._current().get('host_frame', self.phase_frame)
 	@property
 	def controls(self):
-		return self.context['controls']
+		return self._current()['controls']
 	@property
 	def channels(self):
 		return PuppetChannels(self)
@@ -241,30 +319,91 @@ class Puppet:
 	def get_value(self, control):
 		return next(_puppet_decode(r, r['value']) for r in self.controls if r['control'] == control)
 	def set_value(self, control, value):
-		for rows, field in ((self.controls, 'value'), (self.context['clips'], 'frame')):
-			for row in rows:
-				if row['control'] == control:
+		self.set_values([{'control': control, 'value': value}])
+		return
+	def set_values(self, values):
+		data = self._current()
+		sample = self._sample()
+		if sample is None:
+			from _anicraft import _puppet_set_values
+			encoded = [dict(item, value=_puppet_encode(next((r for r in data['controls'] if r['control'] == item['control']), {}), item['value'])) for item in values]
+			_puppet_set_values(json.dumps(data['identity']), json.dumps(encoded, allow_nan=False))
+			return
+		for item in values:
+			control, value = item['control'], item['value']
+			for rows, field in ((data['controls'], 'value'), (data['clips'], 'frame')):
+				row = next((r for r in rows if r['control'] == control), None)
+				if row is not None:
 					value = _puppet_encode(row, value)
 					if value is None:
 						value = row.get('default', 0)
 					row[field] = value
-					self.changes.append({'control': control, 'value': value})
-					return
-		raise KeyError(control)
-	def set_values(self, values):
-		for item in values:
-			self.set_value(item['control'], item['value'])
+					sample[1].append({'control': control, 'value': value})
+					break
+			else:
+				raise KeyError(control)
 		return
 
+
+def instance_identity(data):
+	return (data['document'], data['symbol_id'], tuple(data['instance']), data['label_layer'], data.get('module_frame', data['phase_frame']), data['phase'])
+
+
+def instance(data):
+	identity = instance_identity(data)
+	with _runtime_lock:
+		puppet = _runtimes.get(identity)
+		if puppet is None:
+			puppet = Puppet(identity)
+			_runtimes[identity] = puppet
+		return puppet
+
+
+def release_document(document):
+	with _runtime_lock:
+		for key in list(_runtimes):
+			if key[0] == document:
+				_runtimes.pop(key)._closed = True
+		for key in list(_modules):
+			if key[0] == document:
+				_, module = _modules.pop(key)
+				if sys.modules.get(module.__name__) is module:
+					del sys.modules[module.__name__]
+		for key in list(_failed):
+			if key[0] == document:
+				del _failed[key]
+	return
+
+
 def evaluate(source, context, events):
-	puppet = Puppet(json.loads(context))
-	module = types.ModuleType('puppet_evaluation')
-	puppet.module = module
-	module.puppet = puppet
-	exec(compile(source, '<puppet evaluation>', 'exec'), module.__dict__)
+	data = json.loads(context)
+	identity = instance_identity(data)
+	with _runtime_lock:
+		puppet = instance(data)
+		module_key = (data['document'], 'symbol_' + str(data['symbol_id']), data['label_layer'], data.get('module_frame', data['phase_frame']))
+		entry = _modules.get(module_key)
+		if entry is None:
+			raise RuntimeError('Frame module was not prepared before evaluation')
+		module = entry[1]
+		samples = getattr(_active, 'samples', None)
+		if samples is None:
+			samples = _active.samples = {}
+		previous = samples.get(identity)
+		sample = samples[identity] = [data, []]
+		try:
+			return _evaluate_instance(puppet, module, sample, events)
+		finally:
+			if previous is None:
+				del samples[identity]
+			else:
+				samples[identity] = previous
+
+
+def _evaluate_instance(puppet, module, sample, events):
 	issues = []
 	for event in json.loads(events):
-		start = len(puppet.changes)
+		start = len(sample[1])
+		before = _copy.deepcopy(sample[0])
 		try:
 			parameter = PuppetParameter(puppet, event['parameter'])
 			callback = getattr(builtins, event['callback'], None) or getattr(module, event['callback'])
@@ -273,12 +412,9 @@ def evaluate(source, context, events):
 				raise ValueError('returned False')
 			if result is not None and result is not True:
 				raise TypeError('python:onChange must return False, True or None')
-			json.dumps(puppet.changes[start:], allow_nan=False)
+			json.dumps(sample[1][start:], allow_nan=False)
 		except Exception as exc:
 			issues.append(f"{event['callback']}: {type(exc).__name__}: {exc}")
-			# Restore the last accepted values, including writes to child clips.
-			accepted = puppet.changes[:start]
-			puppet.context = json.loads(context)
-			puppet.changes = []
-			puppet.set_values(accepted)
-	return json.dumps(dict(changes=puppet.changes, issues=issues), allow_nan=False)
+			sample[0] = before
+			del sample[1][start:]
+	return json.dumps(dict(changes=sample[1], issues=issues), allow_nan=False)

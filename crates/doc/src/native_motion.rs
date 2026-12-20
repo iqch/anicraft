@@ -5,7 +5,18 @@
 use crate::{armature, motion::PropertyKey, Document, NativeNurbsObject, Timeline, native_attachments as attachments};
 use craft_nurbs::{CurveFile, NodeId, geom::Point};
 use serde::{Deserialize, Serialize};
+use rayon::prelude::*;
 use std::collections::{BTreeMap, HashSet};
+
+// Keep small contours serial; Rayon reuses the existing pool even inside an
+// object-level parallel batch. Indexed collection preserves authored CV order.
+fn map_cv<T: Sync, U: Send>(points: &[T], min_parallel: usize, map: impl Fn(usize, &T) -> U + Sync + Send) -> Vec<U> {
+    if points.len() >= min_parallel && rayon::current_num_threads() > 1 {
+        points.par_iter().enumerate().map(|(i, point)| map(i, point)).collect()
+    } else {
+        points.iter().enumerate().map(|(i, point)| map(i, point)).collect()
+    }
+}
 
 const MAX_TRACKS: usize = 4096;
 const MAX_ANCHORS: usize = 256;
@@ -378,6 +389,22 @@ impl NativeNurbsObject {
 
     /// Evaluate authoring properties, then the particular symbol-instance override, without
     /// duplicating the symbol's authored CurveFile or changing its stable IDs.
+    pub(crate) fn held_at(&self, frame:u32) -> std::borrow::Cow<'_,Self> {
+        let future = |t:&NativeTrack| t.keys.last().is_some_and(|k|k.frame>frame);
+        if !self.frame_curve_files.keys().any(|f|*f>frame) && !self.region_styles.keys().any(|f|*f>frame)
+            && !self.tracks.iter().chain(self.instance_overrides.values().flatten()).any(future) {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let mut held=self.clone();
+        held.frame_curve_files.retain(|f,_|*f<=frame);
+        held.region_styles.retain(|f,_|*f<=frame);
+        for track in held.tracks.iter_mut().chain(held.instance_overrides.values_mut().flatten()) {
+            track.keys.retain(|k| k.frame<=frame);
+        }
+        held.tracks.retain(|t|!t.keys.is_empty());
+        for tracks in held.instance_overrides.values_mut() { tracks.retain(|t|!t.keys.is_empty()); }
+        std::borrow::Cow::Owned(held)
+    }
     pub fn sampled(&self, time: f32, instance: Option<u64>) -> Result<(Self, CurveFile), String> {
         let (object, mut file) = self.sampled_attachment_base(time, instance)?;
         crate::native_attachment_controls::apply(self, &mut file, time, instance)?;
@@ -676,7 +703,10 @@ fn prepared<T: 'static>(
             entries.push_front(entry);
             return Ok(data);
         }
+        // Nested rig evaluation can re-enter the same thread-local cache.
+        drop(entries);
         let data = std::rc::Rc::new(build()?);
+        let mut entries = cell.borrow_mut();
         entries.truncate(11);
         entries.push_front(RigEntry { path: curve.path.clone(), xf: curve.xf,
             transform: object.transform, sampling: object.sampling, boundary, data: data.clone() });
@@ -905,11 +935,11 @@ pub fn layer_root_bind_geometry(file: &CurveFile, object: &NativeNurbsObject) ->
 /// must retain their original CVs and must not receive independent bone weights.
 /// Debris instances are materialized after the deformed base has been evaluated.
 /// No per-object Bone binding or Shape proxy is stored.
-pub(crate) fn apply_layer_skeleton(file: &mut CurveFile, object: &NativeNurbsObject, arm: &armature::Armature, pose: &armature::Pose) -> Result<(), String> {
-    apply_pin_skeleton(file,object,arm,pose,false)
+pub(crate) fn apply_layer_skeleton(file: &mut CurveFile, object: &NativeNurbsObject, arm: &armature::Armature, pose: &armature::Pose, delta_mush: bool) -> Result<(), String> {
+    apply_pin_skeleton(file,object,arm,pose,false,delta_mush)
 }
 
-pub(crate) fn apply_pin_skeleton(file: &mut CurveFile, object: &NativeNurbsObject, arm: &armature::Armature, pose: &armature::Pose, authored_indices: bool) -> Result<(), String> {
+pub(crate) fn apply_pin_skeleton(file: &mut CurveFile, object: &NativeNurbsObject, arm: &armature::Armature, pose: &armature::Pose, authored_indices: bool, delta_mush: bool) -> Result<(), String> {
     // In T-pose the live editor must display authored NURBS immediately;
     // only the off-thread diagnostics recalculate rest-space bindings.
     if arm.t_pose { return Ok(()); }
@@ -929,26 +959,25 @@ pub(crate) fn apply_pin_skeleton(file: &mut CurveFile, object: &NativeNurbsObjec
     // source geometry (e.g. hidden Debris phases), not separate skin members.
     let root = file.root;
     let refined_root = if authored_indices { file.curve(root).ok_or("missing root")?.clone() } else { layer_root_bind_geometry(file, object)? };
+    let regions = crate::skin::BindRegionFields::new(arm);
     for rec in file.curves.iter_mut().filter(|record| record.id == root) {
         // The evaluated CurveFile is transient: enhance only the root's skin
         // geometry before computing weights; authored CV indices are untouched.
         rec.curve = refined_root.clone();
         let inv_curve = rec.curve.xf.inverse();
         if !inv_curve.as_coeffs().iter().all(|v| v.is_finite()) { return Err("non-invertible native curve in layer rig".into()); }
-        let (_, bindings) = layer_curve_sites_and_bindings_with_capture(&rec.curve, object, &segments, &captures, arm.skinning_method, arm.harmonic_iterations, arm.harmonic_open_width)?;
+        let (sites, mut bindings) = layer_curve_sites_and_bindings_with_capture(&rec.curve, object, &segments, &captures, arm.skinning_method, arm.harmonic_iterations, arm.harmonic_open_width)?;
+        regions.apply(sites, &mut bindings);
         // Evaluate every original control in stage space, then refine the transient
         // contour as one object. A point-by-point edit would hide neighbourhood
         // information from the rest-relative Delta Mush pass.
-        let rest: Vec<anicraft_geom::Vec2> = rec.curve.path.controls().iter().map(|cp| {
-            let control = rec.curve.xf * cp.position;
-            object.transform.apply(anicraft_geom::Vec2::new(control.x as f32, control.y as f32))
-        }).collect();
-        let mut bound: Vec<bool> = bindings.iter().map(|binding| !binding.bones.is_empty()).collect();
-        // Corners follow the rig and Pushup exactly, separating smoothing spans.
-        for &i in rec.curve.path.corners() {
-            if let Some(flag) = bound.get_mut(i) { *flag = false; }
-        }
-        let posed: Vec<anicraft_geom::Vec2> = rest.iter().enumerate().map(|(index, &point)| {
+        let curve_xf = rec.curve.xf;
+        let object_xf = object.transform;
+        let rest = map_cv(rec.curve.path.controls(), 256, |_, cp| {
+            let control = curve_xf * cp.position;
+            object_xf.apply(anicraft_geom::Vec2::new(control.x as f32, control.y as f32))
+        });
+        let posed = map_cv(&rest, 64, |index, &point| {
             let mut offset = anicraft_geom::Vec2::ZERO;
             if let Some(binding) = bindings.get(index) {
                 for &crate::skin::Influence(bone, weight) in &binding.bones {
@@ -957,14 +986,22 @@ pub(crate) fn apply_pin_skeleton(file: &mut CurveFile, object: &NativeNurbsObjec
             }
             let moved = point + offset;
             moved + armature::pushup_displacement(&circles, moved)
-        }).collect();
-        let smoothed = crate::skin::delta_mush_contour(&rest, &posed, &bound, rec.curve.path.is_periodic());
+        });
+        let smoothed = if delta_mush {
+            let mut bound: Vec<bool> = bindings.iter().map(|binding| !binding.bones.is_empty()).collect();
+            // Corners separate smoothing spans.
+            for &i in rec.curve.path.corners() {
+                if let Some(flag) = bound.get_mut(i) { *flag = false; }
+            }
+            crate::skin::delta_mush_contour(&rest, &posed, &bound, rec.curve.path.is_periodic())
+        } else { posed };
         if smoothed != rest {
-            let positions: Vec<_> = smoothed.into_iter().enumerate().map(|(i, moved)| {
-                if moved == rest[i] { return rec.curve.path.controls()[i].position; }
+            let controls = rec.curve.path.controls();
+            let positions = map_cv(&smoothed, 256, |i, &moved| {
+                if moved == rest[i] { return controls[i].position; }
                 let local = inv_object.apply(moved);
                 inv_curve * Point::new(f64::from(local.x), f64::from(local.y))
-            }).collect();
+            });
             rec.curve.path = rec.curve.path.with_control_positions(&positions).map_err(|e| e.to_string())?;
         }
     }
@@ -976,9 +1013,9 @@ pub(crate) fn apply_pin_skeleton(file: &mut CurveFile, object: &NativeNurbsObjec
 pub(crate) fn apply_bone_anchors(file: &mut CurveFile, object: &NativeNurbsObject, document: &Document, timeline: &Timeline, frame: u32) -> Result<(), String> {
     if let crate::NativeOwner::Layer(host) = object.owner {
         if let Some(bones) = timeline.bone_sublayer(host) {
-            if let Some(arm) = bones.bone_data() {
+            if let Some(arm) = bones.bone_data_at(frame) {
                 let pose = crate::eval::layer_rig_pose(document, timeline, bones, host, frame);
-                return apply_layer_skeleton(file, object, arm, &pose);
+                return apply_layer_skeleton(file, object, arm, &pose, timeline.layer(host).is_none_or(|l| l.delta_mush));
             }
         }
     }
@@ -991,9 +1028,9 @@ pub(crate) fn apply_legacy_bone_anchors(file: &mut CurveFile, object: &NativeNur
     if object.anchors.is_empty() { return Ok(()); }
     let mut shifts = BTreeMap::<u64, Vec<([f64; 2], [f64; 2], f64)>>::new();
     for layer in &timeline.layers {
-        if layer.is_layer_rig() { continue; }
-        let Some(arm) = layer.bone_data() else { continue };
-        if !object.anchors.iter().any(|a| arm.bone(a.bone).is_some()) { continue; }
+        if layer.is_layer_rig_at(frame) { continue; }
+        let Some(arm) = layer.bone_data_at(frame) else { continue };
+        if arm.t_pose || !object.anchors.iter().any(|a| arm.bone(a.bone).is_some()) { continue; }
         let Some((_, elements)) = crate::eval::evaluate_tweened(layer, frame, None) else { continue; };
         let rest_elements = elements.into_owned();
         let rest = armature::bones_at(arm, &rest_elements, &armature::Pose::default());
@@ -1019,8 +1056,8 @@ pub(crate) fn apply_legacy_bone_anchors(file: &mut CurveFile, object: &NativeNur
         let inverse_curve = curve.curve.xf.inverse();
         if !inverse_curve.as_coeffs().iter().all(|v| v.is_finite()) { return Err("non-invertible native curve transform for bone anchors".into()); }
         let native_origin = inverse_curve * Point::new(0.0, 0.0);
-        let controls = curve.curve.path.controls().to_vec();
-        for (index, mut cp) in controls.into_iter().enumerate() {
+        let updates = map_cv(curve.curve.path.controls(), 64, |_, control| {
+            let mut cp = (*control).clone();
             let mut dx = 0.0;
             let mut dy = 0.0;
             let mut total = 0.0;
@@ -1037,6 +1074,12 @@ pub(crate) fn apply_legacy_bone_anchors(file: &mut CurveFile, object: &NativeNur
             if total > 0.0 {
                 let scale = 1.0 / total.max(1.0);
                 cp.position = Point::new(cp.position.x + dx * scale, cp.position.y + dy * scale);
+                Some(cp)
+            } else { None }
+        });
+        // Keep the existing ordered path edits and validation semantics.
+        for (index, update) in updates.into_iter().enumerate() {
+            if let Some(cp) = update {
                 curve.curve.path = curve.curve.path.set_control(index, cp).map_err(|e| e.to_string())?;
             }
         }

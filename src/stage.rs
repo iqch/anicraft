@@ -221,6 +221,8 @@ pub struct Cache {
     pub service: Option<RenderService>,
     /// Frame-cache set for the current editable Timeline, invalidated on document changes.
     pub timeline_cache_set: Option<(anicraft_engine::StateId, usize, u64)>,
+    /// Scene for which the automatic retry has already been used.
+    retry_scene: Option<u64>,
     /// Document state of the picture on screen (an edit makes it differ).
     pub shown_state: Option<anicraft_engine::StateId>,
     /// Movie frame of the picture on screen (playing or scrubbing makes it differ).
@@ -262,7 +264,7 @@ fn motion_preview(app:&mut App)->Option<std::sync::Arc<crate::motion_path::Shown
 
 impl Default for Cache {
     fn default() -> Self {
-        Cache { tiles: Vec::new(), usd_drag_underlay: None, tick: 0, ms: 0.0, ready: (0, 0), canvas: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), canvas_pixels_per_point: 1.0, laid_out: false, service: None, timeline_cache_set: None, shown_state: None, shown_frame: None, playback_presented: None, last_scale: None, gpu: Default::default(), drawn_by: None, pattern: None, selection_box: None, motion_preview: None, controller_overlay: None }
+        Cache { tiles: Vec::new(), usd_drag_underlay: None, tick: 0, ms: 0.0, ready: (0, 0), canvas: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), canvas_pixels_per_point: 1.0, laid_out: false, service: None, timeline_cache_set: None, retry_scene: None, shown_state: None, shown_frame: None, playback_presented: None, last_scale: None, gpu: Default::default(), drawn_by: None, pattern: None, selection_box: None, motion_preview: None, controller_overlay: None }
     }
 }
 
@@ -276,11 +278,26 @@ impl Cache {
         })
     }
 
+    /// Explicit preview reset; does not edit the document or its history.
+    pub fn reset_renderer(&mut self) {
+        self.forget_document();
+        self.drawn_by = None;
+        self.selection_box = None;
+        self.motion_preview = None;
+        self.ms = 0.0;
+        if let Some(s) = &mut self.service {
+            s.recover_worker();
+            s.set_rasterizer(None);
+        }
+        self.gpu.reset_preview();
+    }
+
     /// Another document is shown from now on (ADR 0112): the tiles of the one put aside go, and
     /// the render service's pictures with them, so only the document on screen holds graphics
     /// memory.
     pub fn forget_document(&mut self) {
         self.tiles.clear();
+        self.retry_scene = None;
         self.controller_overlay = None;
         self.timeline_cache_set = None;
         self.usd_drag_underlay = None;
@@ -1553,7 +1570,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     {
         let sp = to_stage(p);
         let effector = app.s.hit_test(to_v(sp), 9.0 / zoom.max(1e-3)).filter(|(_,id)| {
-            app.s.timeline().layers.iter().any(|l| l.bone_data().is_some_and(|a| a.joint_effectors.iter().any(|e| e.clip == *id)))
+            app.s.timeline().layers.iter().any(|l| l.bone_data_at(app.s.frame).is_some_and(|a| a.joint_effectors.iter().any(|e| e.clip == *id)))
         });
         if let Some((layer,id)) = effector {
             crate::native_tool::clear_selection(app);
@@ -1781,7 +1798,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let ctx = ui.ctx().clone();
             app.stage_cache.service = Some(RenderService::new((app.prefs.stage_cache_mb as usize * 1024 * 1024).min(crate::platform::stage_cache_bytes(crate::platform::OS)), Some(Box::new(move || ctx.request_repaint()))));
         }
-        if let Some(svc) = &app.stage_cache.service {
+        if let Some(svc) = &mut app.stage_cache.service {
+            svc.recover_worker();
             svc.set_cache_budget((app.prefs.stage_cache_mb as usize * 1024 * 1024).min(crate::platform::stage_cache_bytes(crate::platform::OS)));
             // The stage's size in pixels: a change brings a GPU retry forward (ADR 0092).
             let size = ((vis.width() * ppp).round() as u32, (vis.height() * ppp).round() as u32);
@@ -1979,6 +1997,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             let wall = started.elapsed().as_secs_f32() * 1000.0;
             let mut ms = 0.0f32;
             let mut error = None;
+            let mut failed_scene = None;
             for (&i, img) in missing.iter().zip(results) {
                 if let Some(img) = img {
                     ms += img.ms;
@@ -2005,9 +2024,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         app.stage_cache.drawn_by = Some((img.gpu, img.fallback.clone()));
                     }
                     if let Some(e) = app.stage_cache.upload(ui.ctx(), &img, &jobs[i].0, &keys) {
+                        failed_scene = Some(jobs[i].1.scene);
                         error = Some(e);
                     }
                 }
+            }
+            if let Some(scene) = failed_scene
+                && app.stage_cache.retry_scene != Some(scene)
+            {
+                // An error image is a cache hit but cannot be uploaded. Retry once
+                // with fresh scene data while keeping the last good Stage textures.
+                app.stage_cache.retry_scene = Some(scene);
+                if let Some(service) = &app.stage_cache.service { service.forget_pictures(); }
+                ui.ctx().request_repaint();
             }
             #[cfg(not(target_arch = "wasm32"))]
             for message in anicraft_engine::render::drain_composecraft_fx_errors() {
@@ -2033,6 +2062,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let ready = keys.iter().filter(|k| app.stage_cache.tiles.iter().any(|t| t.key == **k)).count();
         app.stage_cache.ready = (ready, keys.len());
         if ready == keys.len() && !zooming && !usd_drag_preview {
+            app.stage_cache.retry_scene = None;
             app.stage_cache.shown_state = Some(state);
             app.stage_cache.shown_frame = Some(pic.frame);
             app.stage_cache.playback_presented = Some((app.s.state, app.s.scene, app.s.frame));
@@ -2044,6 +2074,10 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         } else if !zooming && app.stage_cache.service.as_ref().is_some_and(|s| !s.has_thread()) {
             // No render thread tells us when the rest is ready: it is drawn next frame.
             ui.ctx().request_repaint();
+        } else if !zooming && !usd_drag_preview && ready < keys.len()
+            && app.stage_cache.service.as_ref().is_some_and(|service| service.busy())
+        {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(500));
         }
 
         // Look-ahead: the ring of tiles around the view (a pan reveals them instantly) and,
@@ -2239,7 +2273,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         crate::native_tool::paint_attachments(app, &painter, |p| to_screen(p));
         crate::native_tool::paint_draft(app, &painter, |p| to_screen(p));
     }
-    let t_pose_overlays = app.s.timeline().layers.iter().any(|layer| layer.is_layer_rig() && layer.bone_data().is_some_and(|arm| arm.t_pose));
+    let t_pose_overlays = app.s.timeline().layers.iter().any(|layer| layer.is_layer_rig() && layer.bone_data_at(app.s.frame).is_some_and(|arm| arm.t_pose));
     if !preview && app.tool == Tool::Select && t_pose_overlays {
         crate::native_tool::paint_selection(app, &painter, |p| to_screen(p), T.selection);
     }

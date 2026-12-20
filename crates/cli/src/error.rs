@@ -40,6 +40,9 @@ pub enum CliError {
     InPlaceNotUsed,
 
     // ----- exit 1: it ran and failed -----
+    #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+    #[error("Python: {0}")]
+    Python(String),
     /// The engine's commands take paths as JSON, which holds only text.
     #[error("{}: the path is not valid Unicode", .0.display())]
     NotUnicode(PathBuf),

@@ -337,8 +337,8 @@ pub fn confirmation(s: &Session, id: &str, p: &Value) -> Option<Confirmation> {
         "bone.remove" => {
             // The bone's moves in every pose go with it (ADR 0043); one pose loses nothing.
             let id = anicraft_doc::BoneId(p.get("bone").and_then(Value::as_u64)?);
-            let l = s.timeline().layers.iter().find(|l| l.bone_data().is_some_and(|a| a.bone(id).is_some()))?;
-            let arm = l.bone_data()?;
+            let l = s.timeline().layers.iter().find(|l| l.bone_data_at(s.frame).is_some_and(|a| a.bone(id).is_some()))?;
+            let arm = l.bone_data_at(s.frame)?;
             let n = crate::cmds_bone::poses(l);
             let below = arm.subtree(id).len().saturating_sub(1);
             let name = arm.bone(id).map(|b| if b.name.is_empty() { "The bone".to_string() } else { format!("“{}”", b.name) })?;

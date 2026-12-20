@@ -89,3 +89,14 @@ then `tools/list` and `tools/call`. Verify discovery, unauthenticated refusal, i
 import `update/copy/raw`, chunked payloads and atomic batch, request replay, app restart and
 port cleanup. This document describes the **R116 implementation**, pending Cargo/Windows
 integration validation; do not claim GUI-to-GUI parity before running the two applications.
+
+
+## Bone bind region metadata (AC-R342)
+
+AC-R342 — Bind Regions: select two ordinary closed single-contour NURBS (without attachments), then select one bone. Properties > Create Bind Region captures independent pre-skinning contour snapshots in timeline coordinates in the current bone key. Each region has Active (true), Value (1.0), Mode (Add/Mult/Replace; Add default), and Remove. Commands bone.bind_region_add/set/remove are undoable. Existing documents default to an empty region list. No skinning or pose changes are performed by these commands.
+
+- `bone.bind_region_add`: `{bone, natives:[first,second]}`
+- `bone.bind_region_set`: `{bone,index,active?,value?,mode?:add|mult|replace}`
+- `bone.bind_region_remove`: `{bone,index}`
+
+Indices are zero-based. The contour pair preserves selection order.

@@ -343,7 +343,7 @@ fn sanitize_repairs_hostile_slides() {
     assert!(arm.sanitize());
     let b = arm.bone(B2).unwrap();
     assert_eq!((b.slide_x, b.slide_y, b.spring), (None, Some(Limits { min: -MAX_SLIDE, max: MAX_SLIDE }), None));
-    let mut p = Pose(vec![JointAngle { bone: B2, angle: 0.0, turn: 0.0, root_turn: 0.0, x: f32::NAN, y: -1e20, push_along: 0.0, push_normal: 0.0, push_scale: 0.0 }]);
+    let mut p = Pose(vec![JointAngle { effector_driven: false, effector_slide: false, bone: B2, angle: 0.0, turn: 0.0, root_turn: 0.0, x: f32::NAN, y: -1e20, push_along: 0.0, push_normal: 0.0, push_scale: 0.0 }]);
     assert!(p.sanitize());
     assert_eq!(p.slide(B2), Vec2::new(0.0, -MAX_SLIDE));
     // Older poses (no slides) still read; slides of 0 are not written.

@@ -1,3 +1,7 @@
+## AC-R348 — Artwork Layer Properties: Delta Mush enabled by default; disabling skips native layer-rig smoothing in rendering, geometry queries and pins, preserving skinning and Pushup. Undoable layer.set_properties delta_mush boolean.
+
+<!-- AC-R338 — Reset to T-pose resets the selected bone/joint subtree and bound effectors by default in the UI; Ctrl preserves single-target behavior. The command accepts subtree:true, defaults to the historical behavior for API callers, and uses exact authored keys. Locked, missing or ambiguous effector targets reject the entire command. -->
+
 # LayerRig: joint rotation and editor-only Effectors (AC-R181)
 
 ## User-facing workflow

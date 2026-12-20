@@ -1,7 +1,7 @@
 use crate::{Document, Symbol, ElementKind, Property, Channel, FilterParam, FilterProp, puppet::{self, Control, Field, Target}};
 #[derive(Clone)]
 pub struct Row { pub control:Control, pub address:String, pub name:String, pub default:f32, pub value:Option<f32>, pub key:bool, pub animated:bool, pub choices:Vec<(u32,String)> }
-impl Row { pub fn shown(&self)->f32 { self.value.unwrap_or(self.default) } pub fn typed(&self,v:f32)->serde_json::Value { match self.control.field { Field::Custom{kind:3,..}=>self.choices.iter().find(|(n,_)|*n as f32==v).map(|(_,s)|serde_json::json!(s)).unwrap_or(serde_json::Value::Null), Field::Custom{kind:4,..}=>serde_json::json!(v!=0.0), _=>serde_json::json!(v) } } }
+impl Row { pub fn shown(&self)->f32 { self.value.unwrap_or(self.default) } pub fn typed(&self,v:f32)->serde_json::Value { match self.control.field { Field::Custom{kind:3,..}=>self.choices.iter().find(|(n,_)|*n as f32==v).map(|(_,s)|serde_json::json!(s)).unwrap_or(serde_json::Value::Null), Field::Custom{kind:4,..}|Field::JointShowInClip=>serde_json::json!(v!=0.0), _=>serde_json::json!(v) } } }
 pub fn group(field:Field)->Option<(String,Vec<Field>,Option<Vec<f32>>)> {
     use Property as P;use Field as F;
     let motion=|a:&[Property]|a.iter().copied().map(F::Motion).collect::<Vec<_>>();

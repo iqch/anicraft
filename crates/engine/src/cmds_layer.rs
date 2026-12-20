@@ -54,12 +54,12 @@ pub fn specs() -> Vec<CommandSpec> {
             "Layer Properties",
             "Modify/Timeline",
             None,
-            "{layer?, name?, type?: normal|mask|masked|guide|guided, mask?: coverage|alpha|luminance (a mask layer's mask type), color?, outline?: bool (view as outlines), height?: 100|200|300, opacity?: 0..100 (percent), visible?, pre_visibility?: off|hold|continue, post_visibility?: off|hold|continue, locked?, onion?, motion_blur?: {enabled, shutter, samples, subpixel_x, subpixel_y, sampling?:grid|stochastic, filter?:box|gaussian|catmull_rom|sinc, curve:[{phase,visibility}]}, fx_stack?: [{instance_id:uint,package:string,enabled:bool,parameters:object}] } sets several at once, as one undo step; answers with the layer's properties",
+            "{layer?, name?, type?: normal|mask|masked|guide|guided, mask?: coverage|alpha|luminance (a mask layer's mask type), color?, outline?: bool (view as outlines), height?: 100|200|300, opacity?: 0..100 (percent), visible?, pre_visibility?: off|hold|continue, post_visibility?: off|hold|continue, locked?, onion?, delta_mush?: bool, motion_blur?: {enabled, shutter, samples, subpixel_x, subpixel_y, sampling?:grid|stochastic, filter?:box|gaussian|catmull_rom|sinc, curve:[{phase,visibility}]}, fx_stack?: [{instance_id:uint,package:string,enabled:bool,parameters:object}] } sets several at once, as one undo step; answers with the layer's properties",
             true,
             set_properties,
         ),
         c("layer.fx.script.set", "Update ComposeCraft FX Script", "", None, "{scene:uint,layer:uint,fx:uint,script:object,context?:object} atomically updates one embedded composition graph in any scene, preserving other FX and undo history", true, set_fx_script),
-        c("layer.properties", "Get Layer Properties", "", None, "{layer?} the layer's name, type, mask type (mask layers), colour, outline, height (percent), opacity (percent), visible, pre_visibility, post_visibility, locked, onion, motion_blur, fx_stack and optional video", false, |s, p| properties(s, layer_id(s, p)?)),
+        c("layer.properties", "Get Layer Properties", "", None, "{layer?} the layer's name, type, mask type (mask layers), colour, outline, height (percent), opacity (percent), visible, pre_visibility, post_visibility, locked, onion, delta_mush, motion_blur, fx_stack and optional video", false, |s, p| properties(s, layer_id(s, p)?)),
     ]
 }
 
@@ -206,6 +206,7 @@ fn set_properties(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(blur)
     }).transpose()?;
     let (visible, locked, onion) = (opt_bool(p, "visible")?, opt_bool(p, "locked")?, opt_bool(p, "onion")?);
+    let delta_mush = opt_bool(p, "delta_mush")?;
     let parse_visibility = |key: &str| -> Result<Option<OutsideFrameMode>> {
         opt_str(p, key)?.map(|name| OutsideFrameMode::from_key(name).ok_or_else(|| EngineError::Param(format!("'{key}' must be off, hold, or continue")))).transpose()
     };
@@ -250,6 +251,7 @@ fn set_properties(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = post_visibility {
         l.post_visibility = v;
     }
+    if let Some(v) = delta_mush { l.delta_mush = v; }
     if let Some(b) = exposure { l.motion_blur = b; }
     if let Some(stack) = fx_stack { crate::object_api::validate_automation_stack(&l.fx_stack,&stack).map_err(|e|EngineError::Param(e.to_string()))?; l.fx_stack = stack; }
     if let Some(v) = locked {
@@ -286,6 +288,7 @@ fn properties(s: &Session, id: LayerId) -> Result<Value> {
         "motion_blur": l.motion_blur,
         "fx_stack": fx_stack,
         "locked": l.locked,
+        "delta_mush": l.delta_mush,
         "onion": l.onion,
     });
     // A reference video (ADR 0116), on the layers that have one.

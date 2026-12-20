@@ -50,7 +50,7 @@ pub fn copy_document(s: &Session) -> ApiResult<Document> {
 }
 
 pub fn layer_params(l: &Layer) -> Value {
-    json!({"id":l.id.0,"name":l.name,"description":l.description,"kind":format!("{:?}",l.kind).to_lowercase(),"parent_id":l.parent.map(|x|x.0),"rig_parent_id":l.rig_parent.map(|x|x.0),"visible":l.visible,"locked":l.locked,"outline":l.outline,"color":l.color.to_hex_alpha(),"onion":l.onion,"height":l.height_rows,"depth":l.depth,"attached":l.attached,"volume":l.volume,"muted":l.muted,"mask_mode":l.mask_mode,"opacity":l.opacity,"pre_visibility":l.pre_visibility,"post_visibility":l.post_visibility,"motion_blur":l.motion_blur,"fx_stack":l.fx_stack,"depth_keys":l.depth_keys,"armature":l.armature,"layer_rig":l.layer_rig,"video":l.video,"keyframe_count":l.keyframes.len(),"frame_count":l.end_frame()})
+    json!({"id":l.id.0,"name":l.name,"description":l.description,"kind":format!("{:?}",l.kind).to_lowercase(),"parent_id":l.parent.map(|x|x.0),"rig_parent_id":l.rig_parent.map(|x|x.0),"visible":l.visible,"locked":l.locked,"outline":l.outline,"color":l.color.to_hex_alpha(),"onion":l.onion,"height":l.height_rows,"depth":l.depth,"attached":l.attached,"volume":l.volume,"muted":l.muted,"mask_mode":l.mask_mode,"opacity":l.opacity,"pre_visibility":l.pre_visibility,"post_visibility":l.post_visibility,"motion_blur":l.motion_blur,"fx_stack":l.fx_stack,"depth_keys":l.depth_keys,"rig_keys":l.keyframes.iter().filter(|k|k.skeleton().is_some()).map(|k|k.start).collect::<Vec<_>>(),"armature":l.armature,"layer_rig":l.layer_rig,"video":l.video,"keyframe_count":l.keyframes.len(),"frame_count":l.end_frame()})
 }
 pub fn tree_with_keys(t: &Timeline, include_keys: bool) -> Value {
     // Parent IDs describe folders AND masks/guides. Keep every layer and its original order.

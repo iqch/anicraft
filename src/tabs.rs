@@ -559,6 +559,8 @@ fn remove_parked(app: &mut App, id: u64) {
     let slot = app.tabs.slots.remove(i);
     if let Some(mut p) = slot.parked {
         p.saver.finish(&p.s, true);
+        #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
+        anicraft_engine::doc::puppet_auto::release_document(p.s.doc.puppet_session_id);
     }
     if i < app.tabs.active {
         app.tabs.active -= 1;

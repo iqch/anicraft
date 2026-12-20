@@ -10,6 +10,7 @@ use std::sync::Arc;
 pub fn specs() -> Vec<CommandSpec> {
     let c = |id, label, menu, shortcut, params, mutates, run| CommandSpec { id, label, menu, shortcut, params, mutates, run };
     vec![
+        c("scene.set_presets_dir", "Set Scene Presets Directory", "", None, "{directory:string}", true, set_presets_dir),
         c("scene.new", "New Scene", "Insert", None, "{name?}", true, new_scene as crate::RunFn),
         c("scene.extend", "Create Extended Scene", "Insert", None, "{source:{kind:local,scene:index}|{kind:referenced,namespace,scene},name?}: linked source layers plus local editable overlays", true, extend_scene),
         c("scene.inherit_override", "Override Inherited Layer", "Modify/Scene", None, "{layer,visible?|fx?|motion_blur?|instance?,enabled?}: source remains read only", true, inherit_override),
@@ -46,6 +47,13 @@ pub(crate) fn open_scene(s: &mut Session, i: usize) {
     s.frame = 0;
     s.layer = s.timeline().layers.first().map_or(LayerId(0), |l| l.id);
     s.selection.clear();
+}
+
+fn set_presets_dir(s: &mut Session, p: &Value) -> Result<Value> {
+    let directory = p["directory"].as_str().ok_or_else(|| EngineError::Param("Expected directory".into()))?;
+    let scene = s.doc.scenes.get_mut(s.scene).ok_or_else(|| EngineError::State("Scene missing".into()))?;
+    Arc::make_mut(scene).presets_dir = directory.to_owned();
+    Ok(json!({"directory":directory}))
 }
 
 fn scene_json(s: &Session) -> Value {
@@ -190,7 +198,7 @@ pub(crate) fn reid(s: &mut Session, tl: &Timeline) -> Timeline {
         }
     }
     for layer in &tl.layers {
-        if let Some(armature) = layer.bone_data() {
+        for armature in layer.keyframes.iter().filter_map(|k|layer.bone_data_at(k.start)) {
             for bone in &armature.bones {
                 element_ids.entry(bone.parent).or_insert_with(|| ElementId(s.doc.alloc_id()));
                 element_ids.entry(bone.child).or_insert_with(|| ElementId(s.doc.alloc_id()));
@@ -210,10 +218,11 @@ pub(crate) fn reid(s: &mut Session, tl: &Timeline) -> Timeline {
         cloned.parent = layer.parent.and_then(|p| layer_ids.get(&p).copied());
         cloned.rig_parent = layer.rig_parent.and_then(|p| layer_ids.get(&p).copied());
         let mut bone_ids = BTreeMap::<BoneId, BoneId>::new();
-        if let Some(armature) = layer.bone_data() {
+        for key in &layer.keyframes {
+            let Some(armature) = layer.bone_data_at(key.start) else {continue};
             let mut armature = armature.clone();
             for bone in &armature.bones {
-                bone_ids.insert(bone.id, BoneId(s.doc.alloc_id()));
+                bone_ids.entry(bone.id).or_insert_with(|| BoneId(s.doc.alloc_id()));
             }
             for bone in &mut armature.bones {
                 bone.id = bone_ids.get(&bone.id).copied().unwrap_or(bone.id);
@@ -232,11 +241,12 @@ pub(crate) fn reid(s: &mut Session, tl: &Timeline) -> Timeline {
                     }
                 }
             }
-            cloned.set_bone_data(armature);
+            cloned.set_bone_data_at(key.start, armature);
         }
         let mut new_keys = Vec::with_capacity(layer.keyframes.len());
         for key in &layer.keyframes {
             let mut copied = (**key).clone();
+            if let Some(local) = cloned.keyframe_at(key.start) { copied.armature = local.armature.clone(); copied.layer_rig = local.layer_rig.clone(); }
             let mut new_elements = Vec::with_capacity(key.elements.len());
             for element in &key.elements {
                 let mut e = (**element).clone();
@@ -344,7 +354,7 @@ fn duplicate_scene(s: &mut Session, p: &Value) -> Result<Value> {
     copy_native_for_reid(s, &src.timeline, &mut timeline)?;
     finish_movieclip_links(s, &src.timeline, &mut timeline)?;
     let name = unused_name(s, &format!("{} copy", src.name));
-    s.doc.scenes.insert(i + 1, Arc::new(Scene { name, description: src.description.clone(), duration_frames: src.duration_frames, timeline, extension: None, resolved_timeline: None, inherited_source: None, guides: src.guides.clone() }));
+    s.doc.scenes.insert(i + 1, Arc::new(Scene { name, description: src.description.clone(), presets_dir: src.presets_dir.clone(), duration_frames: src.duration_frames, timeline, extension: None, resolved_timeline: None, inherited_source: None, guides: src.guides.clone() }));
     shift_source_indices(s, i + 1, true);
     open_scene(s, i + 1);
     Ok(scene_json(s))
@@ -366,7 +376,7 @@ fn finish_movieclip_links(s: &mut Session, before: &Timeline, after: &mut Timeli
     fn collect(a: &Timeline, b: &Timeline, ids: &mut Ids) {
         for (old, new) in a.layers.iter().zip(&b.layers) {
             ids.layers.insert(old.id, new.id);
-            if let (Some(a), Some(b)) = (old.bone_data(), new.bone_data()) {
+            for (a,b) in old.keyframes.iter().filter_map(|k|old.bone_data_at(k.start).zip(new.bone_data_at(k.start))) {
                 for (a, b) in a.bones.iter().zip(&b.bones) {
                     ids.bones.insert(a.id, b.id);
                     ids.elements.insert(a.parent, b.parent);
@@ -412,7 +422,8 @@ fn finish_movieclip_links(s: &mut Session, before: &Timeline, after: &mut Timeli
     fn fix(s: &mut Session, a: &Timeline, b: &mut Timeline, ids: &Ids) {
         for (old, new) in a.layers.iter().zip(&mut b.layers) {
             let new = Arc::make_mut(new);
-            if let (Some(old), Some(new_arm)) = (old.bone_data(), new.bone_data()) {
+            for key in &old.keyframes {
+                let Some((old,new_arm)) = old.bone_data_at(key.start).zip(new.bone_data_at(key.start)) else {continue};
                 let mut arm = new_arm.clone();
                 for bone in &mut arm.bones {
                     if let Some(id) = bone.native { bone.native = ids.natives.get(&id).copied(); }
@@ -434,7 +445,7 @@ fn finish_movieclip_links(s: &mut Session, before: &Timeline, after: &mut Timeli
                     link.id = s.doc.alloc_id();
                     Some(link)
                 }).collect();
-                new.set_bone_data(arm);
+                new.set_bone_data_at(key.start,arm);
             }
             for (a, b) in old.keyframes.iter().zip(&mut new.keyframes) {
                 let b = Arc::make_mut(b);
@@ -466,7 +477,7 @@ fn finish_movieclip_links(s: &mut Session, before: &Timeline, after: &mut Timeli
     // to the source scene. A failure rolls back the entire undoable command.
     fn check(a: &Timeline, b: &Timeline, ids: &Ids) -> Result<()> {
         for (old,new) in a.layers.iter().zip(&b.layers) {
-            if let (Some(old_arm), Some(new_arm)) = (old.bone_data(),new.bone_data()) {
+            for (old_arm,new_arm) in old.keyframes.iter().filter_map(|k|old.bone_data_at(k.start).zip(new.bone_data_at(k.start))) {
                 if old_arm.bones.len()!=new_arm.bones.len()
                     || old_arm.joint_effectors.len()!=new_arm.joint_effectors.len()
                     || old_arm.angle_links.len()!=new_arm.angle_links.len()

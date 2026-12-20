@@ -1,3 +1,61 @@
+## AC-R355 — Publish root joint Show in Clip as a stepped Boolean Puppet channel; instance overrides affect editor overlays only.
+
+## AC-R354 — Fix Show in Clip field ownership: declare the serde-defaulted flag on JointStyle, not Bone.
+
+## AC-R353 — Root Joint Properties: Show in Clip (default off), editor-only descendant rig overlay in placed clips using evaluated instance pose and transform. No artwork or export changes.
+
+## AC-R352 — Timeline: separate disclosure and layer icon hit targets for rig hosts and Bones with Effectors. Double-click the layer icon to open Layer Properties; disclosure and rename remain independent.
+
+## AC-R351 — Fix Puppet binding preview compilation: adapt layer iterator predicates to Arc<Layer> and use the current egui unique tooltip ID API. No binding math changes.
+
+## AC-R350 — Bind Regions: discard nonpositive final weights after all region operations, then normalize positive weights jointly per vertex without an influence cap. Shape, NURBS, pins and binding diagnostics share the result. Unbound vertices retain their rest skinning position. Supersedes R343 raw-weight behavior.
+
+## AC-R348 — Artwork Layer Properties: Delta Mush enabled by default; disabling skips native layer-rig smoothing in rendering, geometry queries and pins, preserving skinning and Pushup. Undoable layer.set_properties delta_mush boolean.
+
+## AC-R347 — Puppet authoring: selected-bone binding overlay in working pose, with signed corrected weights on hover. Reuse asynchronous binding diagnostics; display posed CVs before Delta Mush smoothing. No editing or binding changes.
+
+## AC-R346 — Stage renderer diagnostics and explicit preview reset. Report background batch counters, queue, worker state, retired results and scene item counts. Reset clears preview caches and recreates the GPU preview renderer; a terminated worker can be restarted. No document changes.
+
+## AC-R345 — Independent artwork, Bones and Effectors row locks. Bone hit testing, selection upkeep and pose reset no longer inherit the artwork host lock. Existing per-layer lock persistence and explicit folder-wide locking are retained. Timeline lock tooltips identify the independent editing scope.
+
+## AC-R344 — Fix R343 Shape skinning compilation: expose region-aware deformation with an explicit raw-weight flag; preserve normalized legacy entry point.
+
+## AC-R343 — Active Bind Regions correct modern layer-rig weights in stored order using Craft NURBS R17 default distance profile (first contour inner, second outer). Add uses value to zero; Mult value to one; Replace constant value. Only sites inside outer contour are affected, including previously unbound sites. Zero final weights are removed; no renormalization or influence cap after correction. Shape and native deformation and T-pose diagnostics share the correction. Invalid region snapshots are skipped. Legacy skinning unchanged.
+
+## AC-R342 — Bind Regions: select two ordinary closed single-contour NURBS (without attachments), then select one bone. Properties > Create Bind Region captures independent pre-skinning contour snapshots in timeline coordinates in the current bone key. Each region has Active (true), Value (1.0), Mode (Add/Mult/Replace; Add default), and Remove. Commands bone.bind_region_add/set/remove are undoable. Existing documents default to an empty region list. No skinning or pose changes are performed by these commands.
+
+<!-- AC-R341 — Onscreen Puppet controls use an explicit drag grip and session-local Stage-relative positions. Overlay input is above the Stage; property widgets retain their own interaction. -->
+
+## AC-R340 — Preserve authoring T-pose in the synthetic Stage symbol; placed instances retain working poses. Restrict binding and Pushup previews to native artwork in the displayed key. Legacy anchor deformation skips T-pose.
+
+AC-R339 — Bone keys store independent skeletons, poses and skin bindings. F6 copies the current rig and F7 starts an empty key. Older layer rigs migrate to keys on load. Puppet phases hold internal geometry and joint poses between labels. Placed puppets use the working pose and retain external control animation.
+
+<!-- AC-R338 — Reset to T-pose resets the selected bone/joint subtree and bound effectors by default in the UI; Ctrl preserves single-target behavior. The command accepts subtree:true, defaults to the historical behavior for API callers, and uses exact authored keys. Locked, missing or ambiguous effector targets reject the entire command. -->
+
+<!-- AC-R337 — Library deletion removes native geometry owned by deleted symbol timelines, including nested group layers, while preserving surviving layer owners. Existing save validation remains enabled. -->
+
+<!-- AC-R336 — Parallel harmonic bone fields (batches of four) and Jacobi grid updates (4096+ cells); parallel Delta Mush smoothing and detail restoration (256+ CVs). Preserve iteration barriers and influence order. Puppet sliders commit on release or after 100 ms without value changes while held; other widgets retain R314 timing. Thresholds are provisional. -->
+
+<!-- AC-R335 — Fix R333 parallel deformation compilation: return false for a non-invertible Shape transform inside the worker closure; explicitly preserve the native object reference lifetime through the batch worker. No change to parallel scheduling or deformation math. -->
+
+<!-- AC-R334 — Parallel indexed NURBS CV deformation and Pushup (64+ controls), coordinate transforms (256+ controls), and legacy anchor displacement (64+ controls). Reuse Rayon; preserve influence order, ordered path updates and sequential Delta Mush. Thresholds are provisional; no build or benchmark. -->
+
+<!-- AC-R333 — Parallel bone deformation of independent native objects in bounded batches within a layer stack slot or symbol stratum; parallel LayerRig shape processing. Preserve ordered DisplayList emission, serial Puppet sampling and raster pixel budget. No change to skinning math or file format. -->
+
+<!-- AC-R332 — Reuse sampled and bone-deformed Geometry Pin source files and resolved paths across pins and layers within one timeline evaluation. Keep authored-CV and refined geometry separate; discard cache at evaluation end. No change to deformation math or document format. -->
+
+<!-- AC-R331 — Headless render callbacks can read the evaluated document snapshot through the shared object API; authored mutations remain forbidden during evaluation. Release headless Python registrations on session destruction and prepare replacements opened by CLI or Python. -->
+<!-- AC-R330 — Headless Python script command using shared Python object classes, engine object service and Puppet selection context. Initialize API before phase modules. Render-worker document API and full headless lifecycle remain pending. -->
+
+<!-- AC-R329 — Prepare Python modules on GUI open and startup and all CLI open paths; identify modules by authored phase key; automatic evaluation uses prepared modules only. -->
+<!-- AC-R328 — Shared Puppet identity registry for automatic and interactive access; thread-local sampled context; release on tab close/session replacement; CLI file-open module preparation. -->
+<!-- AC-R327 — Shared phase module registry for automatic and interactive callbacks; eager preparation on GUI document revision; initialize replacement before editor Save; selected_puppet exposes the module. Separate live and sampled Puppet handles remain. -->
+
+<!-- AC-R326 — Remove Puppet Python trust gates, approval dialogs and trust epoch. Retain previous interactive module until replacement initialization succeeds. Unified runtime and eager initialization remain pending. -->
+
+<!-- AC-R325 — Share the automatic Python evaluator across threads; retain one user module and Puppet per document, symbol, instance and phase. Refresh sampled context and clear writes for each evaluation; recreate on source or trust epoch changes. Serialize Python evaluation across workers. Runtime objects remain until process exit; interactive Python path unchanged. -->
+<!-- AC-R324 — Reuse the automatic Puppet Python evaluator per thread and cache up to 64 compiled phase sources per evaluator. Each callback evaluation still creates a fresh Puppet and user module. No change to frame cache or callback ordering. -->
+
 <!-- AC-R316 — Insert auto as a JSON boolean true; highlight supported tag buttons in #009900. Resolve animation status using the selected instance layer, including authored Puppet overrides at ordinary timeline keys and sampled Classic Tween channels. -->
 
 <!-- AC-R315 — Retain Puppet selection, channel rows and resolved inspector tabs across UI passes until document revision, frame or selection context changes. Ignore unchanged numeric slider samples and commit settled edits as discrete commands. Automatic Python evaluation remains unchanged. -->

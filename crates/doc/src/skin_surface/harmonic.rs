@@ -7,6 +7,7 @@ use super::{surface_key, RegionGrid};
 use crate::armature::BoneId;
 use crate::skin::{attraction_score_soft, Binding, Capture, Influence, FAINT};
 use anicraft_geom::{FillRule, Polyline, Vec2, segment_distance};
+use rayon::prelude::*;
 use std::{cell::RefCell, collections::VecDeque};
 
 const HARMONIC_CACHE_LIMIT: usize = 6;
@@ -97,8 +98,8 @@ fn field(grid: &RegionGrid, head: Vec2, tail: Vec2, area: Capture, steps: usize)
     }
     let mut scratch = values.clone();
     for _ in 0..steps {
-        for i in 0..n {
-            if fixed[i] { scratch[i] = values[i]; continue; }
+        let update = |(i, out): (usize, &mut f32)| {
+            if fixed[i] { *out = values[i]; return; }
             let mut value = 0.0;
             let mut sum = 0.0;
             for (j, distance) in grid.neighbors(i) {
@@ -106,8 +107,10 @@ fn field(grid: &RegionGrid, head: Vec2, tail: Vec2, area: Capture, steps: usize)
                 value += values[j] * weight;
                 sum += weight;
             }
-            scratch[i] = if sum > 0.0 { (value / sum).clamp(0.0, 1.0) } else { values[i] };
-        }
+            *out = if sum > 0.0 { (value / sum).clamp(0.0, 1.0) } else { values[i] };
+        };
+        if n >= 4096 { scratch.par_iter_mut().enumerate().for_each(update); }
+        else { scratch.iter_mut().enumerate().for_each(update); }
         std::mem::swap(&mut values, &mut scratch);
     }
     values
@@ -132,18 +135,28 @@ pub(super) fn bindings(points: &[Vec2], contours: &[Polyline], rule: FillRule, s
     if let Some(hit) = CACHE.with(|slot| slot.borrow().iter().find(|(cached, _)| *cached == key).map(|(_, values)| values.clone())) { return Some(hit); }
     let grid = RegionGrid::new(contours, rule)?;
     let mut result = vec![Binding::default(); points.len()];
-    for &(id, head, tail) in segments {
+    let solve = |&(id, head, tail): &(BoneId, Vec2, Vec2)| {
         let distance = head.distance(tail).max(grid.step);
         let area = captures.iter().find(|area| area.bone == id).copied()
             .unwrap_or_else(|| Capture::from_legacy(id, distance * 2.0, distance * 2.0));
         let values = field(&grid, head, tail, area, usize::from(iterations.clamp(8, 256)));
-        for (i, &point) in points.iter().enumerate() {
-            if !point.is_finite() { continue; }
+        let weights = points.iter().map(|&point| {
+            if !point.is_finite() { return 0.0; }
             // The outer capture boundary remains an exact zero regardless of
             // grid discretization or sampling interpolation.
-            if segment_distance(point, head, tail) >= area.outer() { continue; }
-            let weight = sample(&grid, &values, point);
-            if weight > 0.0 && weight.is_finite() { result[i].bones.push(Influence(id, weight)); }
+            if segment_distance(point, head, tail) >= area.outer() { return 0.0; }
+            sample(&grid, &values, point)
+        }).collect::<Vec<_>>();
+        (id, weights)
+    };
+    // Bound temporary fields and preserve authored bone order.
+    for batch in segments.chunks(4) {
+        let solved: Vec<_> = if batch.len() > 1 { batch.par_iter().map(solve).collect() }
+            else { batch.iter().map(solve).collect() };
+        for (id, weights) in solved {
+            for (binding, weight) in result.iter_mut().zip(weights) {
+                if weight > 0.0 && weight.is_finite() { binding.bones.push(Influence(id, weight)); }
+            }
         }
     }
     for binding in &mut result {

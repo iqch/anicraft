@@ -46,6 +46,9 @@ pub fn specs() -> Vec<CommandSpec> {
         c("bone.set_translation", "Joint Translation", "{bone, axis: \"x\" | \"y\" (along the axes of what the bone starts on, as it is turned), enabled?: bool (false: the joint doesn't slide that way), constrain?: bool (false: slides freely), min?, max? (px, ±10,000, from where it was drawn)} lets the joint slide, in every pose; posing (bone.solve, the Selection tool) slides it only where turning can't reach", true, set_translation),
         c("bone.set_pushup", "Joint Pushup Circle", "{joint, layer?, radius?:px, falloff_radius?:px, enabled?:bool, axis?:along|normal|scale, constrain?:bool, min?, max?} edits a joint's rest Pushup on a LayerRig; legacy {bone} remains supported", true, set_pushup),
         c("bone.set_color", "Joint Colour", "{joint, layer?, color?:#rrggbb|null} sets a LayerRig joint's colour; legacy {bone} remains supported", true, set_color),
+        c("bone.bind_region_add", "Create Bind Region", "{bone, natives:[first,second]} captures two closed NURBS snapshots in the current key", true, bind_region_add),
+        c("bone.bind_region_set", "Edit Bind Region", "{bone, index, active?, value?, mode?:add|mult|replace}", true, bind_region_set),
+        c("bone.bind_region_remove", "Remove Bind Region", "{bone, index}", true, bind_region_remove),
         c("bone.set_attraction", "Bone Attraction Ends", "{bone, head?:px, tail?:px} changes the two rest-pose attraction radii on a LayerRig bone; T-pose is required", true, set_attraction),
         c("bone.set_display_opacity", "Skeleton Display Opacity", "{layer?, opacity:0-100} sets only the on-stage skeleton guides opacity; never fades rendered artwork or changes keys", true, set_display_opacity),
         c("bone.set_display_width", "Skeleton Bone Width", "{layer?, width:50-300} changes the on-stage bone wedge width in percent of the normal screen-space width; does not alter geometry, binding or keys", true, set_display_width),
@@ -61,12 +64,13 @@ pub fn specs() -> Vec<CommandSpec> {
         c("bone.sticky", "Sticky Joint", "{joint, layer?, enabled:bool, strength?:1-99} or {bone, enabled:bool, strength?:1-99} softly attracts the joint toward its T-pose position without changing animation keys; exclusive with Pin", true, sticky),
         c("bone.effector", "Joint Clip Effector", "{joint, layer?, clip?:element id|null, strength?:1–100} binds a LayerRig joint to a MovieClip position AND rotation; captures the angular offset on binding so the joint does not jump; source clip stays independent", true, effector),
         c("bone.create_joint_effector", "Create Joint Effector", "{joint, layer?} creates a Locator MovieClip on the rig's editor-only Effectors child layer and attaches position+rotation to that joint", true, create_joint_effector),
+        c("bone.show_in_clip", "Show Rig in Clip", "{joint, layer?, enabled} toggles editor-only root hierarchy overlay", true, show_in_clip),
         c("bone.rename_joint", "Rename Joint", "{joint, layer?, name} renames a stable topological joint without changing effector IDs", true, rename_joint),
         c("bone.rename_bone", "Rename Bone", "{bone, name} renames a bone independently of its joints", true, rename_bone),
         c("bone.rotate_joint", "Rotate LayerRig Joint", "{joint, layer?, angle?:degrees, rotate_by?:degrees, frame?} rotates every outgoing bone together; in T-pose edits the connected rest subtree, otherwise keys an independent joint rotation channel with ordinary Timeline interpolation", true, rotate_joint),
         c("bone.move_joint", "Move LayerRig Joint", "{joint, layer?, x, y (stage px), frame?} moves the selected LayerRig joint in an animation pose; roots translate their entire branch, other joints use IK; pin and joint limits are respected without editing rest/bind", true, move_joint),
         c("bone.pose", "Pose Bone", "{bone?, angle? (°, the joint angle: 0 as drawn), rotate_by? (°), slide_x?, slide_y? (px: how far the joint slides, within its translation limits), push_along?, push_normal? (px), push_scale? (radius %, neutral 100), dx?, dy? (moves the whole armature), layer? (the armature layer, when no bone is given), frame?} keys the pose at the frame", true, pose),
-        c("bone.reset_pose", "Reset to T-pose", "{layer, bones?:[bone id,...], joint?:joint id, clip?:effector id} resets the selected authored channels at the current exact keyframe; choose one target kind", true, reset_pose),
+        c("bone.reset_pose", "Reset to T-pose", "{layer, bones?:[bone id,...], joint?:joint id, clip?:effector id, subtree?:bool (default false)} resets selected authored channels at the current exact keyframe; subtree also resets descendants and their effectors; choose one target kind", true, reset_pose),
         c("bone.solve", "Drag Bone", "{bone, x, y (stage px: where the bone's end goes), local?: [x, y] (the point dragged, in the bone's instance's space; default its end), frame?} → {reached, error (px), chain}; inverse kinematics turns the bone and the bones above it (limits respected, pinned bones kept)", true, solve),
         c("bone.info", "Armatures", "{frame?, layer?, points?: bool} → every armature on the scene at the frame: its bones with joint and end (stage px, as keyed), joint angle and limits (°), slide and translation limits (px), spring (0–100) and its swing at the frame (°, what the spring adds to the angle), pinned; whether springs are on; the armature's members and whether it is mixed; each shape with bones (shapes: its bones, how many points, and with points every point on the stage with the bones it follows), the shape each bone is inside and how many points it moves; `shape` and `points` are the first shape's", false, info),
     ]
@@ -97,7 +101,7 @@ fn find_bone(s: &Session, id: BoneId) -> Result<(LayerId, Arc<Armature>)> {
         .layers
         .iter()
         .filter(|l| l.kind == LayerKind::Armature)
-        .find_map(|l| l.bone_data().filter(|a| a.bone(id).is_some()).map(|a| (l.id, Arc::new(a.clone()))))
+        .find_map(|l| l.bone_data_at(s.frame).filter(|a| a.bone(id).is_some()).map(|a| (l.id, Arc::new(a.clone()))))
         .ok_or_else(|| EngineError::State(format!("no bone with id {} in this scene", id.0)))
 }
 
@@ -111,7 +115,7 @@ fn find_joint_target(s: &Session, p: &Value) -> Result<(LayerId, Arc<Armature>, 
         let selected = opt_u64(p, "layer")?.map(LayerId);
         for layer in &s.timeline().layers {
             if selected.is_some_and(|id| id != layer.id) { continue; }
-            if let Some(arm) = layer.bone_data().filter(|a| a.is_layer_rig() && a.contains(joint)) {
+            if let Some(arm) = layer.bone_data_at(s.frame).filter(|a| a.is_layer_rig() && a.contains(joint)) {
                 return Ok((layer.id, Arc::new(arm.clone()), joint, None));
             }
         }
@@ -167,15 +171,25 @@ fn fresh_name(s: &Session, base: &str) -> String {
     (1..).map(|n| format!("{base}{n}")).find(|n| tl.layers.iter().all(|l| &l.name != n)).unwrap_or_else(|| base.to_string())
 }
 
-/// Places the instances of every keyframe of `layer` by its pose (after the armature changed).
-fn rebake(layer: &mut Layer) {
-    let Some(arm) = layer.armature.clone() else { return };
+/// Places only the selected keyframe's instances after its armature changed.
+fn rebake(layer: &mut Layer, frame: u32) {
+    let Some(arm) = layer.bone_data_at(frame).cloned() else { return };
     if arm.is_layer_rig() { return; } // Never bake pose into bind/rest artwork.
-    for k in &mut layer.keyframes {
-        let k = Arc::make_mut(k);
-        let pose = k.pose.allowed(&arm);
-        armature::apply(&arm, &mut k.elements, &pose);
+    let Some(index) = layer.keyframe_index_at(frame) else { return };
+    let Some(key) = layer.keyframes.get_mut(index) else { return };
+    let key = Arc::make_mut(key);
+    let pose = key.pose.allowed(&arm);
+    armature::apply(&arm, &mut key.elements, &pose);
+}
+
+fn store_bone_data(s: &mut Session, layer: LayerId, data: Armature) -> Result<()> {
+    let frame = s.frame;
+    let target = s.layer_mut(Some(layer))?;
+    if !target.set_bone_data_at(frame, data) {
+        return Err(EngineError::State(format!("the armature has no keyframe at frame {}", frame + 1)));
     }
+    rebake(target, frame);
+    Ok(())
 }
 
 /// A new armature layer at `index` holding `arm` and `elements` on one pose that spans from the
@@ -192,8 +206,8 @@ fn armature_layer(s: &mut Session, from: LayerId, index: usize, elements: Vec<Ar
     layer.kind = LayerKind::Armature;
     // Bones show in the layer colour: a green that reads on light and dark artwork.
     layer.color = Rgba::hex(0x2fb67c);
-    layer.set_bone_data(arm);
     let mut k = Keyframe::new(start, end.saturating_sub(start).max(1));
+    k.armature = Some(Arc::new(arm));
     k.elements = elements;
     k.tween = Some(Tween::default());
     layer.keyframes = vec![Arc::new(k)];
@@ -244,7 +258,7 @@ fn as_member(el: &Arc<Element>) -> Arc<Element> {
 
 /// The start of a bone on element `x` (found at the playhead).
 fn start_on(s: &Session, x: Found) -> Result<Start> {
-    let arm = (x.kind == LayerKind::Armature).then(|| s.timeline().layer(x.layer).and_then(|l| l.armature.clone()).unwrap_or_default());
+    let arm = (x.kind == LayerKind::Armature).then(|| s.timeline().layer(x.layer).and_then(|l| l.bone_data_at(s.frame)).cloned().map(Arc::new).unwrap_or_default());
     // An element that already hangs from a bone has one joint, that bone's end: every bone from
     // it starts there, wherever on it the drag began, so the chain stays joined end to start and
     // turns about the joints it shows, as in Animate (#239).
@@ -277,7 +291,7 @@ fn layer_chain(s: &mut Session, p: &Value) -> Result<Value> {
     let selected = opt_u64(p, "layer")?.map(LayerId).unwrap_or(s.layer);
     let tl = s.timeline();
     let selected_layer = tl.layer(selected).ok_or_else(|| EngineError::State("layer does not exist".into()))?;
-    let host = if selected_layer.kind == LayerKind::Armature && selected_layer.layer_rig.is_some() {
+    let host = if selected_layer.kind == LayerKind::Armature && selected_layer.is_layer_rig_at(s.frame) {
         selected_layer.parent.ok_or_else(|| EngineError::State("bone sublayer has no artwork parent".into()))?
     } else { selected };
     let source = tl.layer(host).ok_or_else(|| EngineError::State("host layer does not exist".into()))?;
@@ -301,7 +315,7 @@ fn layer_chain(s: &mut Session, p: &Value) -> Result<Value> {
     if child.is_none() && tl.layers.iter().position(|l| l.id == host).is_some_and(|i| tl.depth(i) + 2 >= anicraft_doc::MAX_LAYER_DEPTH) {
         return Err(EngineError::State("the nested Bones/Effectors hierarchy exceeds the layer depth limit".into()));
     }
-    let mut arm = child.and_then(|id| tl.layer(id)).and_then(|l| l.layer_rig.as_ref()).map(|r| r.0.clone()).unwrap_or_default();
+    let mut arm = child.and_then(|id| tl.layer(id)).and_then(|l| l.bone_data_at(s.frame)).cloned().unwrap_or_default();
     if !arm.bones.iter().all(|b| b.layer_joint) { return Err(EngineError::State("the child contains a legacy armature".into())); }
     let values = p.get("joints").and_then(Value::as_array).ok_or_else(|| EngineError::Param("joints must be an array of [x,y] points".into()))?;
     if values.len() < 2 || arm.bones.len() + values.len() - 1 > MAX_BONES {
@@ -367,13 +381,13 @@ fn layer_chain(s: &mut Session, p: &Value) -> Result<Value> {
             // Commit the rest additions at an actual timeline key immediately,
             // including when the playhead was inside a held interval.
             insert_keyframe_at(layer, at, true)?;
-            for key in &mut layer.keyframes {
-                let key = Arc::make_mut(key);
-                for bone in &made {
-                    key.pose.set(BoneId(*bone), 0.0);
-                }
+            let index = layer.keyframe_index_at(at).ok_or_else(|| EngineError::State("bone keyframe was not created".into()))?;
+            let key = Arc::make_mut(layer.keyframes.get_mut(index).ok_or_else(|| EngineError::State("bone keyframe was not created".into()))?);
+            for bone in &made {
+                key.pose.set(BoneId(*bone), 0.0);
             }
-            layer.layer_rig = Some(Arc::new(anicraft_doc::LayerRig(arm)));
+            key.layer_rig = Some(Arc::new(anicraft_doc::LayerRig(arm)));
+            key.armature = None;
             id
         }
         None => {
@@ -387,12 +401,16 @@ fn layer_chain(s: &mut Session, p: &Value) -> Result<Value> {
             layer.color = Rgba::hex(0x2fb67c);
             // The skeleton remains available when the artwork timeline is extended.
             layer.post_visibility = anicraft_doc::OutsideFrameMode::Continue;
-            layer.layer_rig = Some(Arc::new(anicraft_doc::LayerRig(arm)));
             let mut key = Keyframe::new(0, span);
             key.tween = Some(Tween::default());
             for bone in &made { key.pose.set(BoneId(*bone), 0.0); }
+            key.layer_rig = Some(Arc::new(anicraft_doc::LayerRig(arm)));
             layer.keyframes = vec![Arc::new(key)];
             if s.frame > 0 { insert_keyframe_at(&mut layer, s.frame, true)?; }
+            if s.frame > 0 && let Some(first) = layer.keyframe_mut(0) {
+                first.layer_rig = Some(Arc::new(anicraft_doc::LayerRig(Armature::default())));
+                first.pose = Default::default();
+            }
             let tl = crate::editing::edited_mut(&mut s.doc, s.scene, &s.editing)?;
             let index = tl.layers.iter().position(|l| l.id == host).ok_or_else(|| EngineError::State("host layer disappeared".into()))?;
             tl.layers.insert(index + 1, Arc::new(layer));
@@ -437,7 +455,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         }
         unlocked(s, layer)?;
     }
-    let ta = (t.kind == LayerKind::Armature).then(|| s.timeline().layer(t.layer).and_then(|l| l.armature.clone()).unwrap_or_default());
+    let ta = (t.kind == LayerKind::Armature).then(|| s.timeline().layer(t.layer).and_then(|l| l.bone_data_at(s.frame)).cloned().map(Arc::new).unwrap_or_default());
     match (&f.arm, &ta) {
         (_, Some(a)) if f.layer == t.layer && a.bone_into(to).is_some() => return Err(EngineError::State("that already hangs from a bone; each instance or shape has one bone into it".into())),
         (_, Some(_)) if f.layer == t.layer => return Err(EngineError::State("that is the armature's root: drag from the root to the others instead".into())),
@@ -472,14 +490,13 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => {
             // Another bone on this armature: what it moves joins every pose, at angle 0.
+            let frame = s.frame;
             let l = s.layer_mut(Some(f.layer))?;
-            let mut arm = l.armature.as_deref().cloned().unwrap_or_default();
+            let mut arm = l.bone_data_at(frame).cloned().unwrap_or_default();
             arm.bones.push(bone);
-            l.set_bone_data(arm);
-            for k in &mut l.keyframes {
-                Arc::make_mut(k).elements.push(moved.clone());
-            }
-            rebake(l);
+            if !l.set_bone_data_at(frame, arm) { return Err(EngineError::State("the armature has no keyframe at the playhead".into())); }
+            if let Some(index) = l.keyframe_index_at(frame) && let Some(key) = l.keyframes.get_mut(index) { Arc::make_mut(key).elements.push(moved.clone()); }
+            rebake(l, frame);
             f.layer
         }
     };
@@ -503,18 +520,12 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
         let mut left = (*arm).clone();
         left.bones.retain(|b| !gone.contains(&b.id));
         left.angle_links.retain(|link| !gone.contains(&link.first) && !gone.contains(&link.second));
-        let deleted = left.bones.is_empty();
-        let host = s.timeline().layer(lid).and_then(|l| l.parent);
-        if deleted {
-            let tl = crate::editing::edited_mut(&mut s.doc, s.scene, &s.editing)?;
-            tl.layers.retain(|l| l.id != lid);
-            tl.repair_masks();
-            if let Some(host) = host { s.layer = host; }
-        } else {
-            let layer = s.layer_mut(Some(lid))?;
-            layer.set_bone_data(left);
-            for key in &mut layer.keyframes { Arc::make_mut(key).pose.retain(|bone| !gone.contains(&bone)); }
-        }
+        left.sanitize();
+        let deleted = false;
+        let frame = s.frame;
+        let layer = s.layer_mut(Some(lid))?;
+        if !layer.set_bone_data_at(frame,left) { return Err(EngineError::State("the armature has no keyframe at the playhead".into())); }
+        if let Some(index)=layer.keyframe_index_at(frame) && let Some(key)=layer.keyframes.get_mut(index) { Arc::make_mut(key).pose.retain(|bone| !gone.contains(&bone)); }
         s.selection.clear();
         return Ok(json!({"removed":gone.iter().map(|b| b.0).collect::<Vec<_>>(),"layer":lid.0,"freed":[],"unbound":[],"armature_removed":deleted}));
     }
@@ -522,11 +533,12 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
         return remove_native_bone(s, lid, &arm, &gone);
     }
     // Ordinary bones may also have NURBS anchors bound by the Inspector.
-    for obj in Arc::make_mut(&mut s.doc.native_objects) { obj.anchors.retain(|a| !gone.contains(&a.bone)); }
+    let shared: Vec<_> = s.timeline().layer(lid).into_iter().flat_map(|l|&l.keyframes).filter(|k| !k.covers(s.frame)).filter_map(|k|k.skeleton()).flat_map(|a|a.bones.iter().map(|b|b.id)).collect();
+    for obj in Arc::make_mut(&mut s.doc.native_objects) { obj.anchors.retain(|a| shared.contains(&a.bone) || !gone.contains(&a.bone)); }
     let mut left = (*arm).clone();
     left.bones.retain(|b| !gone.contains(&b.id));
     left.angle_links.retain(|link| !gone.contains(&link.first) && !gone.contains(&link.second));
-    let dissolve = left.is_empty();
+    let dissolve = left.is_empty() && s.timeline().layer(lid).is_some_and(|l|l.keyframes.len()==1);
     // A shape left with no bones inside it has no skin: it stays as it looks at the playhead.
     let unbound: Vec<ElementId> = left.skins.iter().map(|k| k.shape).filter(|sh| left.bones_in(*sh).next().is_none()).collect();
     left.skins.retain(|k| !unbound.contains(&k.shape));
@@ -538,7 +550,8 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
     let tl = s.timeline();
     let index = tl.layers.iter().position(|l| l.id == lid).ok_or_else(|| EngineError::State("the armature layer went away".into()))?;
     let layer = tl.layer(lid).ok_or_else(|| EngineError::State("the armature layer went away".into()))?;
-    let (start, end) = (layer.keyframes.first().map_or(0, |k| k.start), layer.end_frame());
+    let current = layer.keyframe_at(s.frame).ok_or_else(||EngineError::State("No authored armature key".into()))?;
+    let (start,end) = (current.start,current.end());
     // The freed elements as they look at the playhead (or at the armature's first frame).
     let at = s.frame.clamp(start, end.saturating_sub(1).max(start));
     let now: Vec<Arc<Element>> = evaluate_layer_elements(layer, at).map(|(_, e)| e.to_vec()).unwrap_or_default();
@@ -565,7 +578,7 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
         tl.layers.insert(index.min(tl.layers.len()), Arc::new(freed_layer));
     } else {
         let l = tl.layer_mut(lid).ok_or_else(|| EngineError::State("the armature layer went away".into()))?;
-        for k in &mut l.keyframes {
+        for k in l.keyframes.iter_mut().filter(|k|k.covers(at)) {
             let k = Arc::make_mut(k);
             k.elements.retain(|e| !freed.contains(&e.id));
             k.pose.retain(|b| !gone.contains(&b));
@@ -577,8 +590,8 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
         }
-        l.set_bone_data(left);
-        rebake(l);
+        if !l.set_bone_data_at(at,left) { return Err(EngineError::State("the armature has no keyframe at the playhead".into())); }
+        rebake(l,at);
         if own_layer {
             tl.layers.insert((index + 1).min(tl.layers.len()), Arc::new(freed_layer));
         }
@@ -611,22 +624,18 @@ fn set_limits(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(l)
     };
+    let frame=s.frame;
     let l = s.layer_mut(Some(lid))?;
     let mut arm = (*arm).clone();
     if let Some(b) = arm.bone_mut(id) {
         b.limits = limits;
     }
-    // Every pose keeps to the new limits.
-    for k in &mut l.keyframes {
-        if let Some(b) = arm.bone(id) {
-            let a = k.pose.angle(id);
-            if b.allow(a) != a {
-                Arc::make_mut(k).pose.set(id, b.allow(a));
-            }
-        }
+    if let Some(index)=l.keyframe_index_at(frame) && let Some(k)=l.keyframes.get_mut(index) && let Some(b)=arm.bone(id) {
+        let a=k.pose.angle(id);
+        if b.allow(a)!=a {Arc::make_mut(k).pose.set(id,b.allow(a));}
     }
-    l.set_bone_data(arm);
-    rebake(l);
+    if !l.set_bone_data_at(frame,arm) {return Err(EngineError::State("the armature has no keyframe at the playhead".into()));}
+    rebake(l,frame);
     Ok(json!({"bone": id.0, "constrain": limits.is_some(), "min": limits.map(|l| l.min.to_degrees()), "max": limits.map(|l| l.max.to_degrees())}))
 }
 
@@ -681,18 +690,14 @@ fn set_translation(s: &mut Session, p: &Value) -> Result<Value> {
             b.slide_y = limits;
         }
     }
+    let frame=s.frame;
     let l = s.layer_mut(Some(lid))?;
-    // Every pose keeps to the new limits.
-    if let Some(b) = arm.bone(id) {
-        for k in &mut l.keyframes {
-            let v = k.pose.slide(id);
-            if b.allow_slide(v) != v {
-                Arc::make_mut(k).pose.set_slide(id, b.allow_slide(v));
-            }
-        }
+    if let Some(index)=l.keyframe_index_at(frame) && let Some(k)=l.keyframes.get_mut(index) && let Some(b)=arm.bone(id) {
+        let v=k.pose.slide(id);
+        if b.allow_slide(v)!=v {Arc::make_mut(k).pose.set_slide(id,b.allow_slide(v));}
     }
-    l.set_bone_data(arm);
-    rebake(l);
+    if !l.set_bone_data_at(frame,arm) {return Err(EngineError::State("the armature has no keyframe at the playhead".into()));}
+    rebake(l,frame);
     Ok(json!({"bone": id.0, "axis": axis, "enabled": limits.is_some(), "constrain": limits.is_some_and(|l| l != FREE), "min": limits.map(|l| l.min), "max": limits.map(|l| l.max)}))
 }
 
@@ -760,15 +765,16 @@ fn set_pushup(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let follow = if is_modern { arm.bones.iter().find(|b| b.parent == joint).map(|b| b.id) }
         else { supplied_bone };
+    let frame=s.frame;
     let layer = s.layer_mut(Some(lid))?;
     if let Some(id) = follow {
-        for key in &mut layer.keyframes {
+        if let Some(index)=layer.keyframe_index_at(frame) && let Some(key)=layer.keyframes.get_mut(index) {
             let before = key.pose.pushup(id);
             let (along, normal, scale) = pushup.allowed(before.0, before.1, before.2);
             if before != (along, normal, scale) { Arc::make_mut(key).pose.set_pushup(id, along, normal, scale); }
         }
     }
-    layer.set_bone_data(arm);
+    if !layer.set_bone_data_at(frame,arm) {return Err(EngineError::State("the armature has no keyframe at the playhead".into()));}
     Ok(json!({"joint":joint.0,"bone":supplied_bone.map(|b| b.0),"pushup":pushup}))
 }
 
@@ -792,14 +798,14 @@ fn angle_link_add(s: &mut Session, p: &Value) -> Result<Value> {
     arm.angle_links.push(AngleLink { id, name: name.to_string(), enabled: true, joint, first, second, rest_angle, stiffness: stiffness / 100.0 });
     arm.sanitize();
     if !arm.angle_links.iter().any(|link| link.id == id) { return Err(EngineError::State("the new angle spring conflicts with an existing constraint".into())); }
-    s.layer_mut(Some(lid))?.set_bone_data(arm);
+    store_bone_data(s,lid,arm)?;
     Ok(json!({"id":id,"layer":lid.0,"joint":joint.0,"first":first.0,"second":second.0,"rest_angle":rest_angle.to_degrees(),"stiffness":stiffness,"enabled":true}))
 }
 
 fn angle_link_target(s: &Session, p: &Value) -> Result<(LayerId, Armature, u64)> {
     let id = opt_u64(p, "id")?.filter(|id| *id > 0).ok_or_else(|| EngineError::Param("angle spring id is required".into()))?;
-    let layer = s.timeline().layers.iter().find(|l| l.kind == LayerKind::Armature && l.bone_data().is_some_and(|arm| arm.angle_links.iter().any(|link| link.id == id))).ok_or_else(|| EngineError::State("angle spring not found".into()))?;
-    Ok((layer.id, layer.bone_data().unwrap().clone(), id))
+    let layer = s.timeline().layers.iter().find(|l| l.kind == LayerKind::Armature && l.bone_data_at(s.frame).is_some_and(|arm| arm.angle_links.iter().any(|link| link.id == id))).ok_or_else(|| EngineError::State("angle spring not found".into()))?;
+    Ok((layer.id, layer.bone_data_at(s.frame).unwrap().clone(), id))
 }
 
 fn angle_link_set(s: &mut Session, p: &Value) -> Result<Value> {
@@ -818,7 +824,7 @@ fn angle_link_set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = name { link.name = v.to_string(); }
     let snapshot = (link.enabled, link.stiffness, link.rest_angle);
     let name = link.name.clone();
-    s.layer_mut(Some(lid))?.set_bone_data(arm);
+    store_bone_data(s,lid,arm)?;
     Ok(json!({"id":id,"layer":lid.0,"enabled":snapshot.0,"stiffness":snapshot.1 * 100.0,"rest_angle":snapshot.2.to_degrees(),"name":name}))
 }
 
@@ -826,7 +832,7 @@ fn angle_link_remove(s: &mut Session, p: &Value) -> Result<Value> {
     let (lid, mut arm, id) = angle_link_target(s, p)?;
     unlocked(s, lid)?;
     arm.angle_links.retain(|link| link.id != id);
-    s.layer_mut(Some(lid))?.set_bone_data(arm);
+    store_bone_data(s,lid,arm)?;
     Ok(json!({"id":id,"layer":lid.0,"removed":true}))
 }
 
@@ -850,7 +856,7 @@ fn set_spring(s: &mut Session, p: &Value) -> Result<Value> {
     let next = Spring { strength: strength.map_or(cur.strength, |v| v / 100.0), damping: damping.map_or(cur.damping, |v| v / 100.0) };
     // Nothing set is no spring: the file says nothing.
     b.spring = (next.strength > 0.0 || next.damping > 0.0).then_some(next);
-    s.layer_mut(Some(lid))?.set_bone_data(arm);
+    store_bone_data(s,lid,arm)?;
     Ok(json!({"bone": id.0, "strength": next.strength * 100.0, "damping": next.damping * 100.0, "springs": springs}))
 }
 
@@ -859,11 +865,12 @@ fn set_display_opacity(s: &mut Session, p: &Value) -> Result<Value> {
     if !opacity.is_finite() || !(0.0..=100.0).contains(&opacity) { return Err(EngineError::Param("opacity must be between 0 and 100".into())); }
     let id = opt_u64(p, "layer")?.map(LayerId).unwrap_or(s.layer);
     unlocked(s, id)?;
+    let frame=s.frame;
     let layer = s.layer_mut(Some(id))?;
     if layer.kind != LayerKind::Armature { return Err(EngineError::State("display opacity requires a Bones layer".into())); }
-    let mut arm = layer.bone_data().cloned().ok_or_else(|| EngineError::State("no skeleton on layer".into()))?;
+    let mut arm = layer.bone_data_at(frame).cloned().ok_or_else(|| EngineError::State("no skeleton on layer".into()))?;
     arm.display_opacity = opacity / 100.0;
-    layer.set_bone_data(arm);
+    if !layer.set_bone_data_at(frame,arm) {return Err(EngineError::State("the armature has no keyframe at the playhead".into()));}
     Ok(json!({"layer":id.0,"opacity":opacity}))
 }
 
@@ -872,11 +879,12 @@ fn set_display_width(s: &mut Session, p: &Value) -> Result<Value> {
     if !width.is_finite() || !(50.0..=300.0).contains(&width) { return Err(EngineError::Param("width must be between 50 and 300".into())); }
     let id = opt_u64(p, "layer")?.map(LayerId).unwrap_or(s.layer);
     unlocked(s, id)?;
+    let frame=s.frame;
     let layer = s.layer_mut(Some(id))?;
     if layer.kind != LayerKind::Armature { return Err(EngineError::State("display width requires a Bones layer".into())); }
-    let mut arm = layer.bone_data().cloned().ok_or_else(|| EngineError::State("no skeleton on layer".into()))?;
+    let mut arm = layer.bone_data_at(frame).cloned().ok_or_else(|| EngineError::State("no skeleton on layer".into()))?;
     arm.display_width = width / 100.0;
-    layer.set_bone_data(arm);
+    if !layer.set_bone_data_at(frame,arm) {return Err(EngineError::State("the armature has no keyframe at the playhead".into()));}
     Ok(json!({"layer":id.0,"width":width}))
 }
 
@@ -888,10 +896,11 @@ fn enable_springs(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => s.layer,
     };
     unlocked(s, lid)?;
+    let frame=s.frame;
     let l = s.layer_mut(Some(lid))?;
-    let mut arm = l.bone_data().cloned().filter(|_| l.kind == LayerKind::Armature).ok_or_else(|| EngineError::State("that is not an armature layer".into()))?;
+    let mut arm = l.bone_data_at(frame).cloned().filter(|_| l.kind == LayerKind::Armature).ok_or_else(|| EngineError::State("that is not an armature layer".into()))?;
     arm.springs_off = !enabled;
-    l.set_bone_data(arm);
+    if !l.set_bone_data_at(frame,arm) {return Err(EngineError::State("the armature has no keyframe at the playhead".into()));}
     Ok(json!({"layer": lid.0, "springs": enabled}))
 }
 
@@ -905,9 +914,9 @@ fn pin(s: &mut Session, p: &Value) -> Result<Value> {
     let (lid, arm, joint) = if let Some(joint) = explicit_joint {
         let requested_layer = opt_u64(p, "layer")?.map(LayerId);
         let layer = s.timeline().layers.iter().find(|l| {
-            requested_layer.is_none_or(|id| id == l.id) && l.bone_data().is_some_and(|a| a.contains(joint))
+            requested_layer.is_none_or(|id| id == l.id) && l.bone_data_at(s.frame).is_some_and(|a| a.contains(joint))
         }).ok_or_else(|| EngineError::State("joint does not exist on the requested armature layer".into()))?;
-        (layer.id, layer.bone_data().cloned().ok_or_else(|| EngineError::State("missing armature".into()))?, joint)
+        (layer.id, layer.bone_data_at(s.frame).cloned().ok_or_else(|| EngineError::State("missing armature".into()))?, joint)
     } else {
         let id = explicit_bone.ok_or_else(|| EngineError::Param("joint or bone is required".into()))?;
         let (lid, arm) = find_bone(s, id)?;
@@ -917,7 +926,7 @@ fn pin(s: &mut Session, p: &Value) -> Result<Value> {
     unlocked(s, lid)?;
     let mut arm = arm;
     arm.set_joint_pin(joint, pinned);
-    s.layer_mut(Some(lid))?.set_bone_data(arm);
+    store_bone_data(s,lid,arm)?;
     Ok(json!({"bone": explicit_bone.map(|id| id.0), "joint": joint.0, "layer": lid.0, "pinned": pinned}))
 }
 
@@ -933,7 +942,7 @@ fn sticky(s: &mut Session, p: &Value) -> Result<Value> {
     if !found.is_layer_rig() { return Err(EngineError::State("Sticky requires a LayerRig joint".into())); }
     let mut arm = (*found).clone();
     arm.set_joint_sticky(joint, if enabled { Some(strength / 100.0) } else { None });
-    s.layer_mut(Some(lid))?.set_bone_data(arm);
+    store_bone_data(s,lid,arm)?;
     Ok(json!({"joint":joint.0,"layer":lid.0,"sticky":enabled,"strength":if enabled { strength } else { 0.0 }}))
 }
 
@@ -941,7 +950,7 @@ fn sticky(s: &mut Session, p: &Value) -> Result<Value> {
 fn skinning(s: &mut Session, p: &Value) -> Result<Value> {
     let id = opt_u64(p, "layer")?.map(LayerId).unwrap_or(s.layer);
     unlocked(s, id)?;
-    let mut arm = s.timeline().layer(id).and_then(|l| l.bone_data().cloned())
+    let mut arm = s.timeline().layer(id).and_then(|l| l.bone_data_at(s.frame).cloned())
         .ok_or_else(|| EngineError::State("skinning settings require an armature layer".into()))?;
     if !arm.is_layer_rig() { return Err(EngineError::State("skinning settings require a layer-wide skeleton".into())); }
     if let Some(method) = p.get("method") {
@@ -960,7 +969,7 @@ fn skinning(s: &mut Session, p: &Value) -> Result<Value> {
         arm.harmonic_open_width = width;
     }
     let result = json!({"layer": id.0, "method": if arm.skinning_method == SkinningMethod::Harmonic { "harmonic" } else { "geodesic" }, "iterations":arm.harmonic_iterations,"open_width":arm.harmonic_open_width});
-    s.layer_mut(Some(id))?.set_bone_data(arm);
+    store_bone_data(s,id,arm)?;
     Ok(result)
 }
 
@@ -969,13 +978,14 @@ fn t_pose(s: &mut Session, p: &Value) -> Result<Value> {
     let enabled = opt_bool(p, "enabled")?.ok_or_else(|| EngineError::Param("enabled is required".into()))?;
     let id = opt_u64(p, "layer")?.map(LayerId).unwrap_or(s.layer);
     unlocked(s, id)?;
+    let frame=s.frame;
     let layer = s.layer_mut(Some(id))?;
     if layer.kind != LayerKind::Armature { return Err(EngineError::State("T-pose is available only on an armature layer".into())); }
-    let mut arm = layer.bone_data().cloned().ok_or_else(|| EngineError::State("there is no armature".into()))?;
+    let mut arm = layer.bone_data_at(frame).cloned().ok_or_else(|| EngineError::State("there is no armature".into()))?;
     if !arm.is_layer_rig() { return Err(EngineError::State("T-pose requires a child layer skeleton".into())); }
     arm.t_pose = enabled;
     if enabled { arm.refresh_angle_link_rest(); }
-    layer.set_bone_data(arm);
+    if !layer.set_bone_data_at(frame,arm) {return Err(EngineError::State("the armature has no keyframe at the playhead".into()));}
     Ok(json!({"layer":id.0,"t_pose":enabled}))
 }
 
@@ -997,7 +1007,7 @@ fn rotate_joint(s: &mut Session, p: &Value) -> Result<Value> {
         let current = rig.joint_style(joint).map_or(0.0, |style| style.rest_rotation);
         let next = absolute.map_or(current, f32::to_radians) + relative.unwrap_or(0.0).to_radians();
         if !rig.rotate_rest_joint(joint, next - current) { return Err(EngineError::State("the rest joint could not be rotated".into())); }
-        s.layer_mut(Some(lid))?.set_bone_data(rig);
+        store_bone_data(s,lid,rig)?;
         return Ok(json!({"layer":lid.0,"joint":joint.0,"angle":next.to_degrees(),"rest":true,"rebound":true}));
     }
     let frame = opt_u32(p, "frame")?.unwrap_or(s.frame);
@@ -1051,7 +1061,7 @@ fn set_joint_rest(s: &mut Session, p: &Value) -> Result<Value> {
         bone.tail = moved(bone.child, bone.tail)?;
     }
     arm.refresh_angle_link_rest();
-    s.layer_mut(Some(lid))?.set_bone_data(arm);
+    store_bone_data(s,lid,arm)?;
     Ok(json!({"bone":bone_id.0,"joint":node.0,"point":[target.x,target.y],"subtree":subtree,"rebound":true}))
 }
 
@@ -1068,9 +1078,78 @@ fn set_color(s: &mut Session, p: &Value) -> Result<Value> {
         let id = bone.ok_or_else(|| EngineError::Param("legacy colour requires a bone ID".into()))?;
         arm.bone_mut(id).ok_or_else(|| EngineError::State("bone not found".into()))?.color = color;
     }
-    s.layer_mut(Some(lid))?.set_bone_data(arm);
+    store_bone_data(s,lid,arm)?;
     Ok(json!({"joint":joint.0,"bone":bone.map(|b| b.0),"color":color.map(Rgba::to_hex)}))
 }
+
+fn bind_region_snapshot(s: &Session, native: u64) -> Result<Value> {
+    let obj = s.doc.native_object(native).ok_or_else(|| EngineError::Param("missing NURBS source".into()))?;
+    match obj.owner {
+        NativeOwner::Layer(id) => {
+            let layer = s.timeline().layer(id).ok_or_else(|| EngineError::State("source is outside the current timeline".into()))?;
+            if !layer.visible || (obj.keyed && !layer.keyframe_at(s.frame).is_some_and(|k| k.native_ids.contains(&native))) {
+                return Err(EngineError::State("source is not visible in the current key".into()));
+            }
+        }
+        NativeOwner::Symbol(id) if s.editing_symbol() == Some(id) => {},
+        _ => return Err(EngineError::State("source is outside the current timeline".into())),
+    }
+    let (shown, mut file) = obj.sampled(s.frame as f32 + 1.0, None).map_err(EngineError::Param)?;
+    if !shown.visible || shown.representation != anicraft_doc::NativeRepresentation::ColoredNurbs || !shown.components.is_empty() || file.curves.len() != 1 || !file.debris.is_empty() || !file.curves[0].curve.path.is_periodic() || !file.curves[0].curve.path.pastes().is_empty() {
+        return Err(EngineError::Param("select two ordinary single closed NURBS without attachments".into()));
+    }
+    let curve = &mut file.curves[0].curve;
+    curve.xf = craft_nurbs::geom::Affine::new(shown.transform.m.map(f64::from)) * curve.xf;
+    file.validate().map_err(|e| EngineError::Param(e.to_string()))?;
+    serde_json::to_value(&file).map_err(|e| EngineError::Param(e.to_string()))
+}
+
+// Metadata only: do not rebake artwork or change the current pose.
+fn store_bind_region_data(s: &mut Session, layer: LayerId, data: Armature) -> Result<()> {
+    let frame = s.frame;
+    if !s.layer_mut(Some(layer))?.set_bone_data_at(frame, data) {
+        return Err(EngineError::State("missing armature keyframe".into()));
+    }
+    Ok(())
+}
+
+fn bind_region_add(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = bone_param(p)?;
+    let ids = opt_u64_list(p, "natives")?.unwrap_or_default();
+    let [first, second] = ids.as_slice() else { return Err(EngineError::Param("select exactly two NURBS".into())); };
+    if first == second { return Err(EngineError::Param("select two distinct NURBS".into())); }
+    let (lid, found) = find_bone(s, id)?;
+    unlocked(s, lid)?;
+    let contours = [bind_region_snapshot(s, *first)?, bind_region_snapshot(s, *second)?];
+    let mut arm = (*found).clone();
+    let bone = arm.bone_mut(id).ok_or_else(|| EngineError::State("bone not found".into()))?;
+    let index = bone.bind_regions.len();
+    bone.bind_regions.push(armature::BindRegion { contours, active: true, value: 1.0, mode: armature::BindRegionMode::Add });
+    store_bind_region_data(s, lid, arm)?;
+    Ok(json!({"bone":id.0,"index":index}))
+}
+
+fn bind_region_edit(s: &mut Session, p: &Value, remove: bool) -> Result<Value> {
+    use armature::BindRegionMode;
+    let id = bone_param(p)?;
+    let index = opt_u32(p, "index")?.ok_or_else(|| EngineError::Param("region index required".into()))? as usize;
+    let (lid, found) = find_bone(s, id)?;
+    unlocked(s, lid)?;
+    let mut arm = (*found).clone();
+    let bone = arm.bone_mut(id).ok_or_else(|| EngineError::State("bone not found".into()))?;
+    let region = bone.bind_regions.get_mut(index).ok_or_else(|| EngineError::Param("region index out of range".into()))?;
+    if remove { bone.bind_regions.remove(index); } else {
+        if let Some(active) = opt_bool(p, "active")? { region.active = active; }
+        if let Some(value) = opt_f32(p, "value")? { region.value = value; }
+        if let Some(mode) = opt_str(p, "mode")? {
+            region.mode = match mode { "add" => BindRegionMode::Add, "mult" => BindRegionMode::Mult, "replace" => BindRegionMode::Replace, _ => return Err(EngineError::Param("mode must be add, mult or replace".into())) };
+        }
+    }
+    store_bind_region_data(s, lid, arm)?;
+    Ok(json!({"bone":id.0,"index":index}))
+}
+fn bind_region_set(s: &mut Session, p: &Value) -> Result<Value> { bind_region_edit(s, p, false) }
+fn bind_region_remove(s: &mut Session, p: &Value) -> Result<Value> { bind_region_edit(s, p, true) }
 
 fn set_attraction(s: &mut Session, p: &Value) -> Result<Value> {
     let id = bone_param(p)?;
@@ -1094,7 +1173,7 @@ fn set_attraction(s: &mut Session, p: &Value) -> Result<Value> {
     b.attraction_head_inner = b.attraction_head_inner.map(|value| value.min(b.attraction_head));
     b.attraction_tail_inner = b.attraction_tail_inner.map(|value| value.min(b.attraction_tail));
     let result = json!({"bone":id.0,"head":b.attraction_head,"tail":b.attraction_tail,"head_inner":b.head_inner(),"tail_inner":b.tail_inner(),"rebound":true});
-    s.layer_mut(Some(lid))?.set_bone_data(arm);
+    store_bone_data(s,lid,arm)?;
     Ok(result)
 }
 
@@ -1105,7 +1184,7 @@ fn edit_pose<T>(s: &mut Session, lid: LayerId, frame: u32, edit: impl FnOnce(&Ar
     if frame > MAX_FRAME {
         return Err(EngineError::Param(format!("param 'frame' must be at most {MAX_FRAME}")));
     }
-    let arm = s.timeline().layer(lid).and_then(|l| l.bone_data().cloned()).ok_or_else(|| EngineError::State("that is not an armature layer".into()))?;
+    let arm = s.timeline().layer(lid).and_then(|l| l.bone_data_at(frame.min(l.end_frame().saturating_sub(1))).cloned()).ok_or_else(|| EngineError::State("that is not an armature layer".into()))?;
     if arm.t_pose { return Err(EngineError::State("Switch off T-pose to edit animation keys; rest joints can be edited in T-pose".into())); }
     // Past the end a pose carries on from the last one (not a blank keyframe).
     {
@@ -1147,9 +1226,63 @@ fn reset_pose(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(EngineError::Param("provide exactly one of bones, joint or clip".into()));
     }
     if let Some(clip) = clip { return reset_effector(s, lid, clip); }
-    let arm = layer.bone_data().cloned().ok_or_else(|| EngineError::State("select a skeleton layer".into()))?;
-    if let Some(host) = layer.parent { unlocked(s, host)?; }
+    let arm = layer.bone_data_at(s.frame).cloned().ok_or_else(|| EngineError::State("select a skeleton layer".into()))?;
     if arm.t_pose { return Err(EngineError::State("Switch off T-pose before resetting an animation key".into())); }
+    if opt_bool(p, "subtree")?.unwrap_or(false) {
+        let mut bones = std::collections::HashSet::new();
+        let mut joints = std::collections::HashSet::new();
+        if let Some(joint) = joint {
+            if !arm.is_layer_rig() || !arm.contains(joint) {
+                return Err(EngineError::State("joint not found in LayerRig".into()));
+            }
+            joints.insert(joint);
+            for b in arm.bones.iter().filter(|b| b.parent == joint) {
+                bones.extend(arm.subtree(b.id));
+            }
+        } else {
+            let selected = ids.as_ref().cloned().unwrap_or_default();
+            if selected.is_empty() || selected.iter().any(|id| arm.bone(BoneId(*id)).is_none()) {
+                return Err(EngineError::State("select bones of the same skeleton".into()));
+            }
+            for id in selected { bones.extend(arm.subtree(BoneId(id))); }
+        }
+        for b in arm.bones.iter().filter(|b| bones.contains(&b.id)) {
+            joints.insert(b.child);
+        }
+        // Resolve all bound clips before editing. A missing/locked/non-keyed
+        // effector must not silently leave a partially reset branch.
+        let mut effectors = Vec::new();
+        for binding in arm.joint_effectors.iter().filter(|e| joints.contains(&e.joint)) {
+            let found = find_instance(s, binding.clip).ok_or_else(|| EngineError::State("branch effector missing at current frame".into()))?;
+            unlocked(s, found.layer)?;
+            if s.timeline().layer(found.layer).and_then(|l| l.keyframe_starting_at(frame)).is_none() {
+                return Err(EngineError::State("Select an existing effector keyframe before resetting the branch".into()));
+            }
+            if !effectors.contains(&(found.layer, binding.clip)) {
+                effectors.push((found.layer, binding.clip));
+            }
+        }
+        edit_pose(s, lid, frame, |arm, key| {
+            for b in arm.bones.iter().filter(|b| bones.contains(&b.id)) {
+                key.pose.set(b.id, 0.0);
+                key.pose.set_slide(b.id, Vec2::ZERO);
+                key.pose.set_pushup(b.id, 0.0, 0.0, 1.0);
+            }
+            if arm.is_layer_rig() {
+                for &node in &joints {
+                    key.pose.set_joint_rotation(arm, node, 0.0);
+                    if let Some(incoming) = arm.bone_into(node) { key.pose.set(incoming.id, 0.0); }
+                    for b in arm.bones.iter().filter(|b| b.parent == node) {
+                        if arm.bone_into(node).is_none() { key.pose.set_slide(b.id, Vec2::ZERO); }
+                        key.pose.set_pushup(b.id, 0.0, 0.0, 1.0);
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        for (layer, clip) in effectors { reset_effector(s, layer, clip)?; }
+        return Ok(json!({"layer":lid.0,"frame":frame,"reset":true,"subtree":true}));
+    }
     if let Some(joint) = joint {
         if !arm.is_layer_rig() || !arm.contains(joint) { return Err(EngineError::State("joint not found in LayerRig".into())); }
         edit_pose(s, lid, frame, |arm, key| {
@@ -1189,7 +1322,7 @@ fn reset_pose(s: &mut Session, p: &Value) -> Result<Value> {
 fn reset_effector(s: &mut Session, lid: LayerId, clip: ElementId) -> Result<Value> {
     let frame = s.frame;
     let tl = s.timeline();
-    let mut bindings = tl.layers.iter().filter_map(|l| l.bone_data().filter(|a| a.is_layer_rig()).map(|a| (l,a)))
+    let mut bindings = tl.layers.iter().filter_map(|l| l.bone_data_at(s.frame).filter(|a| a.is_layer_rig()).map(|a| (l,a)))
         .flat_map(|(l,a)| a.joint_effectors.iter().filter(move |e| e.clip == clip).map(move |e| (l,a,e)));
     let (bones, arm, binding) = bindings.next().ok_or_else(|| EngineError::State("this clip is not a bound joint effector".into()))?;
     if bindings.next().is_some() { return Err(EngineError::State("a clip driving multiple joints has no unique T-pose target".into())); }
@@ -1429,6 +1562,17 @@ fn create_joint_effector(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"layer":layer.0,"clip":clip.0,"joint":joint.0,"name":clip_name,"symbol":symbol.0,"created":true,"binding":result}))
 }
 
+fn show_in_clip(s: &mut Session, p: &Value) -> Result<Value> {
+    let (lid, source, joint, _) = find_joint_target(s, p)?;
+    unlocked(s, lid)?;
+    if source.bone_into(joint).is_some() { return Err(EngineError::Param("expected root joint".into())); }
+    let enabled = opt_bool(p, "enabled")?.ok_or_else(|| EngineError::Param("enabled required".into()))?;
+    let mut arm = (*source).clone();
+    arm.joint_style_mut(joint).show_in_clip = enabled;
+    store_bone_data(s, lid, arm)?;
+    Ok(json!({"joint":joint.0,"enabled":enabled}))
+}
+
 fn rename_joint(s: &mut Session, p: &Value) -> Result<Value> {
     let (lid, source, joint, _) = find_joint_target(s, p)?;
     unlocked(s, lid)?;
@@ -1436,7 +1580,7 @@ fn rename_joint(s: &mut Session, p: &Value) -> Result<Value> {
     if name.len() > MAX_NAME { return Err(EngineError::Param("joint name too long".into())); }
     let mut arm = (*source).clone();
     arm.joint_style_mut(joint).name = name.to_string();
-    s.layer_mut(Some(lid))?.set_bone_data(arm);
+    store_bone_data(s,lid,arm)?;
     Ok(json!({"joint":joint.0,"layer":lid.0,"name":name}))
 }
 
@@ -1449,7 +1593,7 @@ fn rename_bone(s: &mut Session, p: &Value) -> Result<Value> {
     let mut arm = (*source).clone();
     let bone = arm.bones.iter_mut().find(|bone| bone.id == id).ok_or_else(|| EngineError::State("bone missing".into()))?;
     bone.name = name.to_string();
-    s.layer_mut(Some(lid))?.set_bone_data(arm);
+    store_bone_data(s,lid,arm)?;
     Ok(json!({"bone":id.0,"layer":lid.0,"name":name}))
 }
 
@@ -1501,7 +1645,7 @@ fn effector(s: &mut Session, p: &Value) -> Result<Value> {
         let editor_only = current.is_some_and(|old|old.clip==id && old.editor_only);
         arm.joint_effectors.push(anicraft_doc::armature::JointEffector { joint, clip: id, strength: strength.map_or(current.map_or(1.0, |v| v.strength), |v| v / 100.0), rotation_offset, editor_only });
     }
-    s.layer_mut(Some(lid))?.set_bone_data(arm);
+    store_bone_data(s,lid,arm)?;
     Ok(json!({"layer":lid.0,"joint":joint.0,"clip":desired.map(|id|id.0),"strength":strength}))
 }
 
@@ -1577,7 +1721,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .filter(|l| l.kind == LayerKind::Armature && only.is_none_or(|o| o == l.id))
         .filter_map(|l| {
-            let arm = l.bone_data()?;
+            let arm = l.bone_data_at(frame)?;
             let pose = armature::pose_at(l, frame).unwrap_or_default();
             let shown = anicraft_doc::spring::sprung_pose(l, frame, s.doc.stage.fps).unwrap_or_default();
             let (_, els) = evaluate_layer_elements(l, frame).unwrap_or((0, std::borrow::Cow::Borrowed(&[])));
@@ -1612,6 +1756,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
                         "pinned": arm.joint_pinned(b.child),
         "joint": b.child.0,
         "color": if arm.is_layer_rig() { Value::Null } else { json!(b.color.map(Rgba::to_hex)) },
+                        "bind_regions": &b.bind_regions,
                         "attraction_head": if arm.is_layer_rig() { Some(b.attraction_head) } else { None },
                         "attraction_tail": if arm.is_layer_rig() { Some(b.attraction_tail) } else { None },
                         "attraction_head_inner": if arm.is_layer_rig() { Some(b.head_inner()) } else { None },
@@ -1736,8 +1881,7 @@ fn add_native(s: &mut Session, p: &Value) -> Result<Value> {
             b.native = Some(native);
             let mut updated = (*arm).clone();
             updated.bones.push(b);
-            let l = s.layer_mut(Some(layer))?;
-            l.set_bone_data(updated);
+            store_bone_data(s,layer,updated)?;
             (layer, false)
         },
         None => {
@@ -1760,22 +1904,17 @@ fn add_native(s: &mut Session, p: &Value) -> Result<Value> {
 /// Delete a native virtual-joint subtree, its matching NURBS anchors and, for the
 /// last bone, the armature layer itself. Never create an empty "freed shapes" layer.
 fn remove_native_bone(s: &mut Session, lid: LayerId, arm: &Arc<Armature>, gone: &[BoneId]) -> Result<Value> {
-    for obj in Arc::make_mut(&mut s.doc.native_objects) { obj.anchors.retain(|a| !gone.contains(&a.bone)); }
+    let shared: Vec<_> = s.timeline().layer(lid).into_iter().flat_map(|l|&l.keyframes).filter(|k| !k.covers(s.frame)).filter_map(|k|k.skeleton()).flat_map(|a|a.bones.iter().map(|b|b.id)).collect();
+    for obj in Arc::make_mut(&mut s.doc.native_objects) { obj.anchors.retain(|a| shared.contains(&a.bone) || !gone.contains(&a.bone)); }
     let mut left = (**arm).clone();
     left.bones.retain(|b| !gone.contains(&b.id));
     left.angle_links.retain(|link| !gone.contains(&link.first) && !gone.contains(&link.second));
-    let dissolve = left.bones.is_empty();
-    let owner_layer = arm.bones.iter().find(|b| gone.contains(&b.id)).and_then(|b| b.native).and_then(|native| s.doc.native_object(native)).and_then(|obj| match obj.owner { NativeOwner::Layer(layer) => Some(layer), _ => None });
+    let dissolve = false;
+    let frame=s.frame;
     let tl = crate::editing::edited_mut(&mut s.doc, s.scene, &s.editing)?;
-    if dissolve {
-        tl.layers.retain(|layer| layer.id != lid);
-        tl.repair_masks();
-    } else {
-        let layer = tl.layer_mut(lid).ok_or_else(|| EngineError::State("armature layer disappeared".into()))?;
-        layer.set_bone_data(left);
-        for key in &mut layer.keyframes { Arc::make_mut(key).pose.retain(|bone| !gone.contains(&bone)); }
-    }
-    if dissolve && s.layer == lid { s.layer = owner_layer.filter(|id| tl.layer(*id).is_some()).or_else(|| tl.layers.iter().find(|l| l.kind == LayerKind::Normal).map(|l| l.id)).unwrap_or(lid); }
+    let layer = tl.layer_mut(lid).ok_or_else(|| EngineError::State("armature layer disappeared".into()))?;
+    if !layer.set_bone_data_at(frame,left) {return Err(EngineError::State("the armature has no keyframe at the playhead".into()));}
+    if let Some(index)=layer.keyframe_index_at(frame) && let Some(key)=layer.keyframes.get_mut(index) {Arc::make_mut(key).pose.retain(|bone|!gone.contains(&bone));}
     s.selection.clear();
     Ok(json!({"removed": gone.iter().map(|b| b.0).collect::<Vec<_>>(), "freed": [], "unbound": [], "layer": lid.0, "armature_removed": dissolve}))
 }
@@ -1826,7 +1965,7 @@ fn add_in_shape(s: &mut Session, p: &Value) -> Result<Value> {
             let existing = match f.kind {
                 LayerKind::Normal => None,
                 LayerKind::Armature => {
-                    let arm = s.timeline().layer(f.layer).and_then(|l| l.armature.clone()).filter(|a| a.contains(sh)).ok_or_else(|| EngineError::State("that shape isn't the armature's".into()))?;
+                    let arm = s.timeline().layer(f.layer).and_then(|l| l.bone_data_at(frame)).cloned().map(Arc::new).filter(|a| a.contains(sh)).ok_or_else(|| EngineError::State("that shape isn't the armature's".into()))?;
                     Some((f.layer, arm))
                 }
                 _ => return Err(EngineError::State("bones go inside shapes on normal layers (not on guide or mask layers)".into())),
@@ -1885,8 +2024,8 @@ fn add_in_shape(s: &mut Session, p: &Value) -> Result<Value> {
             }
             skin::rebind(&mut arm);
             let l = s.layer_mut(Some(lid))?;
-            l.set_bone_data(arm);
-            rebake(l);
+            if !l.set_bone_data_at(frame,arm) {return Err(EngineError::State("the armature has no keyframe at the playhead".into()));}
+            rebake(l,frame);
             (lid, false)
         }
         None => {
@@ -1899,7 +2038,7 @@ fn add_in_shape(s: &mut Session, p: &Value) -> Result<Value> {
     };
     s.layer = lid;
     s.selection.clear();
-    let bound = s.timeline().layer(lid).and_then(|l| l.armature.as_ref()).map_or(0, |a| a.bound_count(id));
+    let bound = s.timeline().layer(lid).and_then(|l| l.bone_data_at(frame)).map_or(0, |a| a.bound_count(id));
     Ok(json!({"bone": id.0, "layer": lid.0, "created": created, "points": bound, "shape": sh.0}))
 }
 
@@ -1955,9 +2094,10 @@ fn bind(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let bound = k.points.iter().filter(|b| b.weight(id) > 0.0).count();
+    let frame=s.frame;
     let l = s.layer_mut(Some(lid))?;
-    l.set_bone_data(arm);
-    rebake(l);
+    if !l.set_bone_data_at(frame,arm) {return Err(EngineError::State("the armature has no keyframe at the playhead".into()));}
+    rebake(l,frame);
     Ok(json!({"bone": id.0, "changed": changed, "bound": bound, "shape": sh.0}))
 }
 
@@ -2018,8 +2158,8 @@ fn paint_weights(s: &mut Session, p: &Value) -> Result<Value> {
     let bound = arm.bound_count(id);
     if changed > 0 {
         let l = s.layer_mut(Some(lid))?;
-        l.set_bone_data(arm);
-        rebake(l);
+        if !l.set_bone_data_at(frame,arm) {return Err(EngineError::State("the armature has no keyframe at the requested frame".into()));}
+        rebake(l,frame);
     }
     Ok(json!({"bone": id.0, "changed": changed, "bound": bound, "mode": brush.key()}))
 }
@@ -2048,16 +2188,17 @@ fn set_weight(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let shares: Vec<Value> = points.iter().map(|&i| json!(k.points.get(i).map(|b| b.bones.iter().map(|x| json!([x.0.0, x.1 * 100.0])).collect::<Vec<_>>()).unwrap_or_default())).collect();
     let bound = arm.bound_count(id);
+    let frame=s.frame;
     let l = s.layer_mut(Some(lid))?;
-    l.set_bone_data(arm);
-    rebake(l);
+    if !l.set_bone_data_at(frame,arm) {return Err(EngineError::State("the armature has no keyframe at the playhead".into()));}
+    rebake(l,frame);
     Ok(json!({"bone": id.0, "changed": changed, "bound": bound, "weights": shares}))
 }
 
 /// Whether element `id` is a shape with bones inside it on the active layer (so point edits
 /// reshape its skin instead of a keyframe's artwork).
 pub(crate) fn is_skin_shape(s: &Session, id: ElementId) -> bool {
-    s.timeline().layer(s.layer).is_some_and(|l| l.kind == LayerKind::Armature && l.armature.as_ref().is_some_and(|a| a.skin(id).is_some()))
+    s.timeline().layer(s.layer).is_some_and(|l| l.kind == LayerKind::Armature && l.bone_data_at(s.frame).is_some_and(|a| a.skin(id).is_some()))
 }
 
 /// Reshaping a bound shape (ADR 0090): `edit` changes the shape's outline as drawn (its rest
@@ -2070,7 +2211,7 @@ pub(crate) fn reshape<T>(s: &mut Session, id: ElementId, edit: impl FnOnce(&mut 
     unlocked(s, lid)?;
     let tl = s.timeline();
     let l = tl.layer(lid).ok_or_else(|| EngineError::State("the armature layer went away".into()))?;
-    let arm = l.armature.clone().ok_or_else(|| EngineError::State("that is not an armature layer".into()))?;
+    let arm = l.bone_data_at(frame).cloned().map(Arc::new).ok_or_else(|| EngineError::State("that is not an armature layer".into()))?;
     let k = arm.skin(id).ok_or_else(|| EngineError::State("that shape isn't the armature's".into()))?;
     let pose = armature::pose_at(l, frame).ok_or_else(|| EngineError::State(format!("the armature isn't on frame {}", frame + 1)))?;
     if skin::matrices(&arm, k, &pose).values().any(|m| *m != Affine::IDENTITY) {
@@ -2095,7 +2236,7 @@ pub(crate) fn reshape<T>(s: &mut Session, id: ElementId, edit: impl FnOnce(&mut 
         *slot = skin;
     }
     let l = s.layer_mut(Some(lid))?;
-    l.set_bone_data(arm);
-    rebake(l);
+    if !l.set_bone_data_at(frame,arm) {return Err(EngineError::State("the armature has no keyframe at the playhead".into()));}
+    rebake(l,frame);
     Ok(out)
 }
