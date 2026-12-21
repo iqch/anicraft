@@ -850,7 +850,7 @@ fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if only.is_none(){
-        for t in &mut m.puppet_tracks{if matches!(t.control.field,anicraft_doc::puppet::Field::Motion(p) if p.is_stepped()){continue;}let i=t.keys.partition_point(|k|k.frame<=offset);if i>0&&i<t.keys.len(){t.keys[i-1].ease=easing.clone();set.push(std::borrow::Cow::Owned(format!("puppet.{}",t.control.field.label())));}}
+        for t in &mut m.puppet_tracks{if t.control.field.holds_value(){continue;}let i=t.keys.partition_point(|k|k.frame<=offset);if i>0&&i<t.keys.len(){t.keys[i-1].ease=easing.clone();set.push(std::borrow::Cow::Owned(format!("puppet.{}",t.control.field.label())));}}
     }
     if set.is_empty() {
         return Err(EngineError::State(format!("frame {} is not between two property keyframes{}", start + offset + 1, only.as_deref().and_then(<[Property]>::first).map_or_else(String::new, |o| format!(" of {}", o.label())))));

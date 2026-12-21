@@ -19,7 +19,7 @@ use crate::a11y::{self, Named};
 use crate::app::App;
 use crate::theme::{SQUARE, T, Type, font, text, with_type};
 use anicraft_engine::cmds_ease::{ease_target, read, saved_name};
-use anicraft_engine::doc::{CustomEase, Document, EaseDir, EaseFamily, EaseGroup, Easing, Handle, Property, TweenKind};
+use anicraft_engine::doc::{CustomEase, Document, EaseDir, EaseFamily, EaseGroup, Easing, Handle, TweenKind};
 use anicraft_engine::params::easing_json;
 use egui::{Align2, Key, Modifiers, Pos2, Rect, Sense, Stroke, Role, pos2, vec2};
 use serde_json::{Value, json};
@@ -39,7 +39,7 @@ pub enum EaseTarget {
     /// The classic or shape tween of the span starting at `frame` on `layer`.
     Tween { layer: u64, frame: u32 },
     /// The segment of a motion tween's `property` that `frame` is in.
-    Motion { layer: u64, frame: u32, property: Property },
+    Motion { layer: u64, frame: u32, property: crate::motion_editor::Curve },
     /// A saved ease, by name.
     Saved(String),
 }
@@ -112,7 +112,7 @@ pub fn open_here(app: &mut App) {
 }
 
 /// Opens the window on a motion tween property's segment at `frame` (on the active layer).
-pub fn open_motion(app: &mut App, frame: u32, property: Property) {
+pub fn open_motion(app: &mut App, frame: u32, property: crate::motion_editor::Curve) {
     let Some(layer) = app.s.active_layer().map(|l| l.id.0) else { return };
     app.ease = Some(EaseEditor::new(EaseTarget::Motion { layer, frame, property }));
 }
@@ -327,7 +327,7 @@ fn heading(app: &App, ed: &EaseEditor) -> String {
             let (name, a, b) = k.unwrap_or_default();
             tr!("Tween on {layer}, frames {a}–{b}", layer = name, a = a + 1, b = b)
         }
-        EaseTarget::Motion { property, frame, .. } => tr!("Motion tween: {property} at frame {frame}", property = crate::i18n::t(property.label()), frame = frame + 1),
+        EaseTarget::Motion { property, frame, .. } => tr!("Motion tween: {property} at frame {frame}", property = property.label(), frame = frame + 1),
         EaseTarget::Saved(n) => tr!("Saved ease “{name}”", name = n),
     }
 }

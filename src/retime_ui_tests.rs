@@ -117,7 +117,7 @@ fn the_all_lane_and_the_arrow_keys_move_every_propertys_keys() {
 #[test]
 fn a_key_drags_sideways_in_time_or_up_and_down_in_value() {
     let (mut app, ctx) = opened("motion");
-    app.me_prop = Property::X;
+    app.me_prop = Property::X.into();
     settle(&ctx, &mut app);
     let g = Geometry::of(&ctx);
     let (f, v) = keys(&app, Property::X).get(1).copied().expect("an X key in the middle");
@@ -133,15 +133,15 @@ fn a_key_drags_sideways_in_time_or_up_and_down_in_value() {
     assert_eq!(f2, f + 2);
     assert!(v2 > v, "{v2} > {v}");
     // Shift-click another property's key: both are picked.
-    app.me_prop = Property::Y;
+    app.me_prop = Property::Y.into();
     settle(&ctx, &mut app);
     let g = Geometry::of(&ctx);
     let (yf, yv) = keys(&app, Property::Y).get(1).copied().expect("a Y key");
     click(&ctx, &mut app, g.at(yf, yv), Modifiers::SHIFT);
-    assert!(app.me_sel.contains(&(Property::X, f + 2)) && app.me_sel.contains(&(Property::Y, yf)), "{:?}", app.me_sel);
+    assert!(app.me_sel.contains(&(Property::X.into(), f + 2)) && app.me_sel.contains(&(Property::Y.into(), yf)), "{:?}", app.me_sel);
     // Shift-click it again: out of the pick.
     click(&ctx, &mut app, g.at(yf, yv), Modifiers::SHIFT);
-    assert!(!app.me_sel.contains(&(Property::Y, yf)));
+    assert!(!app.me_sel.contains(&(Property::Y.into(), yf)));
 }
 
 #[test]

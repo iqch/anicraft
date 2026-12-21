@@ -24,7 +24,9 @@ pub fn specs() -> Vec<CommandSpec> {
 /// The most keys one `motion.move_keys` call names.
 const MAX_MOVED: usize = 100_000;
 
-fn keys_param(p: &Value) -> Result<Vec<(Property, u32)>> {
+enum ChannelKey { Property(Property), Puppet(anicraft_doc::puppet::Control) }
+
+fn keys_param(p: &Value) -> Result<Vec<(ChannelKey, u32)>> {
     let list = p.get("keys").and_then(Value::as_array).ok_or_else(|| EngineError::Param("param 'keys' is required: a list of {property, frame}".into()))?;
     if list.is_empty() {
         return Err(EngineError::Param("param 'keys' lists no key".into()));
@@ -34,8 +36,11 @@ fn keys_param(p: &Value) -> Result<Vec<(Property, u32)>> {
     }
     let mut out = Vec::with_capacity(list.len());
     for k in list {
-        let name = opt_str(k, "property")?.ok_or_else(|| EngineError::Param("each key needs a 'property'".into()))?;
-        let prop = Property::from_key(name).ok_or_else(|| EngineError::Param(format!("unknown property '{name}'")))?;
+        let prop = if let Some(name) = k["property"].as_str() {
+            ChannelKey::Property(Property::from_key(name).ok_or_else(|| EngineError::Param(format!("unknown property '{name}'")))?)
+        } else {
+            ChannelKey::Puppet(serde_json::from_value(k["property"].clone()).map_err(|_| EngineError::Param("Invalid channel".into()))?)
+        };
         let frame = opt_u32(k, "frame")?.ok_or_else(|| EngineError::Param("each key needs a 'frame'".into()))?;
         if frame > MAX_FRAME {
             return Err(EngineError::Param(format!("key frames must be at most {MAX_FRAME}")));
@@ -57,19 +62,51 @@ fn move_keys(s: &mut Session, p: &Value) -> Result<Value> {
         Some(f) => f,
         None => keys.first().map_or(s.frame, |k| k.1),
     };
+    let phase = crate::cmds_puppet::motion_phase(s,lid.unwrap_or(s.layer),at);
     let layer = s.layer_mut(lid)?;
     let i = layer.keyframe_index_at(at).ok_or_else(|| EngineError::State(format!("frame {} is empty on this layer", at + 1)))?;
     let kf = layer.keyframe_mut(i).ok_or_else(|| EngineError::State("keyframe vanished".into()))?;
     let (start, last) = (kf.start, kf.duration.saturating_sub(1));
     let m = kf.motion.as_mut().ok_or_else(|| EngineError::State(format!("frame {} is not in a motion tween", at + 1)))?;
     let mut picked: Vec<KeyRef> = Vec::with_capacity(keys.len());
-    for (prop, f) in keys {
+    let mut external = std::collections::HashSet::new();
+    for (channel, f) in keys {
+        let prop = match channel {
+            ChannelKey::Property(prop) => prop,
+            ChannelKey::Puppet(control) => {
+                let (symbol,name) = phase.as_ref().ok_or_else(||EngineError::State("Missing Puppet phase".into()))?;
+                let index = m.puppet_tracks.iter().position(|t|t.symbol == *symbol && t.phase == *name && t.control == control)
+                    .ok_or_else(||EngineError::State("Missing Puppet track".into()))?;
+                let off = f.checked_sub(start).filter(|&o|o <= last && m.puppet_tracks[index].keys.binary_search_by_key(&o,|k|k.frame).is_ok())
+                    .ok_or_else(||EngineError::State("Missing Puppet key".into()))?;
+                external.insert((index,off));
+                continue;
+            }
+        };
         let off = f.checked_sub(start).filter(|o| m.track(prop).is_some_and(|t| t.key_at(*o).is_some()));
         let Some(off) = off else { return Err(EngineError::State(format!("there is no {} keyframe at frame {}", prop.label(), f + 1))) };
         picked.push((prop, off));
     }
-    let (moved, now) = m.move_keys(&picked, by, last);
-    let keys: Vec<Value> = now.iter().map(|(p, f)| json!({"property": p.key(), "frame": start + f})).collect();
+    let mut delta = by;
+    for &(i,f) in &external {
+        let track = &m.puppet_tracks[i];
+        let j = track.keys.binary_search_by_key(&f,|k|k.frame).map_err(|_| EngineError::State("Missing Puppet key".into()))?;
+        let lo = j.checked_sub(1).and_then(|n|track.keys.get(n)).filter(|k|!external.contains(&(i,k.frame))).map_or(0,|k|k.frame+1);
+        let hi = track.keys.get(j+1).filter(|k|!external.contains(&(i,k.frame))).map_or(last,|k|last.min(k.frame-1));
+        delta = delta.clamp(i64::from(lo)-i64::from(f),i64::from(hi)-i64::from(f));
+    }
+    let (moved, now) = if picked.is_empty() {(delta,Vec::new())} else {m.move_keys(&picked,delta,last)};
+    let mut keys: Vec<Value> = now.iter().map(|(p, f)| json!({"property": p.key(), "frame": start + f})).collect();
+    if !external.is_empty() {
+        for (i,t) in m.puppet_tracks.iter_mut().enumerate() {
+            for k in &mut t.keys {
+                if external.contains(&(i,k.frame)) {
+                    k.frame = (i64::from(k.frame)+moved) as u32;
+                    keys.push(json!({"property":t.control,"frame":start+k.frame}));
+                }
+            }
+        }
+    }
     Ok(json!({"by": moved, "keys": keys}))
 }
 

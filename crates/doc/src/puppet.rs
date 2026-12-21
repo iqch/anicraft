@@ -152,6 +152,10 @@ impl Field {
             Self::NativeControl {..} => 0.0..=1.0,
         }
     }
+    pub fn holds_value(self) -> bool {
+        matches!(self, Self::ClipFrame | Self::JointShowInClip | Self::JointConstraint | Self::JointEffector | Self::Custom {kind:1|3|4,..})
+            || matches!(self, Self::Motion(p) if p.is_stepped())
+    }
     pub fn accepts(self, v: f32) -> bool {
         v.is_finite() && self.range().contains(&v) && match self {
             Self::Custom{kind:1|3|4,component:0,..} => v.fract()==0.0,
@@ -493,7 +497,7 @@ impl PuppetTrack {
         if frame>=last.frame as f32{return Some(last.value)}
         let i=self.keys.partition_point(|k|k.frame as f32<=frame);
         let (a,b)=(&self.keys[i-1],&self.keys[i]);
-        if matches!(self.control.field,Field::ClipFrame|Field::Custom{kind:1|3|4,..}) || matches!(self.control.field,Field::Motion(p) if p.is_stepped()){return Some(a.value);}
+        if self.control.field.holds_value(){return Some(a.value);}
         Some(blend_value(self.control.field,a.value,b.value,a.ease.apply((frame-a.frame as f32)/(b.frame-a.frame) as f32)))
     }
     pub fn set(&mut self,frame:u32,value:f32){
@@ -512,7 +516,7 @@ impl PuppetTrack {
     }
 }
 fn blend_value(field:Field,a:f32,b:f32,t:f32)->f32{
-    if matches!(field,Field::ClipFrame|Field::JointShowInClip|Field::JointConstraint|Field::JointEffector|Field::Custom{kind:1|3|4,..}) || matches!(field,Field::Motion(p) if p.is_stepped()){return a;}
+    if field.holds_value(){return a;}
     let v=(a+(b-a)*t).clamp(*field.range().start(),*field.range().end());
     if field.accepts(v){v}else if t<0.5{a}else{b}
 }

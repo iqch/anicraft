@@ -48,6 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
 pub enum EaseAt {
     Tween { layer: LayerId, frame: u32, group: Option<EaseGroup> },
     Motion { layer: LayerId, frame: u32, property: Option<Property> },
+    Puppet { layer: LayerId, frame: u32, control: anicraft_doc::puppet::Control },
     Saved(String),
 }
 
@@ -79,6 +80,10 @@ pub fn ease_target(s: &Session, p: &Value) -> Result<EaseAt> {
         if p.get("group").is_some_and(|g| !g.is_null()) {
             return Err(EngineError::Param("a motion tween eases each property's segments: give 'property', not 'group'".into()));
         }
+        if p["property"].is_object() {
+            let control = serde_json::from_value(p["property"].clone()).map_err(|_| EngineError::Param("Invalid channel".into()))?;
+            return Ok(EaseAt::Puppet {layer,frame,control});
+        }
         return Ok(EaseAt::Motion { layer, frame, property: property(p)? });
     }
     let Some(t) = &kf.tween else { return Err(EngineError::State(format!("frame {} has no tween; create one first (Insert › Create Classic Tween)", frame + 1))) };
@@ -89,8 +94,23 @@ pub fn ease_target(s: &Session, p: &Value) -> Result<EaseAt> {
     Ok(EaseAt::Tween { layer, frame, group })
 }
 
+fn puppet_segment(s:&Session, layer:LayerId, frame:u32, control:anicraft_doc::puppet::Control) -> Option<(usize,usize)> {
+    if control.field.holds_value() {return None;}
+    let (symbol,name) = crate::cmds_puppet::motion_phase(s,layer,frame)?;
+    let k = s.timeline().layer(layer)?.keyframe_at(frame)?;
+    let (i,t) = k.motion.as_ref()?.puppet_tracks.iter().enumerate().find(|(_,t)| t.symbol==symbol && t.phase==name && t.control==control)?;
+    let n = t.keys.partition_point(|key|key.frame<=frame-k.start);
+    if n == 0 || n == t.keys.len() {return None;}
+    Some((i,n-1))
+}
+
 pub fn read(s: &Session, at: &EaseAt) -> Result<Easing> {
     match at {
+        EaseAt::Puppet {layer,frame,control} => {
+            let (i,j) = puppet_segment(s,*layer,*frame,*control).ok_or_else(||not_between(*frame,None))?;
+            s.timeline().layer(*layer).and_then(|l|l.keyframe_at(*frame)) .and_then(|k|k.motion.as_ref())
+                .and_then(|m|m.puppet_tracks.get(i)).and_then(|t|t.keys.get(j)).map(|k|k.ease.clone()).ok_or_else(||not_between(*frame,None))
+        }
         EaseAt::Saved(n) => saved_ease(&s.doc, n),
         EaseAt::Tween { layer, frame, group } => {
             let t = s.timeline().layer(*layer).and_then(|l| l.keyframe_at(*frame)).and_then(|k| k.tween.as_ref()).ok_or_else(|| EngineError::State("the tween is gone".into()))?;
@@ -113,6 +133,14 @@ fn not_between(frame: u32, p: Option<Property>) -> EngineError {
 pub(crate) fn write(s: &mut Session, at: &EaseAt, e: Easing) -> Result<Value> {
     let label = e.label();
     match at {
+        EaseAt::Puppet {layer,frame,control} => {
+            let (i,j) = puppet_segment(s,*layer,*frame,*control).ok_or_else(||not_between(*frame,None))?;
+            let l = s.layer_mut(Some(*layer))?;
+            let k = l.keyframe_index_at(*frame).and_then(|n|l.keyframe_mut(n)).and_then(|k|k.motion.as_mut())
+                .and_then(|m|m.puppet_tracks.get_mut(i)).and_then(|t|t.keys.get_mut(j)).ok_or_else(||not_between(*frame,None))?;
+            k.ease = e;
+            Ok(json!({"easing":label}))
+        }
         EaseAt::Saved(n) => {
             let want = n.to_lowercase();
             let mut list = (*s.doc.eases).clone();

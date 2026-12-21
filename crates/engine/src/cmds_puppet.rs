@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        CommandSpec { id:"motion.puppet_key", label:"Edit Puppet Key", menu:"", shortcut:None, params:"{action:set|move|remove|ease,control,frame,to?,value?,easing?}", mutates:true, run:motion_channel },
         CommandSpec {id:"puppet.phases",label:"Puppet Phases",menu:"",shortcut:None,params:"{symbol:id} returns readiness and named phases",mutates:false,run:phases},
         CommandSpec {id:"puppet.inspect",label:"Puppet Phase Objects",menu:"",shortcut:None,params:"{symbol:id,phase?:u32} returns targets, exposed controls and raw symbol/phase descriptions",mutates:false,run:inspect},
         CommandSpec { id:"puppet.set_label_layer", label:"Puppet Label Layer", menu:"", shortcut:None, params:"{layer:u64} designate a complete named-frame layer of the open MovieClip", mutates:true, run:set_label_layer },
@@ -363,6 +364,97 @@ pub(crate) fn apply_motion_keys(layer:&mut anicraft_doc::Layer,frame:u32,keys:Ve
     }
     Ok(())
 }
+pub(crate) fn motion_phase(s: &Session, layer: LayerId, frame: u32) -> Option<(SymbolId,String)> {
+    let k = s.timeline().layer(layer)?.keyframe_at(frame)?;
+    let target = k.elements.get(k.motion.as_ref()?.target_index(&k.elements)?)?;
+    let ElementKind::Symbol {symbol,playback,..} = &target.kind else {return None};
+    let phase = puppet::phase(&s.doc.symbol(*symbol)?.timeline,playback.puppet_phase?)?;
+    Some((*symbol,phase.label.clone()))
+}
+
+fn motion_channel(s: &mut Session, p: &Value) -> Result<Value> {
+    let control: Control = serde_json::from_value(p["control"].clone()).map_err(|_| param("Invalid Puppet control"))?;
+    let layer = s.layer;
+    if !s.selectable(layer) || s.puppet_child_target().is_some_and(|child| child != control.target) {
+        return Err(state("Puppet channel is not editable"));
+    }
+    let key = s.active_layer().and_then(|l| l.keyframe_at(s.frame)).ok_or_else(|| state("Missing span"))?;
+    let motion = key.motion.as_ref().ok_or_else(|| state("Expected motion tween"))?;
+    let el = motion.target_index(&key.elements).and_then(|i| key.elements.get(i)).ok_or_else(|| state("Missing target"))?;
+    let ElementKind::Symbol { symbol, playback, .. } = &el.kind else { return Err(state("Expected Puppet")); };
+    let symbol = *symbol;
+    let sym = s.doc.symbol(symbol).ok_or_else(|| state("Missing symbol"))?;
+    let phase = playback.puppet_phase.and_then(|f| puppet::phase(&sym.timeline, f)).ok_or_else(|| state("Missing phase"))?;
+    let name = phase.label.clone();
+    let start = key.start;
+    let offset = |field: &str| -> Result<u32> {
+        p[field].as_u64().and_then(|n| u32::try_from(n).ok()).and_then(|f| f.checked_sub(start))
+            .filter(|f| *f < key.duration).ok_or_else(|| param("Frame outside motion span"))
+    };
+    let frame = offset("frame")?;
+    let index = motion.puppet_tracks.iter().position(|t| t.symbol == symbol && t.phase == name && t.control == control);
+    let mut track = index.map(|i| motion.puppet_tracks[i].clone()).unwrap_or_else(|| PuppetTrack {
+        symbol, phase: name.clone(), control, keys: Vec::new(),
+    });
+    let at = track.keys.binary_search_by_key(&frame, |k| k.frame);
+    match p["action"].as_str() {
+        Some("remove") => { track.keys.remove(at.map_err(|_| state("Missing key"))?); }
+        Some("ease") => {
+            let i = at.map_err(|_| state("Missing key"))?;
+            if control.field.holds_value() || i + 1 >= track.keys.len() { return Err(state("No interpolated segment")); }
+            track.keys[i].ease = crate::params::opt_easing_in(s, p, "easing")?.ok_or_else(|| param("Missing ease"))?;
+        }
+        Some("set" | "move") => {
+            let value = p["value"].as_f64().ok_or_else(|| param("Missing value"))? as f32;
+            if !control.field.accepts(value) || puppet::declared_channel(phase, control).is_some_and(|d| !d.accepts(value)) {
+                return Err(param("Value outside Puppet channel limits"));
+            }
+            if control.field == Field::JointEffector && value > 0.0 &&
+                !puppet::effector_choices(&s.doc, s.timeline(), s.frame, el.id).iter().any(|(id,_)| id.0 == value as u64) {
+                return Err(param("Invalid effector"));
+            }
+            if control.field == Field::ClipFrame {
+                let child = puppet::child_movieclip(&s.doc, sym, phase.start, control.target).ok_or_else(|| state("Missing child"))?;
+                let ElementKind::Symbol {symbol: child_id, ..} = &child.kind else { return Err(state("Missing clip")); };
+                if s.doc.symbol(*child_id).is_none_or(|c| value >= c.timeline.frame_count() as f32) { return Err(param("Invalid clip frame")); }
+            }
+            if p["action"] == "move" {
+                let to = offset("to")?;
+                let i = at.map_err(|_| state("Missing key"))?;
+                if to != frame && track.keys.iter().any(|k| k.frame == to) { return Err(state("Frame already keyed")); }
+                track.keys[i].frame = to;
+                track.keys[i].value = value;
+                track.keys.sort_by_key(|k| k.frame);
+            } else {
+                if index.is_none() {
+                    if !puppet::exposed(phase, control) && control.field != Field::ClipFrame { return Err(state("Channel not exposed")); }
+                    let mut addresses: std::collections::HashSet<_> = playback.puppet_values.iter().map(|v| (&v.phase,v.control)).collect();
+                    addresses.extend(motion.puppet_tracks.iter().map(|t| (&t.phase,t.control)));
+                    addresses.insert((&name,control));
+                    if addresses.len() > puppet::MAX_VALUES || motion.puppet_tracks.len() >= puppet::MAX_VALUES { return Err(state("Too many channels")); }
+                    if frame > 0 {
+                        let base = playback.puppet_values.iter().rev().find(|v| v.phase == name && v.control == control).map(|v| v.value)
+                            .or_else(|| puppet::source_value(&s.doc,sym,phase.start,control).map(|v|v.1)).ok_or_else(|| state("Missing source"))?;
+                        track.set(0,base);
+                    }
+                }
+                if at.is_err() && track.keys.len() >= puppet::MAX_VALUES { return Err(state("Too many keys")); }
+                track.set(frame,value);
+            }
+        }
+        _ => return Err(param("Invalid channel action")),
+    }
+    let tl = crate::editing::edited_mut(&mut s.doc,s.scene,&s.editing)?;
+    let l = tl.layer_mut(layer).ok_or_else(|| state("Missing layer"))?;
+    let m = l.keyframe_starting_at(start).and_then(|i| l.keyframe_mut(i)).and_then(|k| k.motion.as_mut()).ok_or_else(|| state("Missing tween"))?;
+    match index {
+        Some(i) if track.keys.is_empty() => { m.puppet_tracks.remove(i); }
+        Some(i) => m.puppet_tracks[i] = track,
+        None => m.puppet_tracks.push(track),
+    }
+    Ok(json!({"frame":start+frame}))
+}
+
 fn edit_tracks(s:&mut Session,p:&Value,remove:bool)->Result<Value>{
     let controls:Vec<Control>=serde_json::from_value(p["controls"].clone()).map_err(|_|param("Invalid controls"))?;
     if let Some(child)=s.puppet_child_target(){if controls.iter().any(|c|c.target!=child){return Err(state("Only the selected Puppet child is editable"));}}

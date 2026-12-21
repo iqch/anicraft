@@ -471,7 +471,7 @@ fn instance_values_for(app:&mut App,ui:&mut egui::Ui,e:&Element,only:Option<Targ
     let selected_layer=app.s.selection.first().map(|(layer,_)|layer).unwrap_or(app.s.layer);
     #[cfg(all(feature="python",not(target_arch="wasm32")))]
     if !screen && (phase.description.contains("python:onChange") || sym.description.contains("python:onChange")) {
-        ui.collapsing("Auto · last evaluation", |ui| {
+        crate::theme::property_block(ui,"auto_evaluation","Auto · last evaluation", |ui| {
             let message=anicraft_engine::doc::puppet_auto::last_auto(app.s.doc.puppet_session_id,symbol.0,frame,&[selected_layer.0,e.id.0]);
             ui.monospace(message.as_deref().unwrap_or("No recorded auto call for this instance and phase"));
         });
@@ -580,13 +580,12 @@ fn default_rows(app:&mut App,ui:&mut egui::Ui,rows:&[Row],in_motion:bool,frame:u
     use anicraft_engine::doc::NativeTarget as N;
     if rows.is_empty(){ui.small("No exposed properties on this phase");return;}
     let custom:Vec<_>=rows.iter().filter(|r|matches!(r.control.field,Field::Custom{..})).cloned().collect();
-    if !custom.is_empty(){egui::CollapsingHeader::new("Channels").id_salt(("declared_channels",instance)).show(ui,|ui|{render_default_rows(app,ui,&custom,in_motion,frame,false);});}
+    if !custom.is_empty(){crate::theme::property_block(ui,("declared_channels",instance),"Channels",|ui|{render_default_rows(app,ui,&custom,in_motion,frame,false);});}
     let mut targets=Vec::new();for r in rows{if matches!(r.control.field,Field::Custom{..}){continue;}if !targets.contains(&r.control.target){targets.push(r.control.target);}}
     for target in targets{
         let Some(r)=rows.iter().find(|r|r.control.target==target) else{continue};
         let object_rows:Vec<_>=rows.iter().filter(|r|r.control.target==target).cloned().collect();
-        egui::CollapsingHeader::new(r.name.as_str()).id_salt(("puppet_object",app.s.object_document_id,instance,target))
-            .default_open(false).show(ui,|ui|{
+        crate::theme::property_block(ui,("puppet_object",app.s.object_document_id,instance,target),r.name.as_str(),|ui|{
             let base:Vec<_>=object_rows.iter().filter(|r|attachment_parent(r.control.field).is_none()).cloned().collect();
             render_default_rows(app,ui,&base,in_motion,frame,false);
             for (kind,pasted) in [("Pasted",true),("Debris",false)]{
@@ -597,13 +596,13 @@ fn default_rows(app:&mut App,ui:&mut egui::Ui,rows:&[Row],in_motion:bool,frame:u
                     }
                 }
                 if parents.is_empty(){continue;}
-                egui::CollapsingHeader::new(kind).id_salt(("puppet_attachment_kind",kind)).default_open(false).show(ui,|ui|{
+                crate::theme::property_block(ui,("puppet_attachment_kind",kind),kind,|ui|{
                     for parent in parents{
                         let members:Vec<_>=object_rows.iter().filter(|r|attachment_parent(r.control.field)==Some(parent)).cloned().collect();
                         let Some(first)=members.first()else{continue};
                         let label=attachment_label(app,frame,first.control,&first.control.field.label());
                         let name=label.split(" · ").next().unwrap_or(&label).strip_prefix(kind).unwrap_or(&label).trim();
-                        egui::CollapsingHeader::new(name).id_salt(("puppet_attachment",parent)).default_open(false).show(ui,|ui|{
+                        crate::theme::property_block(ui,("puppet_attachment",parent),name,|ui|{
                             render_default_rows(app,ui,&members,in_motion,frame,true);
                         });
                     }

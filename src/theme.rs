@@ -1220,7 +1220,7 @@ pub fn form_note(ui: &mut egui::Ui, label_w: f32, note: impl Into<egui::WidgetTe
 pub enum Section {
     /// A full-width band with layout borders and an accent edge: top-level dock sections.
     Band,
-    /// Title followed by a horizontal rule across the row: groups inside a panel or dialog.
+    /// Compact framed header for groups inside a panel or dialog.
     Rule,
 }
 
@@ -1230,6 +1230,13 @@ pub enum Section {
 /// face (a frame number, a count).
 pub fn section<R>(ui: &mut egui::Ui, id: &str, style: Section, title: &str, detail: Option<&str>, add: impl FnOnce(&mut egui::Ui) -> R) -> Option<R> {
     section_with_header(ui, id, style, title, detail, add).1
+}
+
+/// Nested property blocks keep their own disclosure state and body indentation.
+pub fn property_block<R>(ui: &mut egui::Ui, salt: impl std::hash::Hash + std::fmt::Debug, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) {
+    ui.push_id(salt, |ui| {
+        section_closed(ui, "nested", Section::Rule, title, None, |ui| ui.indent("body", add).inner);
+    });
 }
 
 /// A section that starts collapsed, while remembering subsequent user changes.
@@ -1253,32 +1260,27 @@ pub fn section_with_header<R>(ui: &mut egui::Ui, id: &str, style: Section, title
     let enabled = ui.is_enabled();
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, enabled, open, title));
     let p = ui.painter();
-    let hot = resp.hovered() || resp.has_focus();
-    match style {
-        Section::Band => {
-            p.rect_filled(rect, SQUARE, if hot { T.header } else { T.panel_alt });
-            p.line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, T.border));
-            p.line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, T.border));
-            accent_bar(p, egui::Rect::from_min_size(rect.left_top() + vec2(0.0, 1.0), vec2(3.0, rect.height() - 1.0)));
-        }
-        Section::Rule => {
-            if hot {
-                p.rect_filled(rect, T.rc(), T.panel_alt);
-            }
-        }
-    }
+    let hot = resp.hovered();
+    p.rect_filled(rect, SQUARE, if hot { T.accent_dim } else { T.header });
+    p.rect_stroke(rect, SQUARE, Stroke::new(1.0, egui::Color32::from_gray(153)), StrokeKind::Inside);
+    p.rect_filled(egui::Rect::from_min_size(rect.left_top() + vec2(0.0, 1.0), vec2(3.0, rect.height() - 2.0)), SQUARE, egui::Color32::from_gray(153));
     if resp.has_focus() {
-        p.rect_stroke(rect.shrink(1.0), T.rc(), Stroke::new(2.0, T.accent), StrokeKind::Inside);
+        p.rect_stroke(rect.shrink(1.0), T.rc(), Stroke::new(2.0, egui::Color32::from_gray(153)), StrokeKind::Inside);
     }
     // Chevron: right when closed, down when open.
-    let left = if style == Section::Band { 10.0 } else { 2.0 };
+    let left = 10.0;
     let chevron = egui::Rect::from_center_size(pos2(rect.left() + left + 7.0, rect.center().y), vec2(14.0, 14.0));
     let icon = if open { crate::icons::Icon::ChevronDown } else { crate::icons::Icon::ChevronRight };
     crate::icons::paint(p, chevron, icon, if hot { T.text } else { T.text_dim });
     let mut x = rect.left() + left + 20.0;
     // A title longer than the row (a narrow dock, a long translation) ends in "…" at its edge;
     // the full title is the header's accessible name.
-    let mut job = egui::text::LayoutJob::simple_singleline(title.to_string(), font(Type::Heading), color(Type::Heading));
+    let mut heading = font(Type::Heading);
+    heading.size = 14.0;
+    if ui.data(|d|d.get_temp::<bool>(egui::Id::unique("puppet_bold_font")).unwrap_or(false)) {
+        heading.family = egui::FontFamily::Name("puppet-label-bold".into());
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(title.to_string(), heading, T.text);
     job.wrap = egui::text::TextWrapping::truncate_at_width((rect.right() - x - 4.0).max(0.0));
     let title_g = p.layout_job(job);
     let w = title_g.rect.width();
@@ -1287,12 +1289,7 @@ pub fn section_with_header<R>(ui: &mut egui::Ui, id: &str, style: Section, title
     if let Some(d) = detail {
         let g = p.layout_no_wrap(d.to_string(), font(Type::Data), T.text_dim);
         x += 8.0;
-        let dw = g.rect.width();
-        p.galley(pos2(x, rect.center().y - g.rect.height() * 0.5), g, T.text_dim);
-        x += dw;
-    }
-    if style == Section::Rule && x + 12.0 < rect.right() {
-        p.hline((x + 12.0)..=rect.right(), rect.center().y, Stroke::new(1.0, T.border));
+        p.with_clip_rect(rect.shrink(2.0)).galley(pos2(x, rect.center().y - g.rect.height() * 0.5), g, T.text_dim);
     }
     if !open {
         if style == Section::Rule {

@@ -739,11 +739,11 @@ pub struct App {
     pub manage_workspaces: crate::workspaces_window::Manage,
     /// The Motion Editor's view state: the property whose curve it shows, the picked key
     /// (frames into the span), its drag and its list scroll.
-    pub me_prop: anicraft_engine::doc::Property,
+    pub me_prop: crate::motion_editor::Curve,
     pub me_key: Option<u32>,
     /// The Motion Editor's picked keys (property, offset into the span), across properties,
     /// and the span they belong to (layer id, first frame) (ADR 0083).
-    pub me_sel: Vec<(anicraft_engine::doc::Property, u32)>,
+    pub me_sel: Vec<(crate::motion_editor::Curve, u32)>,
     pub me_sel_at: (u64, u32),
     /// A screenshot shows a Motion Editor drag in time (no pointer then): its readout sits at
     /// the dragged keys.
@@ -1140,7 +1140,7 @@ impl App {
             dock: prefs.workspaces.layout(),
             dock_view: Default::default(),
             manage_workspaces: Default::default(),
-            me_prop: anicraft_engine::doc::Property::X,
+            me_prop: anicraft_engine::doc::Property::X.into(),
             me_key: None,
             me_sel: Vec::new(),
             me_sel_at: (0, 0),
@@ -3559,7 +3559,7 @@ impl App {
                 if which == "motion" {
                     self.show_panel(crate::dock::Panel::MotionEditor);
                 }
-                self.me_prop = anicraft_engine::doc::Property::Y;
+                self.me_prop = anicraft_engine::doc::Property::Y.into();
                 self.me_key = Some(0);
                 self.run("timeline.goto", json!({"frame": 6}));
             }
@@ -3569,7 +3569,7 @@ impl App {
                 self.open_panel(Some("motion"));
                 let Some((start, mid)) = self.s.active_layer().and_then(|l| l.keyframes.first()).map(|k| (k.start, k.duration / 2)) else { return };
                 let keys: Vec<(anicraft_engine::doc::Property, u32)> = self.s.active_layer().and_then(|l| l.keyframes.first()).and_then(|k| k.motion.as_ref()).map(|m| m.tracks.iter().filter(|t| t.key_at(mid).is_some()).map(|t| (t.property, mid)).collect()).unwrap_or_default();
-                self.me_sel = keys;
+                self.me_sel = keys.into_iter().map(|(p,f)|(p.into(),f)).collect();
                 self.me_sel_at = (self.s.layer.0, start);
                 let by = motion_editor::retime(self, start, 3).unwrap_or(0);
                 self.s.mark_saved();
@@ -3596,7 +3596,7 @@ impl App {
                     self.run("motion.set_ease", json!({"property": "filter.0.blur_x", "frame": mid + 1, "easing": {"bezier": [0.5, 0.0, 0.3, 1.0]}}));
                     self.s.mark_saved();
                     self.show_panel(crate::dock::Panel::MotionEditor);
-                    self.me_prop = anicraft_engine::doc::Property::from_key("filter.0.blur_x").unwrap_or(anicraft_engine::doc::Property::X);
+                    self.me_prop = anicraft_engine::doc::Property::from_key("filter.0.blur_x").unwrap_or(anicraft_engine::doc::Property::X).into();
                     self.me_key = Some(0);
                     // The filter rows in view.
                     self.me_vscroll = 6.0;
@@ -3626,7 +3626,7 @@ impl App {
                     let start = self.s.active_layer().and_then(|l| l.keyframes.first()).map_or(0, |k| k.start);
                     self.me_sel_at = (self.s.layer.0, start);
                     self.me_open = vec![(0, anicraft_engine::doc::FilterColor::Color)];
-                    self.me_prop = anicraft_engine::doc::Property::from_key("filter.0.color_red").unwrap_or(anicraft_engine::doc::Property::X);
+                    self.me_prop = anicraft_engine::doc::Property::from_key("filter.0.color_red").unwrap_or(anicraft_engine::doc::Property::X).into();
                     self.me_key = Some(0);
                     // The filter rows in view.
                     self.me_vscroll = 7.0;
@@ -3726,7 +3726,7 @@ impl App {
                 if which == "motionpins" {
                     self.show_panel(crate::dock::Panel::MotionEditor);
                 }
-                self.me_prop = anicraft_engine::doc::Property::Y;
+                self.me_prop = anicraft_engine::doc::Property::Y.into();
                 self.me_key = None;
             }
             Some("keeparea") => {
@@ -3744,7 +3744,7 @@ impl App {
                 self.run("timeline.goto", json!({"frame": 12}));
                 self.frame_sel = Some(timeline::FrameSel::cell(self.s.layer, 12));
                 self.show_panel(crate::dock::Panel::MotionEditor);
-                self.me_prop = anicraft_engine::doc::Property::ScaleY;
+                self.me_prop = anicraft_engine::doc::Property::ScaleY.into();
                 self.me_key = None;
             }
             Some("penpoints") => {

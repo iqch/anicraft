@@ -82,6 +82,7 @@ fn current(app: &App) -> Option<(u32, u32, MotionTween, Props, Vec<ColorStyle>, 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Row {
     Prop(Property),
+    Puppet(Control),
     /// A filter's place, name and whether it is on.
     Filter(u8, &'static str, bool),
     /// A filter's colour (ADR 0099), by the filter's place: a swatch for the whole colour;
@@ -178,7 +179,8 @@ fn nice_step(span: f32) -> f32 {
     [1.0, 2.0, 5.0, 10.0].into_iter().map(|m| m * p).find(|s| *s >= raw).unwrap_or(10.0 * p)
 }
 
-fn fmt(p: Property, v: f32) -> String {
+fn fmt(curve: Curve, v: f32) -> String {
+    let Some(p) = curve.native() else {return format!("{v:.3}")};
     if let Some(s) = stepped_text(p, v) {
         return s;
     }
@@ -190,7 +192,7 @@ fn fmt(p: Property, v: f32) -> String {
 
 /// The value range the graph shows for `track` (or the flat base value): every sampled value,
 /// every key and every handle, with a margin.
-fn value_range(track: Option<&Track>, base: f32, frames: u32, p: Property) -> (f32, f32) {
+fn value_range(track: Option<Series<'_>>, base: f32, frames: u32, p: Curve) -> (f32, f32) {
     let (mut lo, mut hi) = (base, base);
     if let Some(t) = track {
         for f in 0..frames.max(1) {
@@ -214,7 +216,8 @@ fn value_range(track: Option<&Track>, base: f32, frames: u32, p: Property) -> (f
         }
     }
     let min_span = match p {
-        Property::X | Property::Y => 20.0,
+        Curve::Property(Property::X | Property::Y) => 20.0,
+        Curve::Puppet(_) => 1.0,
         // A switch's two values, or quality's three, fill the view.
         p if p.is_stepped() => 1.0,
         _ => 10.0,
@@ -228,14 +231,151 @@ fn value_range(track: Option<&Track>, base: f32, frames: u32, p: Property) -> (f
     (lo - m, hi + m)
 }
 
+fn channel_filter<C: Copy + PartialEq + Send + Sync + 'static>(
+    ui: &mut egui::Ui, id: egui::Id, items: &[C], label: impl Fn(C) -> String, keyed: impl Fn(C) -> bool,
+) -> Vec<C> {
+    let mut hidden = ui.data(|d| d.get_temp::<Vec<C>>(id)).unwrap_or_default();
+    let count = items.iter().filter(|c| !hidden.contains(c)).count();
+    let button = ui.small_button(format!("Channels {count}/{} ▾",items.len()));
+    egui::Popup::menu(&button).id(id.with("popup"))
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+            ui.set_min_width(230.0);
+            ui.horizontal(|ui| {
+                for (name,mode) in [("All",0),("None",1),("Keyed",2)] {
+                    if ui.small_button(name).clicked() {
+                        hidden.retain(|c| !items.contains(c));
+                        hidden.extend(items.iter().copied().filter(|&c| mode == 1 || (mode == 2 && !keyed(c))));
+                    }
+                }
+            });
+            let search = id.with("query");
+            let mut query = ui.data(|d| d.get_temp::<String>(search)).unwrap_or_default();
+            ui.add(egui::TextEdit::singleline(&mut query).hint_text("Find channel"));
+            let needle = query.trim().to_lowercase();
+            ui.data_mut(|d| d.insert_temp(search,query));
+            ui.separator();
+            egui::ScrollArea::vertical().max_height(310.0).show(ui,|ui| {
+                for &c in items {
+                    let title = label(c);
+                    if !needle.is_empty() && !title.to_lowercase().contains(&needle) { continue; }
+                    let mut visible = !hidden.contains(&c);
+                    if ui.checkbox(&mut visible,title).changed() {
+                        if visible { hidden.retain(|v| *v != c); } else { hidden.push(c); }
+                    }
+                }
+            });
+        });
+    ui.data_mut(|d| d.insert_temp(id,hidden.clone()));
+    hidden
+}
+
+use anicraft_engine::doc::puppet::{self, Control, Field, PuppetTrack};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum Curve {
+    Property(Property),
+    Puppet(Control),
+}
+
+impl From<Property> for Curve {
+    fn from(p: Property) -> Self { Self::Property(p) }
+}
+
+impl Curve {
+    fn native(self) -> Option<Property> {
+        match self { Self::Property(p) => Some(p), Self::Puppet(_) => None }
+    }
+    pub fn key(self) -> serde_json::Value {
+        match self { Self::Property(p) => json!(p.key()), Self::Puppet(c) => json!(c) }
+    }
+    pub fn label(self) -> String {
+        match self { Self::Property(p) => crate::i18n::t(p.label()).to_string(), Self::Puppet(c) => c.field.label() }
+    }
+    fn filter(self) -> Option<FilterProp> { self.native().and_then(Property::filter) }
+    fn group(self) -> &'static str { self.native().map_or("Puppet", Property::group) }
+    fn unit(self) -> &'static str { self.native().map_or("", Property::unit) }
+    fn is_stepped(self) -> bool {
+        match self { Self::Property(p) => p.is_stepped(), Self::Puppet(c) => c.field.holds_value() }
+    }
+    fn edit(self, app: &mut App, command: &str, mut args: serde_json::Value) -> bool {
+        match self {
+            Self::Property(_) => app.run(command,args).is_some(),
+            Self::Puppet(c) => {
+                args["control"] = json!(c);
+                args["action"] = json!(match command { "motion.set_ease"=>"ease", "motion.remove_key"=>"remove", _=>"set" });
+                app.run("motion.puppet_key",args).is_some()
+            }
+        }
+    }
+}
+
+struct External {
+    name: String,
+    base: f32,
+    range: std::ops::RangeInclusive<f32>,
+    choices: Vec<(f32,String)>,
+    track: Option<usize>,
+}
+
+fn external_channels(app: &App, m: &MotionTween, target: &Element) -> Vec<(Curve,External)> {
+    use anicraft_engine::doc::ElementKind;
+    let ElementKind::Symbol {symbol,playback,..} = &target.kind else {return Vec::new()};
+    let Some(sym) = app.s.doc.symbol(*symbol) else {return Vec::new()};
+    let Some(phase) = playback.puppet_phase.and_then(|f| puppet::phase(&sym.timeline,f)) else {return Vec::new()};
+    let mut controls = puppet::phase_controls(phase);
+    for t in &m.puppet_tracks {
+        if t.symbol == *symbol && t.phase == phase.label && !controls.contains(&t.control) { controls.push(t.control); }
+    }
+    if let Some(child) = app.s.puppet_child_target() { controls.retain(|c| c.target == child); }
+    controls.into_iter().map(|c| {
+        let track = m.puppet_tracks.iter().position(|t| t.symbol == *symbol && t.phase == phase.label && t.control == c);
+        let name = puppet::channel_address(&app.s.doc,sym,phase.start,c);
+        let base = playback.puppet_values.iter().rev().find(|v|v.phase == phase.label && v.control == c).map(|v| v.value)
+            .or_else(|| track.and_then(|i|m.puppet_tracks[i].value_at(0.0)))
+            .or_else(|| puppet::source_value(&app.s.doc,sym,phase.start,c).map(|pair|pair.1)).unwrap_or(0.0);
+        let mut range = c.field.range();
+        let mut choices = Vec::new();
+        if let Some(d) = puppet::declared_channel(phase,c) {
+            range = d.limits[0]..=d.limits[1];
+            choices = d.choices.into_iter().map(|(v,s)|(v as f32,s)).collect();
+        }
+        match c.field {
+            Field::Custom{kind:4,..} | Field::JointShowInClip => choices = vec![(0.0,"False".into()),(1.0,"True".into())],
+            Field::JointEffector => {
+                choices = vec![(-1.0,"Revert".into()),(0.0,"Off".into())];
+                choices.extend(puppet::effector_choices(&app.s.doc,app.s.timeline(),app.s.frame,target.id).into_iter().map(|(id,s)|(id.0 as f32,s)));
+            }
+            _ => {}
+        }
+        (Curve::Puppet(c),External {name,base,range,choices,track})
+    }).collect()
+}
+
+#[derive(Clone, Copy)]
+struct Series<'a> {
+    keys: &'a [anicraft_engine::doc::PropertyKey],
+    native: Option<&'a Track>,
+    puppet: Option<&'a PuppetTrack>,
+}
+impl<'a> From<&'a Track> for Series<'a> {
+    fn from(t: &'a Track) -> Self {Self {keys:&t.keys,native:Some(t),puppet:None}}
+}
+impl Series<'_> {
+    fn key_at(self,f:u32) -> Option<usize> { self.keys.binary_search_by_key(&f,|k|k.frame).ok() }
+    fn value_at(self,f:f32) -> Option<f32> {
+        self.native.and_then(|t|t.value_at(f)).or_else(||self.puppet.and_then(|t|t.value_at(f)))
+    }
+}
+
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
+    let span = current(app);
     let body = ui.available_rect_before_wrap();
     ui.allocate_rect(body, Sense::hover());
     let painter = ui.painter_at(body);
     painter.rect_filled(body, 0.0, T.panel);
     painter.line_segment([body.left_top(), body.right_top()], Stroke::new(1.0, T.border));
 
-    let Some((start, frames, m, base, used, target)) = current(app) else {
+    let Some((start, frames, m, base, used, target)) = span else {
         empty_state(app, ui, body);
         return;
     };
@@ -248,7 +388,25 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         app.me_open.clear();
         app.me_sel_at = here;
     }
-    app.me_sel.retain(|(p, f)| m.track(*p).is_some_and(|t| t.key_at(*f).is_some()));
+    let external = external_channels(app,&m,&target);
+    let info = |p:Curve| external.iter().find(|pair|pair.0 == p).map(|pair|&pair.1);
+    let series = |p:Curve| match p {
+        Curve::Property(q) => m.track(q).map(Series::from),
+        Curve::Puppet(_) => info(p).and_then(|e|e.track).and_then(|i| m.puppet_tracks.get(i))
+            .map(|t| Series {keys:&t.keys,native:None,puppet:Some(t)}),
+    };
+    let name_of = |p:Curve, full| match p {
+        Curve::Property(q) => prop_name(&target,q,full),
+        Curve::Puppet(_) => info(p).map_or_else(||p.label(),|e|format!("P · {}",e.name)),
+    };
+    let range_of = |p:Curve| match p {
+        Curve::Property(q) => q.range(),
+        Curve::Puppet(c) => info(p).map_or_else(||c.field.range(),|e|e.range.clone()),
+    };
+    let choices = |p:Curve| info(p).map_or(&[][..],|e|e.choices.as_slice());
+    let snap = |p:Curve,v:f32| choices(p).iter().min_by(|a,b|(a.0-v).abs().total_cmp(&(b.0-v).abs()))
+        .map_or_else(||if p.is_stepped() {v.round()} else {v}, |x|x.0);
+    app.me_sel.retain(|(p, f)| series(*p).is_some_and(|t| t.key_at(*f).is_some()));
     let list = Rect::from_min_max(body.left_top(), pos2(body.left() + LIST_W, body.bottom() - FOOTER_H));
     let graph_full = Rect::from_min_max(pos2(list.right(), body.top()), pos2(body.right(), body.bottom() - FOOTER_H));
     let ruler = Rect::from_min_max(graph_full.left_top(), pos2(graph_full.right(), graph_full.top() + RULER_H));
@@ -257,24 +415,58 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 
     // ---- property list ---------------------------------------------------------------------
     painter.rect_filled(Rect::from_min_max(list.left_top(), pos2(list.right(), list.top() + RULER_H)), 0.0, T.panel_alt);
-    painter.text(pos2(list.left() + 10.0, list.top() + RULER_H * 0.5), Align2::LEFT_CENTER, tr!("Property"), font(Type::Heading), color(Type::Heading));
+    let mut header = ui.new_child(egui::UiBuilder::new()
+        .max_rect(Rect::from_min_size(list.min+vec2(6.0,0.0),vec2(140.0,RULER_H)))
+        .layout(egui::Layout::left_to_right(egui::Align::Center)));
+    let filter_id = ui.scope_id().with(("property_channels",app.s.object_document_id,app.s.layer.0,target.id.0));
+    let mut available = listed(&used,&app.me_styles);
+    available.extend(filter_properties(&target));
+    let mut all: Vec<_> = available.iter().copied().map(Curve::Property).collect();
+    all.extend(external.iter().map(|pair|pair.0));
+    let hidden = channel_filter(&mut header,filter_id,&all,|p|name_of(p,true),
+        |p| series(p).is_some_and(|t| !t.keys.is_empty()));
+    let visible = |p:Curve| all.contains(&p) && !hidden.contains(&p);
+    app.me_sel.retain(|(p,_)| visible(*p));
     painter.text(pos2(list.right() - 44.0, list.top() + RULER_H * 0.5), Align2::RIGHT_CENTER, tr!("Frame {frame}", frame = app.s.frame + 1), font(Type::DataSmall), color(Type::DataSmall));
     let now = m.props_at(&base, offset as f32);
     // The object at the playhead, for its filters' numbers (ADR 0092).
     let at = m.apply(&target, offset as f32);
     // A property's own value (its base) and its value at the playhead.
-    let own = |p: Property| if p.is_filter() { own_value(&target, p).unwrap_or(0.0) } else { base.get(p) };
-    let now_of = |p: Property| if p.is_filter() { own_value(&at, p).unwrap_or(0.0) } else { now.get(p) };
+    let own = |p:Curve| match p {
+        Curve::Property(q) if q.is_filter() => own_value(&target,q).unwrap_or(0.0),
+        Curve::Property(q) => base.get(q),
+        Curve::Puppet(_) => info(p).map_or(0.0,|e| e.base),
+    };
+    let now_of = |p:Curve| match p {
+        Curve::Property(q) if q.is_filter() => own_value(&at,q).unwrap_or(0.0),
+        Curve::Property(q) => now.get(q),
+        Curve::Puppet(_) => series(p).and_then(|t| t.value_at(offset as f32)).unwrap_or_else(||own(p)),
+    };
     // Frames pinned to path points: their X and Y keys are the points' places (ADR 0049).
     let pins = m.pinned_anchors(&base);
-    let pin_at = |p: Property, f: u32| pins.iter().find(|q| q.frame == f).copied().filter(|_| matches!(p, Property::X | Property::Y));
+    let pin_at = |p: Curve, f: u32| pins.iter().find(|q| q.frame == f).copied().filter(|_| matches!(p.native(), Some(Property::X | Property::Y)));
     let rows_top = list.top() + RULER_H;
     // Rows that don't fit scroll with the wheel over the list.
     let fit = (((list.bottom() - rows_top) / ROW_H).floor() as usize).max(1);
-    let list_rows = rows_for(&used, &app.me_styles, &target, &app.me_open);
-    let rows: Vec<Property> = list_rows.iter().filter_map(|r| if let Row::Prop(p) = r { Some(*p) } else { None }).collect();
+    let mut open = app.me_open.clone();
+    for &p in &hidden {
+        if let Some(f) = p.filter() && let Some((c,_)) = f.param.color() {
+            open.push((f.slot,c));
+        }
+    }
+    let mut list_rows = rows_for(&used, &app.me_styles, &target, &open);
+    list_rows.extend(external.iter().filter_map(|(p,_)|match p { Curve::Puppet(c)=>Some(Row::Puppet(*c)), _=>None }));
+    list_rows.retain(|row| match *row {
+        Row::Prop(p) => visible(p.into()),
+        Row::Puppet(c) => visible(Curve::Puppet(c)),
+        Row::Filter(slot, ..) => available.iter().any(|p| visible((*p).into()) && p.filter().is_some_and(|f| f.slot == slot)),
+        Row::Colour(slot,c) => channels(slot,c).into_iter().all(|q|visible(q.into())),
+    });
+    let rows: Vec<Curve> = list_rows.iter().filter_map(|r| match *r {Row::Prop(p)=>Some(p.into()),Row::Puppet(c)=>Some(Curve::Puppet(c)),_=>None}).collect();
     if !rows.contains(&app.me_prop) {
-        app.me_prop = Property::X;
+        app.me_key = None;
+        app.me_drag = None;
+        if let Some(&first) = rows.first() { app.me_prop = first; }
     }
     let n = list_rows.len();
     if ui.rect_contains_pointer(list) {
@@ -288,7 +480,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         let y = rows_top + (r - first) as f32 * ROW_H;
         let row = Rect::from_min_size(pos2(list.left(), y), vec2(LIST_W, ROW_H));
         let p = match item {
-            Row::Prop(p) => p,
+            Row::Prop(p) => Curve::Property(p),
+            Row::Puppet(c) => Curve::Puppet(c),
             Row::Filter(_, name, on) => {
                 // A filter's name above its numbers, set apart by a rule (faint when it is off).
                 painter.rect_filled(row, 0.0, T.panel_alt);
@@ -307,8 +500,8 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         };
         let selected = app.me_prop == p;
         painter.rect_filled(row, 0.0, if selected { T.accent_dim } else if r % 2 == 0 { T.panel } else { T.panel_alt });
-        let track = m.track(p);
-        let label = prop_name(&target, p, false);
+        let track = series(p);
+        let label = name_of(p, false);
         // A colour's channels sit under its row, set in.
         let indent = if p.filter().is_some_and(|f| f.param.color().is_some()) { 16.0 } else { 0.0 };
         // Groups (Position, Transform, Colour effect) are set apart by a rule.
@@ -318,28 +511,38 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
             last_group = p.group();
         }
-        painter.text(pos2(row.left() + 12.0 + indent, row.center().y), Align2::LEFT_CENTER, label, font(Type::Body), if track.is_some() { T.text } else { T.text_dim });
-        if track.is_some() {
+        painter.with_clip_rect(Rect::from_min_max(row.min,pos2(row.right()-130.0,row.bottom()))).text(pos2(row.left() + 12.0 + indent, row.center().y), Align2::LEFT_CENTER, label, font(Type::Body), if track.is_some() { T.text } else { T.text_dim });
+        if track.is_some() && p.native().is_some() {
             painter.text(pos2(row.left() + 84.0, row.center().y), Align2::LEFT_CENTER, tr!("keyed"), font(Type::Caption), T.tween_motion);
         }
-        let rr = ui.interact(row, ui.scope_id().with(("me_row", p.key())), Sense::click());
+        let rr = ui.interact(row, ui.scope_id().with(("me_row", p)), Sense::click());
         // Named with its filter for screen readers and tips ("Blur: Blur X").
-        let label = prop_name(&target, p, true);
+        let label = name_of(p, true);
         let label = label.as_str();
         a11y::control(ui, &rr, Role::Button, &if track.is_some() { tr!("{property} · keyed", property = label) } else { label.to_string() }, Some(selected));
+        if p.native().is_none() { rr.clone().on_hover_text(label); }
         if rr.clicked() {
             app.me_prop = p;
             app.me_key = None;
         }
         // The value at the playhead: drag or type it to key the property there.
         let field = Rect::from_min_size(pos2(row.right() - 128.0, row.top() + 3.0), vec2(88.0, ROW_H - 6.0));
-        let mut v = now_of(p);
-        let range = p.range();
-        let speed = if matches!(p, Property::X | Property::Y) { 1.0 } else { 0.5 };
+        let original = now_of(p);
+        let mut v = original;
+        let range = range_of(p);
+        let speed = if p.native().is_none() && !p.is_stepped() {0.01} else if matches!(p.native(), Some(Property::X | Property::Y)) { 1.0 } else { 0.5 };
         let suffix = if p.unit() == "px" { " px" } else { p.unit() };
         // In a child placed on the row, so the field never grows the dock.
-        let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(field).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        let r = match p.filter().map(|f| f.param).filter(|q| q.is_stepped()) {
+        // A value editor belongs to this channel and playhead, not the visible row.
+        let mut cell = ui.new_child(egui::UiBuilder::new().id_salt(("motion_value", app.s.object_document_id, app.s.scene, target.id, p, start + offset)).max_rect(field).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        let r = if !choices(p).is_empty() {
+            let title = choices(p).iter().find(|x|x.0 == v).map_or("—",|x|x.1.as_str());
+            let mut r = egui::ComboBox::from_id_salt(("motion_choice",p)).width(84.0).selected_text(title).show_ui(&mut cell, |ui| {
+                for (n,text) in choices(p) { ui.selectable_value(&mut v,*n,text); }
+            }).response;
+            if v != now_of(p) { r.mark_changed(); }
+            r
+        } else { match p.filter().map(|f| f.param).filter(|q| q.is_stepped()) {
             // A switch: a tick box. Changing it keys it at the playhead, like any value.
             Some(FilterParam::Inner | FilterParam::Knockout | FilterParam::HideObject) => {
                 let mut on = v >= 0.5;
@@ -353,19 +556,21 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 let dv = crate::numeric_drag::DragValue::new(&mut v)
                     .speed(0.03)
                     .range(range)
+                    .clamp_existing_to_range(false)
                     .custom_formatter(move |n, _| words.get((n.round() as usize).clamp(1, 3) - 1).copied().unwrap_or_default().to_string())
                     .custom_parser(move |s| words.iter().position(|w| w.eq_ignore_ascii_case(s.trim())).map(|i| (i + 1) as f64).or_else(|| s.trim().parse::<f64>().ok()));
                 ui.add_sized(vec2(field.width(), field.height()), dv).named(label)
             }),
-            None => with_type(&mut cell, Type::Data, |ui| ui.add_sized(vec2(field.width(), field.height()), crate::numeric_drag::DragValue::new(&mut v).speed(speed).range(range).max_decimals(1).suffix(suffix)).named(label)),
-        };
+            None => with_type(&mut cell, Type::Data, |ui| ui.add_sized(vec2(field.width(), field.height()), crate::numeric_drag::DragValue::new(&mut v).speed(speed).range(range).clamp_existing_to_range(false).max_decimals(if p.native().is_none(){3}else{1}).suffix(suffix)).named(label)),
+        }};
         if p.is_stepped() {
             v = v.round();
         }
-        if r.changed() && (!p.is_stepped() || (v - now_of(p)).abs() > 0.5) {
+        // Evaluated curves may overshoot declared limits. Painting must never key them.
+        if r.changed() && v != original && (!p.is_stepped() || (v - original).abs() > 0.5) {
             app.me_prop = p;
             app.s.begin_gesture(tr_noop!("Property keyframe"));
-            app.run("motion.set_key", json!({"property": p.key(), "frame": app.s.frame, "value": v}));
+            p.edit(app, "motion.set_key", json!({"property": p.key(), "frame": start+offset, "value": v}));
         }
         // A switch is one click: its undo step ends with it.
         if r.drag_stopped() || (r.changed() && p.is_stepped() && !r.dragged()) {
@@ -374,7 +579,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         // Key toggle: a filled diamond where this property has a key at the playhead.
         let keyed = track.is_some_and(|t| t.key_at(offset).is_some());
         let toggle = Rect::from_center_size(pos2(row.right() - 20.0, row.center().y), vec2(24.0, 24.0));
-        let tr = ui.interact(toggle, ui.scope_id().with(("me_key", p.key())), Sense::click());
+        let tr = ui.interact(toggle, ui.scope_id().with(("me_key", p)), Sense::click());
         if tr.hovered() {
             painter.rect_filled(toggle, T.rc(), T.hover);
         }
@@ -388,27 +593,31 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         if tr.on_hover_text(tip).clicked() {
             app.me_prop = p;
             if keyed {
-                app.run("motion.remove_key", json!({"property": p.key(), "frame": app.s.frame}));
+                p.edit(app, "motion.remove_key", json!({"property": p.key(), "frame": start+offset}));
             } else {
-                app.run("motion.set_key", json!({"property": p.key(), "frame": app.s.frame, "value": now_of(p)}));
+                p.edit(app, "motion.set_key", json!({"property": p.key(), "frame": start+offset, "value": now_of(p)}));
             }
         }
         painter.line_segment([row.left_bottom(), row.right_bottom()], Stroke::new(1.0, T.separator));
     }
     painter.line_segment([pos2(list.right(), body.top()), pos2(list.right(), body.bottom())], Stroke::new(1.0, T.border));
 
+    if rows.is_empty() {
+        painter.text(graph_full.center(),Align2::CENTER_CENTER,"Choose channels from Channels",font(Type::Label),T.text_dim);
+        return;
+    }
     // ---- graph -----------------------------------------------------------------------------
     let p = app.me_prop;
-    let track = m.track(p);
-    let label = prop_name(&target, p, true);
+    let track = series(p);
+    let label = name_of(p, true);
     let (lo, hi) = match app.me_drag {
         Some(MeDrag::Key { lo, hi, lane: false, .. } | MeDrag::Handle { lo, hi, .. }) => (lo, hi),
         _ => value_range(track, own(p), frames, p),
     };
     // Keep area (ADR 0115): a scale curve shows as the tween plays it, geometric between its
     // keys, or derived from the other axis when it has no keys of its own.
-    let kept = m.keep_area && matches!(p, Property::ScaleX | Property::ScaleY);
-    let shown = |f: f32| if kept { m.shown_value(&base, p, f) } else { track.and_then(|t| t.value_at(f)).unwrap_or(own(p)) };
+    let kept = m.keep_area && matches!(p.native(), Some(Property::ScaleX | Property::ScaleY));
+    let shown = |f: f32| if let Some(q) = p.native().filter(|_|kept) { m.shown_value(&base, q, f) } else { track.and_then(|t| t.value_at(f)).unwrap_or(own(p)) };
     let (lo, hi) = if kept && app.me_drag.is_none() {
         let (mut a, mut b) = (lo, hi);
         for f in 0..frames.max(1) {
@@ -465,28 +674,35 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     // The curve: sampled every two points; flat at the object's own value when unkeyed.
     let mut pts = Vec::new();
     let mut x = inner.left();
-    while x <= inner.right() + 0.5 {
+    if p.is_stepped() {
+        let mut prev = shown(0.0);
+        pts.push(pos2(inner.left(),y_of(prev)));
+        if let Some(t) = track {
+            for key in t.keys.iter().filter(|k| k.frame < frames) {
+                let at = x_of(key.frame as f32);
+                pts.push(pos2(at,y_of(prev)));
+                prev = key.value;
+                pts.push(pos2(at,y_of(prev)));
+            }
+        }
+        pts.push(pos2(inner.right(),y_of(prev)));
+    }
+    while !p.is_stepped() && x <= inner.right() + 0.5 {
         let f = f_of(x);
         pts.push(pos2(x, y_of(shown(f))));
         x += 2.0;
     }
-    let derived = m.is_derived(p);
+    let derived = p.native().is_some_and(|q|m.is_derived(q));
     gp.add(egui::Shape::line(pts, Stroke::new(2.0, if track.is_some() || derived { T.tween_motion } else { T.text_faint })));
     gp.text(pos2(graph.right() - 8.0, graph.top() + 6.0), Align2::RIGHT_TOP, format!("{label} · {}", fmt(p, now_of(p))), font(Type::Data), color(Type::Data));
     if kept {
         // Say why the curve isn't the straight line between its keys.
-        let note = match (derived, p) {
-            (true, Property::ScaleX) => tr!("Keep area: follows Scale Y"),
+        let note = match (derived, p.native()) {
+            (true, Some(Property::ScaleX)) => tr!("Keep area: follows Scale Y"),
             (true, _) => tr!("Keep area: follows Scale X"),
             (false, _) => tr!("Keep area"),
         };
         gp.text(pos2(graph.right() - 8.0, graph.top() + 24.0), Align2::RIGHT_TOP, note, font(Type::Caption), color(Type::Caption));
-    }
-    if derived {
-        // No keys of its own, but it moves: say what moves it and how to take it over.
-        gp.text(pos2(graph.center().x, graph.top() + 44.0), Align2::CENTER_CENTER, tr!("{property} has no keyframes: Keep area moves it against the other scale axis. Click ◇ or drag its value to key it yourself.", property = label), font(Type::Caption), color(Type::Caption));
-    } else if track.is_none() {
-        gp.text(graph.center(), Align2::CENTER_CENTER, tr!("{property} has no keyframes: it stays {value}. Click ◇ or drag its value to key it here.", property = label, value = fmt(p, own(p))), font(Type::Caption), color(Type::Caption));
     }
     // A colour's channel: the whole colour over the span, along the bottom of the graph, so
     // the four curves read as the colour they make (ADR 0099).
@@ -532,8 +748,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     gp.rect_filled(lane, 0.0, T.panel);
     gp.line_segment([lane.left_bottom(), lane.right_bottom()], Stroke::new(1.0, T.separator));
     gp.text(pos2(lane.left() + 4.0, lane.center().y), Align2::LEFT_CENTER, tr!("All"), font(Type::DataSmall), T.text_faint);
-    let lane_frames: Vec<u32> = m.key_frames().into_iter().filter(|f| *f < frames).collect();
-    let all_at = |f: u32| -> Vec<(Property, u32)> { m.tracks.iter().filter(|t| t.key_at(f).is_some()).map(|t| (t.property, f)).collect() };
+    let tracks: Vec<_> = all.iter().copied().filter(|p| visible(*p)).filter_map(|p|series(p).map(|t|(p,t))).collect();
+    let mut lane_frames: Vec<_> = tracks.iter().flat_map(|(_,t)|t.keys.iter().map(|k|k.frame)).filter(|f|*f<frames).collect();
+    lane_frames.sort_unstable();
+    lane_frames.dedup();
+    let all_at = |f:u32| tracks.iter().filter_map(|(p,t)|t.key_at(f).map(|_|(*p,f))).collect::<Vec<_>>();
     for &f in &lane_frames {
         let all_picked = all_at(f).iter().all(|k| app.me_sel.contains(k));
         let some = all_at(f).iter().any(|k| app.me_sel.contains(k));
@@ -550,7 +769,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             diamond(&gp, c, if picked { 6.5 } else { 5.5 }, if picked { T.accent } else { T.text }, Stroke::new(1.0, T.ink));
         }
     }
-    if matches!(p, Property::X | Property::Y) && pins.len() > 2 {
+    if matches!(p.native(), Some(Property::X | Property::Y)) && pins.len() > 2 {
         gp.text(pos2(graph.right() - 8.0, graph.bottom() - 6.0), Align2::RIGHT_BOTTOM, tr!("Blue keys are pinned motion path points: drag one to move its point"), font(Type::Caption), T.tween_motion);
     }
 
@@ -641,9 +860,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                         }
                     }
                     Axis::Value if !lane => {
-                        let r = p.range();
-                        let v = v_of(pt.y).clamp(*r.start(), *r.end());
-                        app.run("motion.set_key", json!({"property": p.key(), "frame": start + frame, "value": v}));
+                        let r = range_of(p);
+                        let v = snap(p,v_of(pt.y).clamp(*r.start(), *r.end()));
+                        p.edit(app, "motion.set_key", json!({"property": p.key(), "frame": start + frame, "value": v}));
                     }
                     _ => {}
                 }
@@ -663,7 +882,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                     } else {
                         (x2, y2) = (nx, ny);
                     }
-                    app.run("motion.set_ease", json!({"property": p.key(), "frame": start + frame, "easing": {"bezier": [x1, y1, x2, y2]}}));
+                    p.edit(app, "motion.set_ease", json!({"property": p.key(), "frame": start + frame, "easing": {"bezier": [x1, y1, x2, y2]}}));
                 }
             }
             Some(MeDrag::Scrub) => {
@@ -735,19 +954,19 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         // A key on the curve where it is now (the motion doesn't change until it is dragged).
         let f = to_frame(pt.x);
         let v = shown((f - start) as f32);
-        if app.run("motion.set_key", json!({"property": p.key(), "frame": f, "value": v})).is_some() {
+        if p.edit(app, "motion.set_key", json!({"property": p.key(), "frame": f, "value": v})) {
             app.me_key = Some(f - start);
         }
     }
     if app.me_drag.is_none() {
         match (hover.and_then(near_key).and_then(|f| pin_at(p, f)), hover.and_then(near_lane)) {
             (Some(q), _) => gr.on_hover_text_at_pointer(tr!("Frame {frame} · point {anchor} of the motion path: drag to move the point", frame = start + q.frame + 1, anchor = q.anchor)),
-            (None, Some(f)) => gr.on_hover_text_at_pointer(tr!("Every property's keys at frame {frame}: click to pick them, drag to move them in time", frame = start + f + 1)),
+            (None, Some(f)) => gr.on_hover_text_at_pointer(tr!("Visible properties at frame {frame}: click to pick them, drag to move them in time", frame = start + f + 1)),
             (None, None) => gr.on_hover_text_at_pointer(tr!("Drag a key sideways to move it in time, or up or down to change it; drag a handle to shape the ease. Shift-click picks more keys, Left and Right move them a frame. Double-click to add a key.")),
         };
     }
 
-    footer(app, ui, body, track, sel_key, start, &rows, &label, m.keep_area);
+    footer(app, ui, body, track, sel_key, start, &available, &label, m.keep_area);
 }
 
 /// The name of the object's filter at `slot` (Animate's, for the list and screen readers).
@@ -787,7 +1006,7 @@ fn colour_row(app: &mut App, ui: &mut egui::Ui, painter: &egui::Painter, row: Re
             app.me_open.push((slot, c));
             // Its first channel's curve shows, with the colour along the graph's foot.
             if let Some(red) = four.first() {
-                app.me_prop = *red;
+                app.me_prop = (*red).into();
                 app.me_key = None;
             }
         }
@@ -823,7 +1042,7 @@ fn colour_row(app: &mut App, ui: &mut egui::Ui, painter: &egui::Painter, row: Re
 }
 
 /// Picks `keys` (every property's keys on one frame): instead of the pick, or added to it.
-fn pick_frame(app: &mut App, keys: Vec<(Property, u32)>, add: bool) {
+fn pick_frame(app: &mut App, keys: Vec<(Curve, u32)>, add: bool) {
     if !add {
         app.me_sel.clear();
     }
@@ -844,7 +1063,7 @@ pub fn retime(app: &mut App, start: u32, by: i64) -> Option<i64> {
     let v = app.run("motion.move_keys", json!({"keys": keys, "by": by, "frame": start}))?;
     let moved = v["by"].as_i64().unwrap_or(0);
     if let Some(list) = v["keys"].as_array() {
-        app.me_sel = list.iter().filter_map(|k| Some((Property::from_key(k["property"].as_str()?)?, u32::try_from(k["frame"].as_u64()?).ok()?.checked_sub(start)?))).collect();
+        app.me_sel = list.iter().filter_map(|k| Some((if let Some(key) = k["property"].as_str() {Curve::Property(Property::from_key(key)?)} else {Curve::Puppet(serde_json::from_value(k["property"].clone()).ok()?)}, u32::try_from(k["frame"].as_u64()?).ok()?.checked_sub(start)?))).collect();
     }
     (moved != 0).then_some(moved)
 }
@@ -875,6 +1094,16 @@ fn keyboard(app: &mut App, ui: &egui::Ui, gr: &egui::Response, start: u32) {
         }
         by
     });
+    if ui.input_mut(|i|i.consume_key(egui::Modifiers::NONE,egui::Key::Delete)) {
+        app.s.begin_gesture(tr_noop!("Remove property keyframes"));
+        for (curve,offset) in app.me_sel.clone() {
+            curve.edit(app,"motion.remove_key",json!({"property":curve.key(),"frame":start+offset}));
+        }
+        app.s.end_gesture();
+        app.me_sel.clear();
+        app.me_key = None;
+        return;
+    }
     if by != 0 && retime(app, start, by).is_some() {
         if let Some(f) = app.me_sel.iter().find(|k| k.0 == app.me_prop).map(|k| k.1) {
             app.me_key = Some(f);
@@ -913,7 +1142,7 @@ fn diamond(p: &egui::Painter, c: Pos2, r: f32, fill: Color32, stroke: Stroke) {
 
 /// The ease of the selected segment, and the tween's own actions.
 #[allow(clippy::too_many_arguments)]
-fn footer(app: &mut App, ui: &mut egui::Ui, body: Rect, track: Option<&Track>, sel_key: Option<u32>, start: u32, rows: &[Property], label: &str, keep_area: bool) {
+fn footer(app: &mut App, ui: &mut egui::Ui, body: Rect, track: Option<Series<'_>>, sel_key: Option<u32>, start: u32, rows: &[Property], label: &str, keep_area: bool) {
     let bar = Rect::from_min_max(pos2(body.left(), body.bottom() - FOOTER_H), body.right_bottom());
     ui.painter().rect_filled(bar, SQUARE, T.panel_alt);
     ui.painter().line_segment([bar.left_top(), bar.right_top()], Stroke::new(1.0, T.border));
@@ -931,7 +1160,7 @@ fn footer(app: &mut App, ui: &mut egui::Ui, body: Rect, track: Option<&Track>, s
             // The presets and the saved eases (ADR 0081); Edit Ease… shapes the segment's curve.
             match crate::ease_editor::picker(app, ui, "me_ease", &ease, 160.0, tr!("Ease")) {
                 Some(crate::ease_editor::Picked::Ease(e)) => {
-                    app.run("motion.set_ease", json!({"property": p.key(), "frame": start + f, "easing": e}));
+                    p.edit(app, "motion.set_ease", json!({"property": p.key(), "frame": start + f, "easing": e}));
                 }
                 Some(crate::ease_editor::Picked::Edit) => crate::ease_editor::open_motion(app, start + f, p),
                 None => {}
@@ -955,7 +1184,7 @@ fn footer(app: &mut App, ui: &mut egui::Ui, body: Rect, track: Option<&Track>, s
             for st in missing {
                 if ui.button(crate::i18n::t(st.label())).clicked() {
                     app.me_styles.push(st);
-                    app.me_prop = Property::ALL.into_iter().find(|p| p.style() == Some(st)).unwrap_or(Property::Alpha);
+                    app.me_prop = Property::ALL.into_iter().find(|p| p.style() == Some(st)).unwrap_or(Property::Alpha).into();
                     ui.close();
                 }
             }
@@ -1013,6 +1242,7 @@ mod tests {
                     Row::Filter(slot, name, on) => format!("[{slot} {name} {on}]"),
                     Row::Colour(slot, c) => format!("({slot} {})", c.key()),
                     Row::Prop(p) => p.key().into_owned(),
+                    Row::Puppet(c) => c.field.label(),
                 })
                 .collect()
         };
@@ -1046,11 +1276,11 @@ mod tests {
     fn the_view_holds_the_curve_its_keys_and_handles() {
         use anicraft_engine::doc::PropertyKey;
         let t = Track { property: Property::Y, keys: vec![PropertyKey { frame: 0, value: 0.0, ease: Easing::CubicBezier(0.3, 1.8, 0.7, 1.0) }, PropertyKey { frame: 10, value: 100.0, ease: Easing::Linear }] };
-        let (lo, hi) = value_range(Some(&t), 0.0, 11, Property::Y);
+        let (lo, hi) = value_range(Some(Series::from(&t)), 0.0, 11, Property::Y.into());
         // The overshooting handle (180 % of the rise) is inside the view, with a margin.
         assert!(lo < 0.0 && hi > 180.0, "{lo} {hi}");
         // A flat property still gets a usable view around its value.
-        let (lo, hi) = value_range(None, 50.0, 10, Property::Alpha);
+        let (lo, hi) = value_range(None, 50.0, 10, Property::Alpha.into());
         assert!(lo < 50.0 && hi > 50.0 && hi - lo >= 10.0);
         // Handles of a flat segment measure against a share of the view instead of zero.
         assert_eq!(handle_span(5.0, 5.0, 0.0, 100.0), 25.0);

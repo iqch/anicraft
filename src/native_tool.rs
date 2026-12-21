@@ -1162,7 +1162,7 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
     let selected = app.native_pick;
     let Some(obj) = app.s.doc.native_object(native_id).cloned() else { return };
     let Ok((evaluated, file)) = obj.sampled(app.s.frame as f32 + 1.0, None) else { ui.label(tr!("Invalid NURBS source")); return };
-    ui.collapsing(tr!("Object"), |ui| {
+    crate::theme::property_block(ui,tr!("Object"),tr!("Object"), |ui| {
         // A layer is one ordered stack: raw Shapes below symbols, Hydra
         // clips and native NURBS. Changing this slot is undoable and is used
         // by Stage, export and the ordinary Arrange commands alike.
@@ -1324,7 +1324,7 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
     }
     // These are output-raster sampling controls, not authored NURBS knots or CVs.
     // CN.009 does the tessellation; the host stores only the quality request.
-    ui.collapsing(tr!("Sampling quality"), |ui| {
+    crate::theme::property_block(ui,tr!("Sampling quality"),tr!("Sampling quality"), |ui| {
         ui.horizontal_wrapped(|ui| {
             for (name, length, deviation) in [
                 ("Draft", 6.0, 1.0), ("Balanced", 2.0, 0.25),
@@ -1390,7 +1390,7 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
         anicraft_engine::doc::NativeOwner::Layer(id) => app.s.timeline().bone_sublayer(id).is_some(),
         _ => false,
     };
-    if !layer_rig_owner && !crate::bone_tool::modern_active(app) { ui.collapsing(tr!("Bone anchors (legacy)"), |ui| {
+    if !layer_rig_owner && !crate::bone_tool::modern_active(app) { crate::theme::property_block(ui,tr!("Bone anchors (legacy)"),tr!("Bone anchors (legacy)"), |ui| {
         let bones: Vec<(u64, String)> = app.s.timeline().layers.iter().filter(|layer| !layer.is_layer_rig()).filter_map(|layer| layer.bone_data_at(app.s.frame)).flat_map(|arm| {
             arm.bones.iter().map(|bone| (bone.id.0, if bone.name.is_empty() { format!("Bone #{}", bone.id.0) } else { bone.name.clone() })).collect::<Vec<_>>()
         }).collect();
@@ -2200,7 +2200,7 @@ fn region_properties(app: &mut App, ui: &mut egui::Ui, native: u64, shown: &anic
         ui.label(format!("Outer #{} / Inner #{}",outer,inner));
         if ui.button(tr!("Swap contours")).clicked() { app.run("native.region_swap",json!({"native":native})); }
     });
-    ui.collapsing(tr!("Blend spline"),|ui| {
+    crate::theme::property_block(ui,tr!("Blend spline"),tr!("Blend spline"),|ui| {
         let default=json!([[0.0,1.0],[1.0,0.0]]);
         let mut value=json!(style.profile.points);
         if style.profile.points.len()<=anicraft_engine::doc::fx_curve::MAX_FX_CURVE_POINTS {
@@ -2467,7 +2467,7 @@ fn edit_profile(app: &mut App, ui: &mut egui::Ui, native: u64, curve: u64, key: 
     let mut value = json!(unit);
     let default_y = if key == "width" || key == "offset" { 0.5 } else { 1.0 };
     let defaults = json!([[0.0, default_y], [1.0, default_y]]);
-    ui.collapsing(label, |ui| {
+    crate::theme::property_block(ui,label,label, |ui| {
         let mut new_domain = None;
         let mut new_offset_amount = None;
         let changed = crate::fx_spline::edit_with_footer_mode(ui, native, &format!("nurbs_{curve}_{key}"), &mut value, &defaults, crate::fx_spline::SplineInterpolation::MonotoneCubic, |ui| {

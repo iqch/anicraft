@@ -988,8 +988,7 @@ fn description_editor(ui: &mut egui::Ui, value: &mut String, writable: bool) -> 
 /// Plain UTF-8 metadata; neither parsing nor execution is performed in the editor.
 fn description_props(app: &mut App, ui: &mut egui::Ui, address: Value, mut value: String, writable: bool) {
     let id = ("description", address.to_string());
-    egui::CollapsingHeader::new(tr!("Description"))
-        .id_salt(id).default_open(false).show(ui, |ui| {
+    crate::theme::property_block(ui,id,tr!("Description"), |ui| {
             let changed = egui::ScrollArea::vertical().id_salt("description_text").max_height(170.0).show(ui, |ui| {
                 description_editor(ui, &mut value, writable)
             }).inner;
@@ -1180,7 +1179,8 @@ pub(crate) fn properties(app: &mut App, ui: &mut egui::Ui) {
             (n, 0 | 1) => trn!("{n} element", "{n} elements", n),
             (n, l) => trn!("{n} element {on_layers}", "{n} elements {on_layers}", n, on_layers = trn!("on {n} layer", "on {n} layers", l)),
         };
-        section(ui, "prop_selection", Section::Rule, &title, None, |ui| selection_props(app, ui, e, &sel));
+        let style = if sel.len() == 1 && matches!(&e.kind, ElementKind::Symbol { .. }) { Section::Band } else { Section::Rule };
+        section(ui, "prop_selection", style, &title, None, |ui| selection_props(app, ui, e, &sel));
     } else if let Some((id, name)) = app.s.editing_symbol().and_then(|id| app.s.doc.symbol(id).map(|x| (id, x.name.clone()))) {
         // Inside a symbol, nothing selected: the symbol's own settings (ADR 0055).
         section(ui, "prop_symbol", Section::Rule, &tr!("Symbol: {name}", name = name), None, |ui| {
