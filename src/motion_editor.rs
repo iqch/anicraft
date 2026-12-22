@@ -340,7 +340,9 @@ fn external_channels(app: &App, m: &MotionTween, target: &Element) -> Vec<(Curve
             choices = d.choices.into_iter().map(|(v,s)|(v as f32,s)).collect();
         }
         match c.field {
-            Field::Custom{kind:4,..} | Field::JointShowInClip => choices = vec![(0.0,"False".into()),(1.0,"True".into())],
+            Field::NativeClosed(_) | Field::NativeFillEnabled(_) | Field::NativeStrokeEnabled(_) | Field::Custom{kind:4,..} | Field::JointShowInClip => choices = vec![(0.0,"False".into()),(1.0,"True".into())],
+            Field::NativeJoin(_) => choices=vec![(0.0,"Miter".into()),(1.0,"Round".into()),(2.0,"Bevel".into())],
+            Field::NativeCap(_) => choices=vec![(0.0,"Butt".into()),(1.0,"Round".into()),(2.0,"Square".into())],
             Field::JointEffector => {
                 choices = vec![(-1.0,"Revert".into()),(0.0,"Off".into())];
                 choices.extend(puppet::effector_choices(&app.s.doc,app.s.timeline(),app.s.frame,target.id).into_iter().map(|(id,s)|(id.0 as f32,s)));

@@ -532,6 +532,40 @@ pub fn preview_effect_buttons(app: &mut App, ui: &mut egui::Ui) {
     fx.context_menu(|ui| crate::gpu_fx::catalog_menu(ui));
 }
 
+/// Navigate the edit stack without changing the document's animation data.
+pub(crate) fn navigation_keys(app: &mut App, ctx: &egui::Context) {
+    if app.modal_open() || app.reference_scene.is_some() || ctx.text_edit_focused() { return; }
+    let action = ctx.input_mut(|i| {
+        let m = i.modifiers;
+        if m.alt || m.shift || m.mac_cmd { return None; }
+        if m.ctrl {
+            i.consume_key(egui::Modifiers::CTRL, egui::Key::U).then_some(true)
+        } else {
+            i.consume_key(egui::Modifiers::NONE, egui::Key::U).then_some(false)
+        }
+    });
+    let Some(top) = action else { return; };
+    let len = app.s.editing.len();
+    if len == 0 { return; }
+    let keep = if top {
+        // A symbol opened directly from the Library is the root of its own hierarchy.
+        app.s.editing.iter().rposition(|level| level.instance.is_none()).map_or(0, |index| index + 1)
+    } else { len - 1 };
+    if keep == len { return; }
+    app.playing = false;
+    app.frame_sel = None;
+    while app.s.editing.len() > keep {
+        if app.run("symbol.exit", serde_json::json!({})).is_none() { break; }
+    }
+}
+
+/// A compact navigation row, separate from the frame grid and transport.
+pub(crate) fn navigation_row(app: &mut App, ui: &mut egui::Ui) {
+    egui::ScrollArea::horizontal().id_salt("timeline_navigation")
+        .max_height(32.0).auto_shrink([false, true])
+        .show(ui, |ui| crate::panels::edit_bar(app, ui));
+}
+
 /// The timeline panel's body: layers and frames (its header is in the dock's tab row).
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     if app.reference_scene.is_some() { crate::reference_scene_view::show_timeline(app, ui); return; }

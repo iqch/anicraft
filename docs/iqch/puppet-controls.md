@@ -68,7 +68,7 @@ No test result, published release or universal property support is asserted by t
 - Inside a prepared MovieClip, enable Puppet authoring and select a direct child MovieClip. **Selectable in Puppet mode** belongs to the current named frame. Place the parent as Puppet and choose that phase. Clicking the opted-in painted child with Selection selects it; Free Transform uses the child's bounds. Translation/scale/rotation/skew write only exposed transform fields, in the child's local layer space, through the same command and undo path. The contextual Puppet Controls tab shows the selected child’s exposed controls. **Outer Puppet** returns to the parent instance. No source modification, and ordinary playback/selection are unchanged.
 - New document fields: `Keyframe.puppet_selectable`, `MotionTween.puppet_tracks`. Format v12 is selected if either is nonempty; v11 and older read defaults. Commands: `puppet.expose_many`, `puppet.set_selectable`, `element.set_puppet_values`, `element.remove_puppet_key`, `element.set_puppet_ease`. `puppet.inspect` includes the phase's selectable targets.
 
-Limits: direct visible local children only; masked, bone-controlled or nine-slice parent cases are not covered by direct manipulation. No arbitrary recursive property path or editing unexposed attributes. Numeric controls still work on the supported R224 property set. Motion Editor dedicated curves/key dragging, and general tween joins are not complete. Changing a discrete phase does not interpolate; held spans without a tween remain held. Selectability is phase-specific, not a global document flag.
+Limits: direct visible local children only; masked, bone-controlled or nine-slice parent cases are not covered by direct manipulation. No arbitrary recursive property path or editing unexposed attributes. Numeric controls still work on the supported R224 property set. At R224, dedicated Motion Editor curves/key dragging and general tween joins were incomplete; R367 adds the unified channel editor described below. Changing a discrete phase does not interpolate; held spans without a tween remain held. Selectability is phase-specific, not a global document flag.
 
 Acceptance additions (source tests added; not executed): two motion keys including color, easing and midpoint; source remains immutable; two independent instances; phase changes; compound reset/undo; direct child selection and constrained transforms; normal MovieClip selection unchanged; v12 round trip; Stage/export parity. See [current acceptance matrix](developer-handoff-r226.md).
 
@@ -158,3 +158,7 @@ AC-R306 — Set `"onscreen": true` on a Puppet controls entry to show it over th
 
 
 AC-R317 — Automatic Puppet callbacks honor the same local trust blobs as interactive callbacks. Process-wide trust remains supported.
+
+## Unified Motion Editor (R365–R371)
+
+Published channels of the active phase are available alongside ordinary clip properties in the same Motion Editor. The R365–R366 separate editor modes are superseded by R367. The shared Channels filter, graph, key selection and ease editor operate on existing Puppet motion tracks; discrete channels hold values. R371 prevents display-time range clamping from creating keys during scrubbing. See [workflow and acceptance](motion-editor.md).

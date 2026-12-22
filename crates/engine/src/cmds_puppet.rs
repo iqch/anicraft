@@ -163,7 +163,7 @@ fn read_preset(s: &mut Session, p: &Value) -> Result<Value> {
         let declared = puppet::declared_channel(phase, control);
         let value = match control.field {
             Field::Custom { kind: 3, .. } => declared.as_ref().and_then(|d| d.choices.iter().find(|(_, label)| raw.as_str() == Some(label.as_str()))).map(|(n, _)| *n as f32),
-            Field::Custom { kind: 4, .. } | Field::JointShowInClip => raw.as_bool().map(|v| if v { 1.0 } else { 0.0 }),
+            Field::NativeClosed(_) | Field::NativeFillEnabled(_) | Field::NativeStrokeEnabled(_) | Field::Custom { kind: 4, .. } | Field::JointShowInClip => raw.as_bool().map(|v| if v { 1.0 } else { 0.0 }),
             _ => raw.as_f64().map(|v| v as f32),
         }.filter(|v| v.is_finite() && control.field.accepts(*v) && declared.as_ref().is_none_or(|d| d.accepts(*v)))
             .ok_or_else(|| EngineError::Param(format!("Invalid preset value: {address}")))?;

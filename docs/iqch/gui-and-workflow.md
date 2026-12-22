@@ -74,3 +74,15 @@ Upstream is developing rapidly. Avoid interpreting a change in `.exe` size alone
 ## Non-goals
 
 The changes here do not promise platform parity for Qt ownership, a cross-platform installer with an independently bundled Python standard library, a generic remote Python execution API, or preservation of every experimental upstream workflow. Those require separate release/CI verification.
+
+## Render Diagnostics (R363–R364)
+
+Open **Render Diagnostics** from the renderer/FX controls (formerly ComposeCraft FX Diagnostics). Capture Stage includes Stage entries; the report includes revision, errors, worker/batch/queue status and renderer information. **Copy all** copies status and log; **Copy renderer status** copies status only. Ctrl+C in the focused diagnostics text or detached window copies selected text, or the full report when no text is selected. Native clipboard writes report success or an error. Reset Renderer retains its explicit preview-reset role.
+
+R363 releases mutable thread-local cache borrows before computing cache misses in native motion and skin smoothing. A caught renderer panic can fail a frame without terminating the application; the first RefCell panic per process additionally records location and a forced backtrace in the application log. This is not a guarantee that every renderer panic is eliminated.
+
+## Shared section headers (R367–R370)
+
+Collapsible headings in Properties and other panels using the shared section component use a 14-point heading font, bold when available, and a neutral `#999999` border, left strip and focus outline. Hover background remains theme-dependent. Disclosure and existing open/closed state are preserved.
+
+See also [unified Motion Editor](motion-editor.md).

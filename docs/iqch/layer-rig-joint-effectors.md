@@ -103,3 +103,9 @@ Selectable controllers are composited in a separate transparent Stage overlay wi
 ## R267–R272 — deformation and instance-local Puppet overrides
 
 The posed native CV array is applied with `with_control_positions` (Craft NURBS CN.016 API, corrected publication CN.017). Rest geometry/refinement and Delta Mush details are cached per worker; inactive Pushups are skipped, corner positions retained and degenerate tangent reconstruction skipped. See [current handoff](developer-handoff-r276.md) for the instance-local Bone/Joint/Pushup channels, stepped constraints and external effector replacement semantics. No new performance measurements or acceptance runs are available.
+
+## R361–R362 — ordered positional IK and angular springs
+
+The current positional pass sorts active targets by incoming chain depth (root first), after applying controller orientation inputs. It solves against displayed angles, blends by effector strength, and restricts subsequent movable chains using temporary solver-local bone locks. These are not authored joint pins and must not reset the solved pose to rest. Driven angles bypass repeated Sticky projection; angular links can still move free branches. Actual hard pins retain priority. Shared-root targets restrict the automatic root-slide fallback; root translation remains subject to authored limits. The evaluator considers up to 16 effector entries per rig. T-pose bypasses this effector pass.
+
+The solver is bounded (96 iterations per positional target) and is not a global simultaneous optimizer. Unreachable or incompatible goals may retain residual error. The user reported a substantial improvement in R362 on the supplied scene; no numeric residual or new runtime test is recorded. Published joint channels can now be edited through the [unified Motion Editor](motion-editor.md); this is not a dedicated curve for every unexposed rig joint.

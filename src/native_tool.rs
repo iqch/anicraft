@@ -1296,15 +1296,14 @@ pub fn properties(app: &mut App, ui: &mut egui::Ui) {
         solid_swatch(ui,&mut appearance.stroke.paint,tr!("Stroke colour"));
         ui.add_enabled(has_stroke,crate::numeric_drag::DragValue::new(&mut appearance.stroke.width).speed(0.25).range(0.0..=100_000.0).suffix(" px").max_decimals(1)).on_hover_text(tr!("Stroke width"));
         ui.add(crate::numeric_drag::DragValue::new(&mut opacity).speed(0.01).range(0.0..=1.0).prefix("Opacity ").max_decimals(3));
-        if has_stroke { crate::puppet_ui::native(app,ui,native_id,F::NativeStrokeWidth(chosen_curve)); }
-        crate::puppet_ui::native(app,ui,native_id,F::NativeCurveOpacity(chosen_curve));
+        crate::puppet_ui::native_menu(app,ui,native_id,[F::NativeClosed(chosen_curve),F::NativeFillEnabled(chosen_curve),F::NativeStrokeEnabled(chosen_curve),F::NativeStrokeWidth(chosen_curve),F::NativeCurveOpacity(chosen_curve)].into_iter().chain((0..3).map(|i|F::NativeFillColor(chosen_curve,i))).chain((0..3).map(|i|F::NativeStrokeColor(chosen_curve,i))));
     });
     if let Some(error)=fill_error { app.status_err(error); }
     if matches!(&appearance.fill,craft_nurbs::color::Paint::Pattern{..}) {
         ui.small(tr!("Imported pattern: choose a supported fill type to replace it."));
     }
     stroke_end_controls(ui,("native_stroke_ends",native_id,chosen_curve),&mut appearance.stroke,closed);
-    if appearance.stroke.join == craft_nurbs::LineJoin::Miter { crate::puppet_ui::native(app,ui,native_id,F::NativeMiter(chosen_curve)); }
+    crate::puppet_ui::native_menu(app,ui,native_id,[F::NativeJoin(chosen_curve),F::NativeMiter(chosen_curve),F::NativeCap(chosen_curve)]);
     if closed != old_closed {
         app.run("native.edit_topology",json!({"frame":app.s.frame+1,"native":native_id,"curve":chosen_curve,"operation":"periodic","periodic":closed}));
     }

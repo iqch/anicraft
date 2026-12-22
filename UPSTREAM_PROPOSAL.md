@@ -303,3 +303,16 @@ AC-R320 — Frame Python module editor uses shared clipboard and selection-prese
 AC-R321 — Player traversal, controller overlays and child picking apply transient Puppet auto output after host tween sampling, including child clip frames. Empty phase controls fall back to the symbol layout.
 
 AC-R322 — An automatic callback that raises or returns False loses its own writes only. Invalid output values are skipped individually. Puppet Controls → Auto · last evaluation shows the last recorded inputs, child frame writes and errors for the instance and phase. Opening it never runs Python.
+
+## AC-R361–R371 — unified animation editing, IK and render diagnostics
+
+- **Motion Editor:** ordinary clip properties and published Puppet channels of the active phase share one list, graph, key selection and Edit Ease workflow. Puppet rows carry `P ·`. The Channels menu provides checkboxes, search, All, None and Keyed; hidden channels are excluded from the All key lane without deleting animation. Continuous tracks use curves and Bézier handles; discrete tracks hold values. Scrubbing is read-only: R371 prevents numeric range clamping from authoring keys merely by displaying an evaluated value.
+- **LayerRig IK:** positional effector targets are processed from joints nearest the root toward descendants. Previously solved chains constrain subsequent IK without introducing rest-pose pins; driven angles and free spring-linked branches participate in the evaluated pose. Hard pins and root-slide restrictions remain; exact convergence is not guaranteed for incompatible targets.
+- **Render Diagnostics:** the former ComposeCraft FX Diagnostics window now covers Stage rendering as well as FX. Copy all, Copy renderer status and Ctrl+C support system clipboard output; the first RefCell panic per process logs its location and backtrace. Cache misses release mutable thread-local borrows before nested computations.
+- **Properties:** shared collapsible section headings use a larger heading font, bold when available, and a neutral `#999999` border, accent strip and focus outline.
+
+See [Motion Editor](docs/iqch/motion-editor.md), [LayerRig effectors](docs/iqch/layer-rig-joint-effectors.md) and [GUI workflow](docs/iqch/gui-and-workflow.md). These describe the R371 source state; R372 is documentation-only. No new build, test or runtime acceptance is claimed.
+
+### Upstream review topics for the R371 source state
+
+Review the shared property/Puppet curve abstraction and undoable retiming as a single editor integration, rather than a second Puppet-specific editor. Keep evaluation separate from authoring, especially when a Bézier sample overshoots a channel range. Review root-to-leaf effector ordering, temporary chain locks versus authored pins, and the interaction with angular springs and Sticky. Renderer cache re-entry and clipboard handling are independent review areas. The reported improvement in IK is user observation, not a quantified solver acceptance result.

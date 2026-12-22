@@ -1,6 +1,6 @@
 //! Tools bar, edit bar, status bar, Properties and Library panels.
 
-use crate::app::{App, Tool, ZoomDraft};
+use crate::app::{App, Tool};
 use crate::icons::{self, Icon};
 use crate::theme::{Section, T, TARGET, TOOL_BUTTON, TOOL_ICON, Type, color, section, text, to_color32, with_type};
 use anicraft_engine::doc::{ColorEffect, ColorStyle, ElementKind, LibraryItem, LineType, MAX_PATH_OFFSET, Paint, Rgba, SymbolKind, TextKind, evaluate_layer_elements};
@@ -296,7 +296,7 @@ fn rgba(c: Rgba) -> [u8; 4] {
 // ----- edit bar & status ------------------------------------------------------------------
 
 pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
-    ui.horizontal_centered(|ui| {
+    ui.horizontal(|ui| {
         // The scene being edited; the menu switches scenes and manages them.
         let name = app.reference_scene.as_ref().map_or_else(|| app.s.doc.scenes.get(app.s.scene).map_or_else(|| tr!("Scene").to_string(), |s| s.name.clone()), |view| format!("{}:{}", view.namespace, view.scene));
         ui.horizontal(|ui| {
@@ -402,7 +402,7 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
             scene_response.set_name(tr!("Scene"));
         });
         if app.reference_scene.is_some() {
-            crate::reference_scene_view::stage_toolbar(app, ui);
+            ui.label(text(Type::Caption, tr!("Read only")).color(T.text_dim));
             return;
         }
         // A derived scene exposes switch-only controls for inherited source
@@ -479,66 +479,6 @@ pub fn edit_bar(app: &mut App, ui: &mut egui::Ui) {
         ui.label(text(Type::Caption, "›"));
         let layer = app.s.active_layer().map_or("—".to_string(), |l| l.name.clone());
         ui.label(text(Type::Body, layer).color(T.text_dim));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let ppp = ui.ctx().pixels_per_point();
-            let z = app.view.zoom * ppp;
-            let canvas = app.stage_cache.canvas;
-            // The presets arrow alone opens the menu, as in Animate: clicking the text never does.
-            // The arrow is an icon drawn over a blank button (the fonts may lack an arrow glyph).
-            let arrow = ui.menu_button("   ", |ui| {
-                if ui.selectable_label(false, tr!("Fit in window")).clicked() {
-                    ui.close();
-                    app.view.fit = true;
-                }
-                for pct in [25.0f32, 50.0, 100.0, 200.0, 400.0, 800.0] {
-                    if ui.selectable_label((z * 100.0 - pct).abs() < 0.5, text(Type::Data, format!("{pct:>4.0}%"))).clicked() {
-                        ui.close();
-                        app.zoom_about(canvas, canvas.center(), pct / (100.0 * ppp), ppp);
-                    }
-                }
-            });
-            crate::icons::paint(ui.painter(), Rect::from_center_size(arrow.response.rect.center(), vec2(12.0, 12.0)), Icon::ChevronDown, if arrow.response.hovered() { T.icon_hot } else { T.icon });
-            arrow.response.set_name(tr!("Zoom presets"));
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("zoom_arrow"), arrow.response.rect));
-            // Enter submits the displayed percentage; other focus loss applies only edits.
-            let was_editing = app.zoom_text.is_some();
-            let mut draft = app.zoom_text.take().unwrap_or_else(|| ZoomDraft { text: format!("{:>4.0}%", z * 100.0), edited: false });
-            let field = with_type(ui, Type::Data, |ui| {
-                ui.add(egui::TextEdit::singleline(&mut draft.text).desired_width(56.0).char_limit(7)).named(tr!("Zoom"))
-            });
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("zoom_field"), field.rect));
-            if !was_editing && field.gained_focus() && !field.changed() {
-                // Type digits over digits, not over the percent sign.
-                draft.text = format!("{:.0}", z * 100.0);
-            }
-            draft.edited |= field.changed();
-            let enter = (field.has_focus() || (was_editing && field.lost_focus())) && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if field.lost_focus() || enter {
-                let typed = draft.text.trim();
-                let typed = typed.strip_suffix('%').unwrap_or(typed).trim();
-                if (draft.edited || enter)
-                    && let Ok(pct) = typed.parse::<f32>()
-                    && pct.is_finite()
-                {
-                    app.zoom_about(canvas, canvas.center(), pct / (100.0 * ppp), ppp);
-                }
-                if enter {
-                    ui.memory_mut(|m| m.surrender_focus(field.id));
-                }
-            } else if field.has_focus() {
-                app.zoom_text = Some(draft);
-            }
-            // Beside the zoom, as in Animate (#251): a toggle, on = the pasteboard is hidden.
-            let clip = app.view.clip_to_stage;
-            if crate::timeline::icon_button(ui, tr!("Clip content outside the stage"), Some(clip), Icon::ClipStage).clicked() {
-                app.view.clip_to_stage = !clip;
-            }
-            if ui.selectable_label(app.onion.ghosts, tr!("Onion skin")).clicked() {
-                crate::onion::toggle_ghosts(app);
-            }
-            let st = app.s.doc.stage;
-            ui.label(text(Type::Data, format!("{} × {} px", st.width, st.height)).color(T.text_faint)); // i18n-exempt: stage size, numbers and a unit
-        });
     });
 }
 
@@ -1000,56 +940,93 @@ fn description_props(app: &mut App, ui: &mut egui::Ui, address: Value, mut value
         });
 }
 
-/// Frame Python is edited separately from Actions and Description, and never runs here.
+/// Keep the module draft independent of the current Properties selection.
+#[derive(Clone)]
+struct FramePythonDraft {
+    document: u64,
+    address: Value,
+    code: String,
+    original: String,
+    writable: bool,
+    focus: bool,
+}
+
+fn frame_python_draft_id() -> egui::Id { egui::Id::unique("frame_python_draft") }
+
 fn frame_python_props(app: &mut App, ui: &mut egui::Ui, address: Value, source: &str, writable: bool) {
-    let id = egui::Id::unique(("frame_python", app.s.object_document_id, address.to_string()));
-    let mut draft = ui.data(|d| d.get_temp::<Option<String>>(id).flatten());
+    let id = frame_python_draft_id();
+    let existing = ui.data(|d| d.get_temp::<FramePythonDraft>(id));
     row_prose(ui, "Python", |ui| {
         ui.label(if source.is_empty() { "None" } else { "Module" });
-        if ui.small_button(if writable { "Edit…" } else { "View…" }).clicked() { draft = Some(source.to_owned()); }
+        if ui.add_enabled(existing.is_none(), egui::Button::new(if writable { "Edit…" } else { "View…" })).clicked() {
+            ui.data_mut(|d| d.insert_temp(id, FramePythonDraft {
+                document: app.s.object_document_id, address, code: source.to_owned(),
+                original: source.to_owned(), writable, focus: true,
+            }));
+        }
     });
+}
+
+/// Draw once from the root window, even when the selected key or panel changes.
+pub(crate) fn frame_python_window(app: &mut App, ctx: &egui::Context) {
+    let id = frame_python_draft_id();
+    let Some(mut draft) = ctx.data(|d| d.get_temp::<FramePythonDraft>(id)) else { return; };
+    let same_document = draft.document == app.s.object_document_id;
+    let editor_id = id.with((draft.document, draft.address.to_string(), "editor"));
+    let mut open = true;
     let mut close = false;
     let mut save = false;
-    if let Some(code) = draft.as_mut() {
-        let (dismiss, _) = crate::windows::question(ui.ctx(),id.with("dialog"),"Frame Python module",[730.,560.],|ui| {
-            let area = ui.ctx().content_rect();
-            let native = ui.ctx().viewport_id() != egui::ViewportId::ROOT;
-            ui.set_width(if native { ui.available_width() } else { (area.width()-48.0).max(200.0) });
-            ui.heading("Frame Python module");
+    // A modeless embedded window shares the root viewport's text input and clipboard.
+    crate::windows::embedded(ctx, "Frame Python module").id(id.with("window"))
+        .open(&mut open).default_size([730.,560.]).resizable(true).collapsible(false)
+        .show(ctx, |ui| {
             ui.label("Defines functions for frame and Puppet calls. Save initializes the replacement module.");
-            let editor_id = id.with("editor");
-            let height = (if native { ui.available_height() } else { area.height()-100.0 } - 40.0).max(60.0);
+            if !same_document { ui.label("Switch back to the original document to save this module."); }
+            ui.horizontal(|ui| {
+                if ui.button("Cancel").clicked() { close = true; }
+                if ui.add_enabled(draft.writable && same_document, egui::Button::new("Save")).clicked() { save = true; }
+            });
+            let height = (ui.available_height()-8.0).max(60.0);
             let width = (ui.available_width()-14.0).max(1.0);
             egui::ScrollArea::vertical().id_salt(id.with("scroll")).max_height(height).auto_shrink([false,false]).show(ui, |ui| {
-                description_begin(ui, editor_id, writable);
-                let mut text = egui::TextEdit::multiline(code).id(editor_id).code_editor().desired_width(width).min_size(egui::vec2(width,height)).interactive(writable);
+                if std::mem::take(&mut draft.focus) { ui.memory_mut(|m| m.request_focus(editor_id)); }
+                description_begin(ui, editor_id, draft.writable);
+                let mut text = egui::TextEdit::multiline(&mut draft.code).id(editor_id).code_editor().desired_width(width).min_size(egui::vec2(width,height)).interactive(draft.writable);
                 #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
                 let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, wrap: f32| ui.fonts_mut(|f| f.layout_job(crate::python::frame_python_job(buf.as_str(), wrap)));
                 #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
                 { text = text.layouter(&mut layouter); }
                 let response = ui.add(text);
-                description_menu(ui, &response, writable);
-            });
-            ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() { close = true; }
-                if ui.add_enabled(writable, egui::Button::new("Save")).clicked() { save = true; }
+                description_menu(ui, &response, draft.writable);
             });
         });
-        close |= dismiss;
-        if save && writable && !dismiss {
+    if save && draft.writable && same_document && open && !close {
+        let current = app.run("frame.python.get", draft.address.clone());
+        if current.as_ref().and_then(|v| v["source"].as_str()) != Some(draft.original.as_str()) {
+            app.status_err("Frame Python: original module changed or no longer exists");
+        } else if draft.code.len() > 4 * 1024 * 1024 || draft.code.contains('\0') {
+            app.status_err("Frame Python: invalid source (4 MiB maximum, no NUL)");
+        } else {
             #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
-            if let Err(error) = crate::python::prepare_frame_edit(app, &address, code) {
+            if let Err(error) = crate::python::prepare_frame_edit(app, &draft.address, &draft.code) {
                 app.status_err(format!("Frame Python: {error}"));
-                ui.data_mut(|d| d.insert_temp(id, draft));
+                ctx.data_mut(|d| d.insert_temp(id, draft));
                 return;
             }
-            let mut params = address;
-            params["source"] = json!(code);
-            if app.run("frame.python.set", params).is_some() { app.status_ok("Frame Python module saved"); }
+            let mut params = draft.address.clone();
+            params["source"] = json!(draft.code);
+            if app.run("frame.python.set", params).is_some() {
+                draft.original = draft.code.clone();
+                app.status_ok("Frame Python module saved");
+            }
         }
     }
-    if close { draft = None; }
-    ui.data_mut(|d| d.insert_temp(id, draft));
+    if close || !open {
+        ctx.memory_mut(|m| m.surrender_focus(editor_id));
+        ctx.data_mut(|d| { d.remove::<FramePythonDraft>(id); });
+    } else {
+        ctx.data_mut(|d| d.insert_temp(id, draft));
+    }
 }
 
 #[cfg(test)]

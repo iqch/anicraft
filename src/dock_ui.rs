@@ -702,15 +702,8 @@ fn band_header(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, rect: Re
             acts.push(Act::Collapse(side, true));
         }
     }
-    // Side docks have no transport row. Keep the scene selector in the same header band,
-    // directly before the panel controls instead of spending a second content row on it.
+    // Preview toggles remain in the side dock header.
     if shown == Panel::Timeline {
-        let selector_w = (rect.width() - 145.0).clamp(76.0, 124.0);
-        let selector_rect = Rect::from_min_size(pos2(right - selector_w - 4.0, rect.top() + 3.0), vec2(selector_w, rect.height() - 6.0));
-        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(selector_rect).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt("side_timeline_scene"));
-        child.set_clip_rect(selector_rect.intersect(ui.clip_rect()));
-        crate::reference_scene_view::scene_dropdown_compact(app, &mut child, "timeline", selector_w - 6.0);
-        right -= selector_w + 4.0;
         let effects_rect = Rect::from_min_size(pos2(right - 65.0, rect.top() + 3.0), vec2(65.0, rect.height() - 6.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(effects_rect).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt("side_timeline_effects"));
         child.set_clip_rect(effects_rect.intersect(ui.clip_rect()));
@@ -841,23 +834,20 @@ fn row_header(app: &mut App, ui: &mut egui::Ui, side: Side, g: &Group, group: Re
             });
         });
         if shown == Some(Panel::Timeline) {
+            crate::timeline::navigation_row(app, ui);
             ui.horizontal(|ui| {
-                const SCENE_W: f32 = 142.0;
                 const PREVIEW_W: f32 = 61.0;
                 ui.add_space(4.0);
-                // Scene selection and preview toggles stay pinned to the right of the transport.
+                // Preview toggles stay pinned to the right of the transport.
                 // The transport alone scrolls horizontally when the dock is narrow.
-                let w = (ui.available_width() - SCENE_W - PREVIEW_W - 14.0).max(40.0);
+                let w = (ui.available_width() - PREVIEW_W - 14.0).max(40.0);
                 ui.allocate_ui_with_layout(egui::vec2(w, 25.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     crate::timeline::header_tools(app, ui, w);
                 });
                 ui.allocate_ui_with_layout(egui::vec2(PREVIEW_W, 25.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     crate::timeline::preview_effect_buttons(app, ui);
                 });
-                ui.add_space(2.0);
-                ui.allocate_ui_with_layout(egui::vec2(SCENE_W, 25.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    crate::reference_scene_view::scene_dropdown_compact(app, ui, "timeline", SCENE_W - 4.0);
-                });
+
             });
         }
     });

@@ -182,12 +182,12 @@ fn controls_inline_impl(app:&mut App,ui:&mut egui::Ui,label:&str,rows:&[Row],col
                 }
             });
             let mut reset=false;
-            if let [row]=rows && matches!(row.control.field,Field::Custom{kind:3|4,..}|Field::JointShowInClip) {
-                if matches!(row.control.field,Field::Custom{kind:4,..}|Field::JointShowInClip) { let mut v=row.shown()!=0.0; let r=ui.scope(|ui|{value_background(ui,rows);ui.checkbox(&mut v,"")}).inner;reset=r.double_clicked();if r.changed()&&!reset{queue_values(ui,id,vec![Some(if v{1.0}else{0.0})]);} }
+            if let [row]=rows && matches!(row.control.field,Field::NativeClosed(_)|Field::NativeFillEnabled(_)|Field::NativeStrokeEnabled(_)|Field::Custom{kind:3|4,..}|Field::JointShowInClip) {
+                if matches!(row.control.field,Field::NativeClosed(_)|Field::NativeFillEnabled(_)|Field::NativeStrokeEnabled(_)|Field::Custom{kind:4,..}|Field::JointShowInClip) { let mut v=row.shown()!=0.0; let r=ui.scope(|ui|{value_background(ui,rows);ui.checkbox(&mut v,"")}).inner;reset=r.double_clicked();if r.changed()&&!reset{queue_values(ui,id,vec![Some(if v{1.0}else{0.0})]);} }
                 else { let current=row.shown(); let title=row.choices.iter().find(|(n,_)|*n as f32==current).map(|(_,s)|s.as_str()).unwrap_or("Missing value"); let response=ui.scope(|ui|{value_background(ui,rows);egui::ComboBox::from_id_salt("enum_choice").selected_text(title).show_ui(ui,|ui|{for (n,s) in &row.choices {if ui.selectable_label(*n as f32==current,s).clicked(){queue_values(ui,id,vec![Some(*n as f32)]);ui.close();}}}).response}).inner;reset=response.double_clicked(); }
-            }else if let [row]=rows && matches!(row.control.field,Field::JointConstraint|Field::JointEffector){
+            }else if let [row]=rows && matches!(row.control.field,Field::NativeJoin(_)|Field::NativeCap(_)|Field::JointConstraint|Field::JointEffector){
                 let mut options=Vec::new();
-                if row.control.field==Field::JointConstraint{
+                if matches!(row.control.field,Field::NativeJoin(_)){options.extend([(0.0,"Miter".into()),(1.0,"Round".into()),(2.0,"Bevel".into())]);}else if matches!(row.control.field,Field::NativeCap(_)){options.extend([(0.0,"Butt".into()),(1.0,"Round".into()),(2.0,"Square".into())]);}else if row.control.field==Field::JointConstraint{
                     options.extend([(0.0,"Free".to_string()),(1.0,"Pinned".into()),(2.0,"Sticky".into())]);
                 }else{
                     if effector && row.default<0.0 {options.push((-1.0,"Internal".to_string()));}

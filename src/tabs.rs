@@ -362,7 +362,6 @@ fn settle(app: &mut App) {
     app.snap_ring = None;
     app.hint_menu = None;
     app.path_pick = None;
-    app.zoom_text = None;
     app.cursor_stage = None;
     app.pencil.clear();
     app.brush_samples.clear();

@@ -2,7 +2,7 @@
 //! Reference documents are loaded into an isolated read-only preview session: commands and
 //! changes in the host Session are never directed at a reference during inspection.
 
-use crate::a11y::{self, Named};
+use crate::a11y;
 use crate::app::App;
 use crate::dock::Panel;
 use crate::icons::Icon;
@@ -227,78 +227,6 @@ pub fn extension_origin_label(app: &App) -> Option<String> {
     }
 }
 
-pub fn scene_dropdown_compact(app: &mut App, ui: &mut egui::Ui, salt: &str, width: f32) {
-    scene_dropdown_impl(app, ui, salt, Some(width));
-}
-
-fn scene_dropdown_impl(app: &mut App, ui: &mut egui::Ui, salt: &str, width: Option<f32>) {
-    let shown = app.reference_scene.as_ref().map_or_else(
-        || app.s.doc.scenes.get(app.s.scene).map_or_else(|| tr!("Scene").to_owned(), |s| s.name.clone()),
-        |view| format!("{}:{}", view.namespace, view.scene),
-    );
-    let shown = extension_origin_label(app).map_or(shown.clone(), |origin| format!("↳ {origin}  ·  {shown}"));
-    let caption = if let Some(width) = width {
-        let max_chars = ((width - 30.0) / 7.5).floor().max(3.0) as usize;
-        if shown.chars().count() > max_chars {
-            format!("{}…", shown.chars().take(max_chars.saturating_sub(1)).collect::<String>())
-        } else { shown.clone() }
-    } else { shown.clone() };
-    let mut selector = egui::ComboBox::from_id_salt(("anicraft_scene_select", salt))
-        .selected_text(text(Type::Body, caption).strong()).height(460.0);
-    if let Some(width) = width { selector = selector.width(width); }
-    selector.show_ui(ui, |ui| {
-        ui.set_min_width(245.0);
-        let local = app.s.doc.scenes.iter().enumerate().map(|(i, s)| {
-            let origin = s.extension.as_ref().map(|ext| match &ext.source {
-                anicraft_engine::doc::SceneSource::Local { scene } => format!("local:{}", app.s.doc.scenes.get(*scene).map_or("?", |base| base.name.as_str())),
-                anicraft_engine::doc::SceneSource::Referenced { namespace, scene } => format!("{namespace}:{scene}"),
-            });
-            (i, s.name.clone(), s.frame_count(), origin)
-        }).collect::<Vec<_>>();
-        for (index, name, frames, origin) in local {
-            let selected = app.reference_scene.is_none() && app.s.scene == index;
-            ui.horizontal(|ui| {
-                let label = origin.as_ref().map_or_else(|| format!("{name}  ·  {frames} f"), |source| format!("{name}  ←  {source}  ·  {frames} f"));
-                if ui.selectable_label(selected, label).clicked() {
-                    select_local(app, index); ui.close();
-                }
-                if ui.button("+ Extend").on_hover_text(tr!("Create an editable scene extension linked to this scene")).clicked() {
-                    if create_extended(app, serde_json::json!({"kind":"local","scene":index})) { ui.close(); }
-                }
-            });
-        }
-        let external = app.s.doc.references.scenes.iter().map(|source| (source.namespace.clone(), source.scenes.clone())).collect::<Vec<_>>();
-        for (namespace, scenes) in external {
-            ui.separator();
-            ui.label(egui::RichText::new(format!("🎬 {namespace}:")).italics().weak()); // i18n-exempt: namespace and icon, not prose
-            for name in scenes {
-                let active = app.reference_scene.as_ref().is_some_and(|view| view.namespace == namespace && view.scene == name);
-                let disabled = app.s.doc.references.scene_source(&namespace).is_none_or(|r| !r.enabled);
-                ui.horizontal(|ui| {
-                    let caption = if disabled { tr!("{namespace}:{name} (disabled)", namespace = namespace, name = name) } else { format!("{namespace}:{name}") };
-                    if ui.selectable_label(active, caption).clicked() {
-                        select_external(app, &namespace, &name);
-                        ui.close();
-                    }
-                    if ui.add_enabled(!disabled, egui::Button::new(tr!("+ MovieClip"))).on_hover_text(tr!("Insert this linked scene on the local Timeline at the current frame")).clicked() {
-                        place_scene_movieclip(app, &namespace, &name);
-                        ui.close();
-                    }
-                    if ui.add_enabled(!disabled, egui::Button::new("+ Extend")).on_hover_text(tr!("Create an editable scene extension linked to this external scene")).clicked() {
-                        if create_extended(app, serde_json::json!({"kind":"referenced","namespace":namespace,"scene":name})) { ui.close(); }
-                    }
-                });
-            }
-        }
-        if app.reference_scene.is_none() {
-            ui.separator();
-            for id in ["scene.new", "scene.duplicate", "scene.copy_to_movieclip", "scene.rename", "scene.delete", "scene.move_up", "scene.move_down"] {
-                crate::menus::cmd_item(app, ui, id);
-            }
-        }
-    }).response.on_hover_text(shown).set_name(tr!("Scene"));
-}
-
 /// Place a referenced scene as a linked MovieClip on the local scene's active layer.
 /// Switching back to the local view never edits the external scene file.
 pub fn place_scene_movieclip(app: &mut App, namespace: &str, scene: &str) {
@@ -471,33 +399,6 @@ pub fn show_stage(app: &mut App, ui: &mut egui::Ui) {
     let notice = Rect::from_min_size(canvas.left_top() + vec2(8.0, 8.0), vec2(260.0, 23.0));
     painter.rect_filled(notice, T.rc(), T.panel_alt);
     painter.text(notice.center(), egui::Align2::CENTER_CENTER, tr!("Source read only · overrides editable"), crate::theme::font(Type::Caption), T.text_dim);
-}
-
-/// Reference Stage's edit bar: the familiar zoom chooser applies to the reference camera,
-/// not to the host document's viewport. No local symbol or editing controls are shown.
-pub fn stage_toolbar(app: &mut App, ui: &mut egui::Ui) {
-    let Some(view) = app.reference_scene.as_mut() else { return; };
-    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-        let zoom = view.zoom;
-        egui::ComboBox::from_id_salt("reference_stage_zoom")
-            .width(84.0)
-            .selected_text(text(Type::Data, format!("{:>4.0}%", zoom * 100.0)))
-            .show_ui(ui, |ui| {
-                if ui.selectable_label(false, tr!("Fit in window")).clicked() { view.fit = true; }
-                for percent in [25.0f32, 50.0, 100.0, 200.0, 400.0, 800.0] {
-                    if ui.selectable_label((zoom * 100.0 - percent).abs() < 0.5, text(Type::Data, format!("{percent:>4.0}%"))).clicked() {
-                        let next = percent / 100.0;
-                        view.pan *= next / view.zoom.max(0.001);
-                        view.zoom = next;
-                        view.fit = false;
-                        view.fitted = None;
-                    }
-                }
-            }).response.set_name(tr!("Zoom"));
-        let stage = &view.document.stage;
-        ui.label(text(Type::Data, format!("{} × {} px", stage.width, stage.height)).color(T.text_faint)); // i18n-exempt: numeric dimensions and unit
-        ui.label(text(Type::Caption, tr!("Read only")).color(T.text_dim));
-    });
 }
 
 /// Read-only transport in the *normal* Timeline dock header. Editing buttons are absent.

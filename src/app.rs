@@ -247,12 +247,6 @@ pub struct HomeFit {
 
 const HOME_HOLD_SECONDS: f64 = 0.35;
 
-/// The percentage being typed, with edits tracked across frames until it is submitted.
-pub struct ZoomDraft {
-    pub text: String,
-    pub edited: bool,
-}
-
 /// In-progress pointer gesture on the stage.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Drag {
@@ -696,9 +690,6 @@ pub struct App {
     /// Free Transform's own state (ADR 0111; view state): the transformation point held for a
     /// selection that can't keep one, and the box a drag began with.
     pub xf: crate::xform::State,
-    /// The zoom edit-bar field's draft while it has the keyboard (view state, not undoable):
-    /// `None` shows the current zoom, `Some` is what is being typed.
-    pub zoom_text: Option<ZoomDraft>,
     /// The bone picked on the stage (ADR 0043; view state).
     pub bone_sel: Option<anicraft_engine::doc::BoneId>,
     /// Ctrl-click multi-selection of bones on one armature layer.
@@ -1121,7 +1112,6 @@ impl App {
             open_fill_swatch: false,
             scale_lock: false,
             xf: crate::xform::State::default(),
-            zoom_text: None,
             bone_sel: None,
             bone_multi: Vec::new(),
             angle_link_sel: None,
@@ -4762,6 +4752,9 @@ impl App {
         if crate::python::console_has_keyboard(ctx) {
             return;
         }
+        if ctx.pointer_hover_pos().is_some_and(|pos| crate::a11y::region_at(ctx, pos) == Some(crate::a11y::Region::Timeline)) {
+            crate::timeline::navigation_keys(self, ctx);
+        }
         // Alt+letter opens a menu (ADR 0064), before the tool letters: egui would match those
         // with Alt held too.
         let alt_bound = |k: Key| self.shortcuts.iter().any(|(m, key, _)| *key == k && m.alt && !m.ctrl && !m.command && !m.shift);
@@ -5530,7 +5523,6 @@ impl App {
         egui::Panel::top("document_tabs").exact_size(crate::tabs::BAR_HEIGHT).frame(egui::Frame::NONE.fill(T.chrome)).show(ui, |ui| crate::tabs::bar(self, ui));
         // A tab opened here may last have been shown on a display with a different scale.
         self.view.sync_display_scale(ui.ctx().pixels_per_point());
-        egui::Panel::top("edit_bar").exact_size(theme::TARGET + 8.0).frame(bar(T.panel)).show(ui, |ui| panels::edit_bar(self, ui));
         egui::Panel::bottom("status_bar").exact_size(28.0).frame(bar(T.chrome)).show(ui, |ui| panels::status_bar(self, ui));
         #[cfg(all(feature = "python", not(target_arch = "wasm32")))]
         crate::python::trace("workspace.before_dock");
@@ -5557,6 +5549,7 @@ impl App {
         crate::fx_panel::show(self, &ctx);
         crate::fx_panel::show_diagnostics(self, &ctx);
         crate::movie_explorer::editor_windows(self, &ctx);
+        crate::panels::frame_python_window(self, &ctx);
         crate::references_editor::show(self, &ctx);
         self.about_window(&ctx);
         dialogs::show_all(self, &ctx);

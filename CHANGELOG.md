@@ -1,3 +1,15 @@
+## AC-R372 — Documentation only: consolidate R361–R371 Motion Editor, IK, render diagnostics and section headers; update README and upstream proposal. No runtime changes or new acceptance runs.
+
+## AC-R371 — Prevent display-time numeric clamping from creating Motion Editor keys during scrubbing.
+
+## AC-R367–R370 — Unify property and Puppet curves, selection and easing; shared section headers with neutral #999999 outlines; egui 0.37 compilation fixes.
+
+## AC-R365–R366 — Puppet motion tracks in Motion Editor and channel visibility filter (separate modes superseded by R367).
+
+## AC-R363–R364 — Release cache borrows before nested evaluation, log first RefCell panic backtrace, rename Render Diagnostics and fix clipboard actions.
+
+## AC-R361–R362 — Root-to-leaf positional IK, solver-local chain locks and spring-aware driven angles.
+
 ## AC-R360 — Fix moved preset channel address in duplicate detection.
 
 ## AC-R359 — Load Puppet presets from a phase-specific dropdown using published channel addresses and normal channel editing.

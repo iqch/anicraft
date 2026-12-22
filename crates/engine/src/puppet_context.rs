@@ -30,7 +30,7 @@ pub fn puppet_context(s: &crate::Session) -> Result<Value, String> {
             }
             _=>Vec::new(),
         };
-        Some(json!({"control":c,"choices":choices,"address":puppet::channel_address(&s.doc,sym,frame,*c),"legacy_address":puppet::legacy_channel_address(sym,*c),"name":name,"property":puppet::declared_channel(phase,*c).map_or_else(||c.field.label(),|d|d.label),"channel_type":match c.field{puppet::Field::Custom{kind:3,..}=>"enum",puppet::Field::Custom{kind:4,..}|puppet::Field::JointShowInClip=>"bool",puppet::Field::Custom{kind:1,..}=>"int",puppet::Field::Custom{kind:2,..}=>"color_component",puppet::Field::Custom{..}=>"float",_=>"number"},"default":default,"value":value,"animated":animated}))
+        Some(json!({"control":c,"choices":choices,"address":puppet::channel_address(&s.doc,sym,frame,*c),"legacy_address":puppet::legacy_channel_address(sym,*c),"name":name,"property":puppet::declared_channel(phase,*c).map_or_else(||c.field.label(),|d|d.label),"channel_type":match c.field{puppet::Field::Custom{kind:3,..}=>"enum",puppet::Field::NativeClosed(_)|puppet::Field::NativeFillEnabled(_)|puppet::Field::NativeStrokeEnabled(_)|puppet::Field::Custom{kind:4,..}|puppet::Field::JointShowInClip=>"bool",puppet::Field::Custom{kind:1,..}=>"int",puppet::Field::Custom{kind:2,..}=>"color_component",puppet::Field::Custom{..}=>"float",_=>"number"},"default":default,"value":value,"animated":animated}))
     }).collect();
     let mut clips=Vec::new();
     for l in &sym.timeline.layers {

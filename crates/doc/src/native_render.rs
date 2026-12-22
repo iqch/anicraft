@@ -259,6 +259,7 @@ enum NativePrepared {
     // A closed pasted path contributes an additional contour to the root's fill.
     // EvenOdd subtracts its enclosed region independently of contour winding.
     Curve(PreparedCurve, bool),
+    CutoutCurve(Arc<PreparedCurve>, bool, Vec<(Arc<PreparedCurve>, bool)>),
     Region(PreparedRegion, Paint, Option<Arc<Pixels>>, f32),
     RasterOnPath(PreparedRaster),
 }
@@ -266,6 +267,7 @@ impl NativePrepared {
     fn bounds(&self) -> Option<craft_nurbs::geom::Rect> {
         match self {
             Self::Curve(curve, _) => prepared_bounds(curve),
+            Self::CutoutCurve(curve, _, _) => prepared_bounds(curve),
             Self::Region(region, _, _, _) => Some(region.outline.bounding_box()),
             Self::RasterOnPath(raster) => Some(raster.bounds),
         }
@@ -274,6 +276,8 @@ impl NativePrepared {
         match self {
             Self::Curve(curve, false) => curve.rasterize(request),
             Self::Curve(curve, true) => rasterize_holes(curve, request),
+            Self::CutoutCurve(curve, false, masks) if masks.is_empty() => curve.rasterize(request),
+            Self::CutoutCurve(curve, even_odd, masks) => rasterize_cutout(curve, *even_odd, masks, request),
             Self::Region(region, paint, None, opacity) => {
                 let mut raster=region.rasterize(request,paint)?;
                 if *opacity < 1.0 { for v in &mut raster.pixels { *v=(f32::from(*v)* *opacity).round() as u8; } }
@@ -319,9 +323,22 @@ impl NativePrepared {
 /// the same direction. Keep its existing stroke (including colored strokes),
 /// original paint, visibility and opacity unchanged.
 fn rasterize_holes(curve: &PreparedCurve, request: Request) -> Result<raster::Raster, String> {
+    rasterize_cutout(curve, true, &[], request)
+}
+
+fn rasterize_cutout(curve: &PreparedCurve, even_odd: bool, masks: &[(Arc<PreparedCurve>, bool)], request: Request) -> Result<raster::Raster, String> {
     if !curve.visible { return raster::transparent(request); }
-    let mut target = raster::rasterize_fill_parallel(&curve.outline, request, true,
+    let mut target = raster::rasterize_fill_parallel(&curve.outline, request, even_odd,
         raster::paint_sampler(&curve.fill, curve.outline.bounding_box())?)?;
+    // Subtract geometric coverage, independent of cutter paint and opacity.
+    for (mask, holes) in masks {
+        let coverage = raster::rasterize_fill_parallel(&mask.outline, request, *holes,
+            raster::paint_sampler(&Paint::solid(Color::WHITE), mask.outline.bounding_box())?)?;
+        for (pixel, cutter) in target.pixels.chunks_exact_mut(4).zip(coverage.pixels.chunks_exact(4)) {
+            let keep = 255 - u16::from(cutter[3]);
+            for value in pixel { *value = ((u16::from(*value) * keep + 127) / 255) as u8; }
+        }
+    }
     if let Some(stroke) = &curve.stroke {
         let layer = match stroke {
             PreparedStroke::Plain { outline, paint } => raster::rasterize_fill_parallel(outline, request, false,
@@ -623,11 +640,11 @@ fn prepare_file(file: &CurveFile, representation: &NativeRepresentation, bitmap:
         NativeRepresentation::ColoredNurbs => {
             let mut cache = BTreeMap::new();
             let mut visiting = BTreeSet::new();
-            let mut prepared = Vec::with_capacity(file.debris.len() + 1);
+            let mut curves = Vec::with_capacity(file.debris.len() + 1);
             let root = file.curve(file.root).ok_or("missing native root curve")?;
-            prepared.push(NativePrepared::Curve(PreparedCurve::new_with_sampling(root, NATIVE_BEZIER_TOLERANCE, NativeAffine::IDENTITY, sampling.options())
+            curves.push((file.root, root.path.is_periodic(), Arc::new(PreparedCurve::new_with_sampling(root, NATIVE_BEZIER_TOLERANCE, NativeAffine::IDENTITY, sampling.options())
                 .map_err(|error| format!("root curve {} preparation (cv={}, knots={}, periodic={}, corners={}): {error}",
-                    file.root.0, root.path.controls().len(), root.path.knots().len(), root.path.is_periodic(), root.path.corners().len()))?,
+                    file.root.0, root.path.controls().len(), root.path.knots().len(), root.path.is_periodic(), root.path.corners().len()))?),
                 root.path.has_closed_pastes()));
             for binding in &file.debris {
                 if binding.display == DebrisDisplay::Mute { continue; }
@@ -635,14 +652,33 @@ fn prepare_file(file: &CurveFile, representation: &NativeRepresentation, bitmap:
                     .and_then(|source| {
                         let source = debris_appearance(object, binding, source)?;
                         let even_odd = source.path.has_closed_pastes();
+                        let closed = source.path.is_periodic();
                         PreparedCurve::new_with_sampling(&source, NATIVE_BEZIER_TOLERANCE, NativeAffine::IDENTITY, sampling.options())
-                            .map(|curve| (curve, even_odd)).map_err(|error| error.to_string())
+                            .map(|curve| (curve, even_odd, closed)).map_err(|error| error.to_string())
                     });
                 match derived {
-                    Ok((curve, even_odd)) => prepared.push(NativePrepared::Curve(curve, even_odd)),
+                    Ok((curve, even_odd, closed)) => curves.push((binding.id, closed, Arc::new(curve), even_odd)),
                     Err(error) => report_native_issue(object, &format!("Debris {} base {}", binding.id.0, binding.base.0), &error),
                 }
             }
+            let mut cutters: BTreeMap<NodeId, Vec<(Arc<PreparedCurve>, bool)>> = BTreeMap::new();
+            for binding in file.debris.iter().filter(|b| b.cutout && b.display == DebrisDisplay::Normal) {
+                let Some(base) = curves.iter().find(|c| c.0 == binding.base && c.1) else { continue; };
+                let Some(debris) = curves.iter().find(|c| c.0 == binding.id && c.1) else { continue; };
+                if !base.2.visible || !debris.2.visible { continue; }
+                cutters.entry(base.0).or_default().push((Arc::clone(&debris.2), debris.3));
+                cutters.entry(debris.0).or_default().push((Arc::clone(&base.2), base.3));
+            }
+            let prepared = curves.into_iter().map(|(id, _, curve, holes)| {
+                if let Some(masks) = cutters.remove(&id) {
+                    NativePrepared::CutoutCurve(curve, holes, masks)
+                } else {
+                    match Arc::try_unwrap(curve) {
+                        Ok(curve) => NativePrepared::Curve(curve, holes),
+                        Err(curve) => NativePrepared::CutoutCurve(curve, holes, Vec::new()),
+                    }
+                }
+            }).collect();
             Ok(prepared)
         }
     }
@@ -984,7 +1020,7 @@ mod tests {
         let source = make_curve(&[(35.0, 15.0), (40.0, 30.0), (50.0, 15.0)]);
         let mut file = CurveFile::new(base.clone());
         file.curves.push(CurveRecord { id: NodeId(2), name: "source".into(), curve: source });
-        file.debris.push(DebrisBinding { id: NodeId(3), name: "attachment".into(), base: NodeId(1),
+        file.debris.push(DebrisBinding { cutout: false, id: NodeId(3), name: "attachment".into(), base: NodeId(1),
             phases: vec![DebrisPhase { key: 0.0, source: NodeId(2), reference: base.path,
                 bind_scale: 1.0, bind_offset: 0.0, bind_map: [0.0, 1.0], anchors: Vec::new(), signature: 0 }],
             blend: 0.0, scale: 1.0, offset: 0.0, map: [0.0, 1.0], display: DebrisDisplay::Normal });
@@ -1013,7 +1049,7 @@ mod tests {
         }
         let mut file = CurveFile::new(root.clone());
         file.curves.push(CurveRecord { id: NodeId(2), name: "hidden authored source".into(), curve: source });
-        file.debris.push(DebrisBinding { id: NodeId(3), name: "derived".into(), base: NodeId(1),
+        file.debris.push(DebrisBinding { cutout: false, id: NodeId(3), name: "derived".into(), base: NodeId(1),
             phases: vec![DebrisPhase { key: 0.0, source: NodeId(2), reference: root.path,
                 bind_scale: 1.0, bind_offset: 0.0, bind_map: [0.0, 1.0], anchors: Vec::new(), signature: 0 }],
             blend: 0.0, scale: 1.0, offset: 0.0, map: [0.0, 1.0], display });

@@ -7,12 +7,15 @@
 
 These notes document the additions developed alongside the VectorCraft integration. Keep them separate from upstream documentation so that routine upstream merges do not overwrite the explanations or blur upstream and fork features. Some API pages record contracts introduced in the R76 candidate; later R116 direct MCP, R186 scene extension and R201–R210 Stage/Reference Editor changes are not certified by those earlier tests. Dated notes remain historical, not current build instructions; implementation status is not equivalent to verification. See [verification status and review checklist](verification.md) for the evidence and open tasks.
 
-**Current review:** [AC-R276 handoff](developer-handoff-r276.md) covers AC-R275 runtime source and supersedes earlier inventory pointers without replacing historical verification.
+**Latest source additions (R361–R371):** [unified Motion Editor](motion-editor.md), [ordered IK and springs](layer-rig-joint-effectors.md#r361r362--ordered-positional-ik-and-angular-springs), and [render diagnostics / section headers](gui-and-workflow.md). R372 updates documentation only.
+
+**Historical review:** [AC-R276 handoff](developer-handoff-r276.md) covers AC-R275 runtime source and supersedes earlier inventory pointers without replacing historical verification.
 
 | Document | Subject | Principal implementation |
 |---|---|---|
 | [layer-boundaries-and-scene-duration.md](layer-boundaries-and-scene-duration.md) | Before/after layer time range, no authored content, independent scene duration | `crates/doc/src/lib.rs`, `crates/engine/src/cmds_layer.rs`, `crates/engine/src/cmds_scene.rs`, `src/layer_props.rs` |
 | [scene-and-layer-descriptions.md](scene-and-layer-descriptions.md) | Notes, Movie Explorer editors, JSON export/merge, commands | `crates/doc/src/lib.rs`, `src/movie_explorer.rs` |
+| [motion-editor.md](motion-editor.md) | Unified property/Puppet curves, channel filtering, read-only scrubbing | `src/motion_editor.rs`, `src/ease_editor.rs`, engine motion commands |
 | [puppet-json-layout.md](puppet-json-layout.md) | R228 phase-local declarative widget tabs | `src/puppet_layout.rs`, `src/puppet_ui.rs`, `src/text_clipboard.rs` |
 | [frame-and-symbol-descriptions.md](frame-and-symbol-descriptions.md) | R227 text/JSON metadata on symbol definitions and keys, including Puppet phases | `crates/doc/src/lib.rs`, `crates/engine/src/descriptions.rs`, `src/panels.rs` |
 | [vectorcraft-exchange.md](vectorcraft-exchange.md) | One-way VC → AniCraft SVG/raster and symbol exchange; update/copy/raw behavior | bridge implementation, document user metadata, symbol library |

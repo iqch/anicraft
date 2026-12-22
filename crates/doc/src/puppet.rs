@@ -81,6 +81,7 @@ pub enum Field {
     RigAngle, JointX, JointY, JointRotation, JointColor(u8), JointShowInClip, JointConstraint, JointEffector, EffectorStrength, PushAlong, PushNormal, PushScale,
     Motion(Property), StrokeWidth, FillComponent(u8), StrokeComponent(u8),
     NativeStrokeWidth(u64), NativeCurveOpacity(u64), NativeMiter(u64),
+    NativeFillColor(u64,u8), NativeStrokeColor(u64,u8), NativeClosed(u64), NativeFillEnabled(u64), NativeStrokeEnabled(u64), NativeJoin(u64), NativeCap(u64),
     Attachment { target: N, param: AttachmentParam },
     NativeControl { curve: u64, index: u32, component: u8 },
 }
@@ -120,6 +121,13 @@ impl Field {
                 };
                 format!("{name}{point} · {label}")
             }
+            Self::NativeFillColor(c,i) => format!("Curve {c} · Fill {}",component_name(i)),
+            Self::NativeStrokeColor(c,i) => format!("Curve {c} · Stroke {}",component_name(i)),
+            Self::NativeClosed(c) => format!("Curve {c} · Closed"),
+            Self::NativeFillEnabled(c) => format!("Curve {c} · Fill enabled"),
+            Self::NativeStrokeEnabled(c) => format!("Curve {c} · Stroke enabled"),
+            Self::NativeJoin(c) => format!("Curve {c} · Corner join"),
+            Self::NativeCap(c) => format!("Curve {c} · End caps"),
             Self::NativeMiter(c) => format!("Curve {c} · Miter limit"),
             Self::NativeControl {curve,index,component} => format!("Curve {curve} · CV {} · {}",index+1,["X","Y","Weight","R","G","B","A"].get(component as usize).copied().unwrap_or("?")),
         }
@@ -146,6 +154,8 @@ impl Field {
             Self::Attachment{param:AttachmentParam::Color(_),..} => 0.0..=1.0,
             Self::Attachment{param:AttachmentParam::Weight,..} => 0.0001..=100_000.0,
             Self::Attachment{..} => -1_000_000.0..=1_000_000.0,
+            Self::NativeFillColor(..) | Self::NativeStrokeColor(..) | Self::NativeClosed(_) | Self::NativeFillEnabled(_) | Self::NativeStrokeEnabled(_) => 0.0..=1.0,
+            Self::NativeJoin(_) | Self::NativeCap(_) => 0.0..=2.0,
             Self::NativeMiter(_) => 1.0..=1000.0,
             Self::NativeControl {component:0|1,..} => -1_000_000.0..=1_000_000.0,
             Self::NativeControl {component:2,..} => 0.0001..=100_000.0,
@@ -153,7 +163,7 @@ impl Field {
         }
     }
     pub fn holds_value(self) -> bool {
-        matches!(self, Self::ClipFrame | Self::JointShowInClip | Self::JointConstraint | Self::JointEffector | Self::Custom {kind:1|3|4,..})
+        matches!(self, Self::NativeClosed(_) | Self::NativeFillEnabled(_) | Self::NativeStrokeEnabled(_) | Self::NativeJoin(_) | Self::NativeCap(_) | Self::ClipFrame | Self::JointShowInClip | Self::JointConstraint | Self::JointEffector | Self::Custom {kind:1|3|4,..})
             || matches!(self, Self::Motion(p) if p.is_stepped())
     }
     pub fn accepts(self, v: f32) -> bool {
@@ -162,9 +172,10 @@ impl Field {
             Self::Custom{kind:0,component:0,..} => true,
             Self::Custom{kind:2,component,..} => component<4,
             Self::Custom{..} => false,
-            Self::ClipFrame | Self::JointShowInClip | Self::JointConstraint | Self::JointEffector => v.fract()==0.0,
+            Self::NativeClosed(_) | Self::NativeFillEnabled(_) | Self::NativeStrokeEnabled(_) | Self::NativeJoin(_) | Self::NativeCap(_) | Self::ClipFrame | Self::JointShowInClip | Self::JointConstraint | Self::JointEffector => v.fract()==0.0,
             Self::JointColor(i) | Self::FillComponent(i) | Self::StrokeComponent(i) => i < 4,
             Self::Attachment{target,param} => param.channel(target).is_some() || (param == AttachmentParam::Position && matches!(target,N::Debris(_)|N::Paste{..})),
+            Self::NativeFillColor(_,i) | Self::NativeStrokeColor(_,i) => i < 3,
             Self::NativeControl {component,..} => component < 7,
             Self::Motion(p) if p.is_stepped() => v.fract() == 0.0,
             Self::Motion(Property::ScaleX | Property::ScaleY) => v.abs() >= 0.1,
@@ -298,6 +309,17 @@ fn native_value(obj: &NativeNurbsObject, file: &craft_nurbs::CurveFile, field: F
         Field::Motion(Property::ScaleX) => d.sx * 100.0, Field::Motion(Property::ScaleY) => d.sy * 100.0,
         Field::Motion(Property::Rotation) => d.rotation.to_degrees(), Field::Motion(Property::Skew) => d.skew.atan().to_degrees(),
         Field::Motion(Property::Alpha) => obj.opacity * 100.0,
+        Field::NativeFillColor(id,i) | Field::NativeStrokeColor(id,i) => {
+            let a=&file.curves.iter().find(|c|c.id.0==id)?.curve.appearance;
+            let paint=if matches!(field,Field::NativeFillColor(..)){&a.fill}else{&a.stroke.paint};
+            let craft_nurbs::color::Paint::Solid{color,..}=paint else{return None};
+            *color.to_rgb().get(i as usize)?
+        },
+        Field::NativeClosed(id) => if file.curves.iter().find(|c|c.id.0==id)?.curve.path.is_periodic(){1.0}else{0.0},
+        Field::NativeFillEnabled(id) => if file.curves.iter().find(|c|c.id.0==id)?.curve.appearance.fill.is_none(){0.0}else{1.0},
+        Field::NativeStrokeEnabled(id) => if file.curves.iter().find(|c|c.id.0==id)?.curve.appearance.stroke.paint.is_none(){0.0}else{1.0},
+        Field::NativeJoin(id) => match file.curves.iter().find(|c|c.id.0==id)?.curve.appearance.stroke.join {craft_nurbs::LineJoin::Miter=>0.0,craft_nurbs::LineJoin::Round=>1.0,craft_nurbs::LineJoin::Bevel=>2.0},
+        Field::NativeCap(id) => match file.curves.iter().find(|c|c.id.0==id)?.curve.appearance.stroke.cap {craft_nurbs::LineCap::Butt=>0.0,craft_nurbs::LineCap::Round=>1.0,craft_nurbs::LineCap::Square=>2.0},
         Field::NativeStrokeWidth(id) => file.curves.iter().find(|c| c.id.0 == id)?.curve.appearance.stroke.width as f32,
         Field::NativeCurveOpacity(id) => file.curves.iter().find(|c| c.id.0 == id)?.curve.opacity,
         Field::NativeMiter(id) => file.curves.iter().find(|c| c.id.0 == id)?.curve.appearance.stroke.miter_limit as f32,
@@ -363,7 +385,7 @@ fn channel_address_impl(doc:&Document,sym:&Symbol,frame:u32,control:Control,addr
             let Some(obj) = doc.native_object(id) else { return legacy; };
             let Ok(file) = obj.typed_curve_file_at(frame + 1) else { return legacy; };
             let curve_id = match control.field {
-                Field::NativeStrokeWidth(c) | Field::NativeCurveOpacity(c) | Field::NativeMiter(c) | Field::NativeControl { curve: c, .. } => c,
+                Field::NativeFillColor(c,_) | Field::NativeStrokeColor(c,_) | Field::NativeClosed(c) | Field::NativeFillEnabled(c) | Field::NativeStrokeEnabled(c) | Field::NativeJoin(c) | Field::NativeCap(c) | Field::NativeStrokeWidth(c) | Field::NativeCurveOpacity(c) | Field::NativeMiter(c) | Field::NativeControl { curve: c, .. } => c,
                 _ => file.root.0,
             };
             let Some(curve) = file.curves.iter().find(|c| c.id.0 == curve_id) else { return legacy; };
@@ -542,7 +564,7 @@ fn classic_progress(field:Field,pr:crate::eval::Progress)->f32 {
         Field::Motion(Property::Rotation|Property::Skew)=>pr.rotation,
         Field::Motion(p) if p.is_filter()=>pr.filters,
         Field::Motion(p) if p.style().is_some()=>pr.color,
-        Field::JointColor(_)|Field::FillComponent(_)|Field::StrokeComponent(_)|Field::NativeCurveOpacity(_)|Field::NativeControl{component:3..=6,..}=>pr.color,
+        Field::NativeFillColor(..)|Field::NativeStrokeColor(..)|Field::JointColor(_)|Field::FillComponent(_)|Field::StrokeComponent(_)|Field::NativeCurveOpacity(_)|Field::NativeControl{component:3..=6,..}=>pr.color,
         _=>pr.main,
     }
 }
@@ -807,8 +829,9 @@ impl<'a> Scope<'a> {
         Ok((shown,file))
     }
     pub(crate) fn apply_native(self, obj: &mut NativeNurbsObject, file: &mut craft_nurbs::CurveFile) {
-        let values: Vec<_> = self.values(Target::Native { id:obj.id }).filter(|(f,_)| native_value(obj,file,*f).is_some()).collect();
+        let mut values: Vec<_> = self.values(Target::Native { id:obj.id }).filter(|(f,_)| native_value(obj,file,*f).is_some()).collect();
         if values.is_empty() { return; }
+        values.sort_by_key(|(f,_)|matches!(f,Field::NativeFillEnabled(_)|Field::NativeStrokeEnabled(_)));
         let mut d = obj.transform.decompose();
         let mut transform = false;
         for (field,v) in values {
@@ -820,6 +843,22 @@ impl<'a> Scope<'a> {
                 Field::Motion(Property::Rotation) => { d.rotation=v.to_radians(); transform=true; },
                 Field::Motion(Property::Skew) => { d.skew=v.to_radians().tan(); transform=true; },
                 Field::Motion(Property::Alpha) => obj.opacity=v/100.0,
+                Field::NativeFillColor(id,i) | Field::NativeStrokeColor(id,i) => if let Some(c)=file.curves.iter_mut().find(|c|c.id.0==id) {
+                    let a=&mut c.curve.appearance;
+                    let paint=if matches!(field,Field::NativeFillColor(..)){&mut a.fill}else{&mut a.stroke.paint};
+                    if let craft_nurbs::color::Paint::Solid{color,swatch,tint}=paint {
+                        let mut rgb=color.to_rgb();
+                        if let Some(ch)=rgb.get_mut(i as usize){*ch=v;*color=craft_nurbs::color::Color::rgb(rgb[0],rgb[1],rgb[2]);*swatch=None;*tint=1.0;}
+                    }
+                },
+                Field::NativeClosed(id) => if let Some(c)=file.curves.iter_mut().find(|c|c.id.0==id) { if c.curve.path.is_periodic()!=(v!=0.0) {if let Ok(path)=c.curve.path.clone().with_periodic(v!=0.0){c.curve.path=path;}} },
+                Field::NativeFillEnabled(id) | Field::NativeStrokeEnabled(id) => if let Some(c)=file.curves.iter_mut().find(|c|c.id.0==id) {
+                    let a=&mut c.curve.appearance;
+                    let paint=if matches!(field,Field::NativeFillEnabled(_)){&mut a.fill}else{&mut a.stroke.paint};
+                    if v==0.0 {*paint=craft_nurbs::color::Paint::None;} else if paint.is_none(){*paint=craft_nurbs::color::Paint::solid(craft_nurbs::color::Color::WHITE);}
+                },
+                Field::NativeJoin(id) => if let Some(c)=file.curves.iter_mut().find(|c|c.id.0==id) {c.curve.appearance.stroke.join=match v as u8{1=>craft_nurbs::LineJoin::Round,2=>craft_nurbs::LineJoin::Bevel,_=>craft_nurbs::LineJoin::Miter};},
+                Field::NativeCap(id) => if let Some(c)=file.curves.iter_mut().find(|c|c.id.0==id) {c.curve.appearance.stroke.cap=match v as u8{1=>craft_nurbs::LineCap::Round,2=>craft_nurbs::LineCap::Square,_=>craft_nurbs::LineCap::Butt};},
                 Field::NativeStrokeWidth(id) => if let Some(c)=file.curves.iter_mut().find(|c| c.id.0==id) { c.curve.appearance.stroke.width=v.into(); },
                 Field::NativeCurveOpacity(id) => if let Some(c)=file.curves.iter_mut().find(|c| c.id.0==id) { c.curve.opacity=v; },
                 Field::NativeMiter(id) => if let Some(c)=file.curves.iter_mut().find(|c| c.id.0==id) { c.curve.appearance.stroke.miter_limit=v.into(); },
