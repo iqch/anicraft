@@ -4,7 +4,7 @@
 use crate::{ElementId,armature::{Armature, BoneId, Pose, Solved}};
 use anicraft_geom::Vec2;
 use std::f32::consts::{PI,TAU};
-use std::collections::{HashMap,HashSet};
+use std::collections::HashMap;
 
 pub(crate) fn default_crossing() -> f32 { 5.0 }
 pub(crate) fn default_angle(v:&f32)->bool { *v == default_crossing() }
@@ -103,19 +103,82 @@ impl Search<'_> {
         let d=endpoint(r[end],offset).distance(goal)/scale;
         d*d + 1e-7*self.model.strain(r)
     }
-    // Backtrack the whole trial, including paired pivots. Limits are
-    // projected before evaluating either the residual or the bend guard.
-    fn trial<const N:usize>(&mut self,changes:&[(usize,f32);N],end:usize,offset:Vec2,goal:Vec2,scale:f32)->bool {
+    // At a shared joint all outgoing bones inherit the same turn. Hence
+    // every spring is a difference constraint on local increments. The
+    // incoming ray has local increment zero (the extra slot n).
+    fn coupled(&self, changes:&[(usize,f32)]) -> Vec<(usize,f32)> {
+        if self.model.springs.is_empty() {return changes.to_vec()}
+        let n=self.rays.len();
+        let mut bounds=Vec::with_capacity(n+1);
+        for (i,b) in self.arm.bones.iter().enumerate() {
+            let a=self.pose.0[i].angle;
+            let mut lo=b.allow(a-PI)-a;
+            let mut hi=b.allow(a+PI)-a;
+            if self.model.has_history && self.model.parent[i].is_some() && self.model.rest[i].length()>1e-6 {
+                let prev=self.reference[i].bend;
+                let now=self.rays[i].bend;
+                let gate=self.model.gate;
+                let left=if prev>gate {0.} else if prev>0. {-gate} else {-PI};
+                let right=if prev < -gate {0.} else if prev<0. {gate} else {PI};
+                lo=lo.max(left-now);
+                hi=hi.min(right-now);
+            }
+            bounds.push((lo.min(0.),hi.max(0.)));
+        }
+        bounds.push((0.,0.));
+        let mut edges=Vec::with_capacity(self.model.springs.len()*2);
+        for s in &self.model.springs {
+            let strain=|r:&[Ray]|wrap(r[s.b].rotation-r[s.a].rotation-s.rest);
+            let cap=((1.-s.k)*PI).max(strain(&self.reference).abs());
+            if cap>=PI {continue}
+            let x=strain(&self.rays);
+            let a=if self.model.parent[s.b]==Some(s.a) {n} else {s.a};
+            let b=if self.model.parent[s.a]==Some(s.b) {n} else {s.b};
+            // delta[b] <= delta[a] + slack, and its reverse.
+            edges.push((a,b,(cap-x).max(0.)));
+            edges.push((b,a,(cap+x).max(0.)));
+        }
+        // Propagate both ends through all paths, including cycles. With
+        // non-negative slack, no shortest simple path exceeds n edges.
+        let propagate=|ranges:&mut [(f32,f32)]| {
+            for _ in 0..n {
+                let mut changed=false;
+                for &(a,b,w) in &edges {
+                    let hi=ranges[a].1+w;
+                    let lo=ranges[b].0-w;
+                    if hi<ranges[b].1 {ranges[b].1=hi;changed=true;}
+                    if lo>ranges[a].0 {ranges[a].0=lo;changed=true;}
+                }
+                if !changed {break}
+            }
+        };
+        propagate(&mut bounds);
+        for &(i,d) in changes {
+            let (lo,hi)=bounds[i];
+            let value=d.max(lo).min(hi);
+            bounds[i]=(value,value);
+            propagate(&mut bounds);
+        }
+        // Closest-to-zero completion leaves unrelated animation intact.
+        bounds[..n].iter().enumerate().filter_map(|(i,&(lo,hi))| {
+            let d=0f32.max(lo).min(hi);
+            (d!=0.).then_some((i,d))
+        }).collect()
+    }
+
+    fn trial(&mut self,changes:&[(usize,f32)],end:usize,offset:Vec2,goal:Vec2,scale:f32)->bool {
+        let expanded=self.coupled(changes);
+        if expanded.is_empty() {return false}
         let mut best=self.objective(&self.rays,end,offset,goal,scale);
-        let original=(*changes).map(|(i,_)|self.pose.0[i].angle);
+        let original:Vec<_>=expanded.iter().map(|&(i,_)|self.pose.0[i].angle).collect();
         let mut chosen=0.;
         let mut factor=1.;
         for _ in 0..9 {
-            for (&(i,delta),old) in changes.iter().zip(original) {
+            for (&(i,delta),&old) in expanded.iter().zip(&original) {
                 self.pose.0[i].angle=self.arm.bones[i].allow(old+delta*factor);
             }
             self.model.fk(&self.pose,&mut self.scratch);
-            for (&(i,_),old) in changes.iter().zip(original) {self.pose.0[i].angle=old;}
+            for (&(i,_),&old) in expanded.iter().zip(&original) {self.pose.0[i].angle=old;}
             if self.model.feasible(&self.reference,&self.scratch) && self.protected.iter().all(|&(i,offset,goal,error)| endpoint(self.scratch[i],offset).distance(goal)<=error.max(0.5)+1e-4) {
                 let score=self.objective(&self.scratch,end,offset,goal,scale);
                 if score+1e-10<best {best=score;chosen=factor;}
@@ -124,7 +187,7 @@ impl Search<'_> {
             factor*=0.5;
         }
         if chosen==0. {return false}
-        for &(i,d) in changes {
+        for &(i,d) in &expanded {
             self.pose.0[i].angle=self.arm.bones[i].allow(self.pose.0[i].angle+d*chosen);
         }
         self.model.fk(&self.pose,&mut self.rays);
@@ -133,6 +196,67 @@ impl Search<'_> {
     fn delta(&self,i:usize,d:f32)->f32 {
         let a=self.pose.0[i].angle;
         self.arm.bones[i].allow(a+wrap(d))-a
+    }
+    // Solve a damped linearization over the active chain and the chains
+    // of earlier targets. A column includes any branches carried along
+    // by a tight spring. Recompute after each accepted nonlinear step.
+    fn coordinated(&mut self,chain:&[usize],offset:Vec2,goal:Vec2,scale:f32)->bool {
+        let end=chain[0];
+        let mut pivots=chain.to_vec();
+        for &(tip,_,_,_) in &self.protected {
+            let mut at=Some(tip);
+            while let Some(i)=at {
+                if pivots.contains(&i) {break}
+                pivots.push(i);
+                at=self.model.parent[i];
+            }
+        }
+        let mut tasks=vec![(end,offset,goal)];
+        for &(i,o,_,_) in &self.protected {
+            tasks.push((i,o,endpoint(self.rays[i],o)));
+        }
+        let mut residual:Vec<_>=tasks.iter().map(|&(i,o,g)|g-endpoint(self.rays[i],o)).collect();
+        let mut columns=Vec::new();
+        for &i in &pivots {
+            for dir in [1f32,-1.] {
+                let step=self.coupled(&[(i,dir*0.01)]);
+                let Some(&(_,actual))=step.iter().find(|&&(j,_)|j==i) else {continue};
+                if actual.abs()<1e-6 {continue}
+                let mut velocity=vec![Vec2::new(0.,0.);tasks.len()];
+                for (k,&(tip,o,_)) in tasks.iter().enumerate() {
+                    let pt=endpoint(self.rays[tip],o);
+                    let mut at=Some(tip);
+                    while let Some(j)=at {
+                        if let Some(&(_,d))=step.iter().find(|&&(p,_)|p==j) {
+                            let v=pt-self.rays[j].head;
+                            velocity[k]=velocity[k]+Vec2::new(-v.y,v.x)*(d/actual.abs());
+                        }
+                        at=self.model.parent[j];
+                    }
+                }
+                columns.push((i,dir,velocity,0f32));
+            }
+        }
+        // Nonnegative coefficients allow different active constraints in
+        // each direction. Earlier endpoints receive higher weight here and
+        // are checked exactly again by trial().
+        let inner=|a:&[Vec2],b:&[Vec2]| -> f32 {
+            a.iter().zip(b).enumerate().map(|(k,(u,v))|u.dot(*v)*if k==0 {1.} else {16.}).sum()
+        };
+        for _ in 0..16 {
+            for (_,_,v,x) in &mut columns {
+                let damping=(scale*0.005).powi(2);
+                let next=(*x+(inner(v,&residual)-damping * *x)/(inner(v,v)+damping)).clamp(0.,0.5);
+                for (r,&u) in residual.iter_mut().zip(v.iter()) {*r=*r-u*(next-*x);}
+                *x=next;
+            }
+        }
+        let mut moves=Vec::new();
+        for i in pivots {
+            let d:f32=columns.iter().filter(|c|c.0==i).map(|c|c.1*c.3).sum();
+            if d.abs()>1e-6 {moves.push((i,d));}
+        }
+        !moves.is_empty() && self.trial(&moves,end,offset,goal,scale)
     }
     fn reach(&mut self,chain:&[usize],offset:Vec2,goal:Vec2) {
         let end=chain[0];
@@ -152,8 +276,8 @@ impl Search<'_> {
             let bend=signed(u,v);
             let aim=signed(u,g);
             let sign=if bend<0. {-1.} else {1.};
-            let initial=[self.pose.0[i].angle,self.pose.0[j].angle];
-            let mut best=initial;
+            let initial=self.pose.clone();
+            let mut best=initial.clone();
             let mut cost=self.objective(&self.rays,end,offset,goal,scale);
             for theta in [sign*opening,-sign*opening] {
                 let shoulder=aim-(b*theta.sin()).atan2(a+b*theta.cos());
@@ -161,20 +285,19 @@ impl Search<'_> {
                 if self.trial(&moves,end,offset,goal,scale) {
                     let score=self.objective(&self.rays,end,offset,goal,scale);
                     if score+1e-9<cost {
-                        best=[self.pose.0[i].angle,self.pose.0[j].angle];
+                        best=self.pose.clone();
                         cost=score;
                     }
-                    self.pose.0[i].angle=initial[0];
-                    self.pose.0[j].angle=initial[1];
+                    self.pose=initial.clone();
                     self.model.fk(&self.pose,&mut self.rays);
                 }
             }
-            self.pose.0[i].angle=best[0];
-            self.pose.0[j].angle=best[1];
+            self.pose=best;
             self.model.fk(&self.pose,&mut self.rays);
         }
         for _ in 0..24 {
-            let mut progress=false;
+            if endpoint(self.rays[end],offset).distance(goal)<0.001 {break}
+            let mut progress=!self.model.springs.is_empty() && self.coordinated(chain,offset,goal,scale);
             for &i in chain {
                 let pivot=self.rays[i].head;
                 let u=endpoint(self.rays[end],offset)-pivot;
@@ -218,10 +341,8 @@ pub(crate) fn solve_targets(arm:&Armature,base:&Pose,previous:Option<&Pose>,targ
     model.fk(&pose,&mut reference);
     let mut rays=reference.clone();
     let mut scratch=rays.clone();
-    let mut active=HashSet::new();
     for &(joint,_,strength,rotation) in targets {
         if strength<=0. {continue}
-        if let Some(b)=arm.bone_into(joint) {active.extend(arm.chain(b.id).iter().map(|b|b.id));}
         if let Some(rot)=rotation {
             let a=authored.joint_rotation(arm,joint);
             authored.set_joint_rotation(arm,joint,a+strength*wrap(rot-a));
@@ -229,25 +350,27 @@ pub(crate) fn solve_targets(arm:&Armature,base:&Pose,previous:Option<&Pose>,targ
     }
     let mut authored_rays=reference.clone();
     model.fk(&authored,&mut authored_rays);
-    // Only seed driven angles from history. Free branches follow the authored
-    // pose. Orientation controllers cannot bypass the same continuity guard.
-    for (i,b) in arm.bones.iter().enumerate() {
-        let old=pose.0[i];
-        let mut next=authored.0[i];
-        if active.contains(&b.id) {next.angle=old.angle;}
-        if old.angle==next.angle && old.turn==next.turn && old.root_turn==next.root_turn {
-            pose.0[i]=next;
-            continue
-        }
-        for n in 0..12 {
-            let t=0.5f32.powi(n);
-            pose.0[i]=next;
-            pose.0[i].turn=old.turn+t*wrap(next.turn-old.turn);
-            pose.0[i].root_turn=old.root_turn+t*wrap(next.root_turn-old.root_turn);
-            pose.0[i].angle=b.allow(old.angle+t*wrap(next.angle-old.angle));
-            model.fk(&pose,&mut scratch);
-            if model.feasible(&reference,&scratch) {break}
-            pose.0[i]=old;
+    // Current-frame authored channels must remain inputs even on driven
+    // chains. History is a feasibility reference, not an animation override.
+    // Try the complete authored pose first, so coordinated keyed motion is
+    // not rejected merely because an intermediate single-joint edit strains
+    // a spring. Fall back to bounded individual changes if necessary.
+    if model.feasible(&reference,&authored_rays) {
+        pose=authored.clone();
+    } else {
+        for (i,b) in arm.bones.iter().enumerate() {
+            let old=pose.0[i];
+            let next=authored.0[i];
+            for n in 0..12 {
+                let t=0.5f32.powi(n);
+                pose.0[i]=next;
+                pose.0[i].turn=old.turn+t*wrap(next.turn-old.turn);
+                pose.0[i].root_turn=old.root_turn+t*wrap(next.root_turn-old.root_turn);
+                pose.0[i].angle=b.allow(old.angle+t*wrap(next.angle-old.angle));
+                model.fk(&pose,&mut scratch);
+                if model.feasible(&reference,&scratch) {break}
+                pose.0[i]=old;
+            }
         }
     }
     model.fk(&pose,&mut rays);

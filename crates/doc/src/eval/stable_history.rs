@@ -22,7 +22,8 @@ fn sample(doc:&Document,tl:&Timeline,bones:&Layer,host:LayerId,frame:u32,scope:O
     let mut base=if scope.is_some() || reset {
         bones.keyframe_at(sampled).map(|k|k.pose.clone()).unwrap_or_default()
     } else {
-        crate::spring::sprung_pose(bones,sampled,doc.stage.fps).unwrap_or_default()
+        crate::spring::sprung_pose(bones,sampled,doc.stage.fps)
+            .or_else(||crate::armature::pose_at(bones,sampled)).unwrap_or_default()
     };
     let mut targets=collect_targets(doc,tl,rig,host,frame,scope.map(|s|(s,bones.id)),usize::MAX);
     if let Some(scope)=scope {
