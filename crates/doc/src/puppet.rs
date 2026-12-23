@@ -648,11 +648,11 @@ pub fn effector_choices(doc:&Document,tl:&Timeline,frame:u32,parent:ElementId)->
 
 /// Borrowed phase-local evaluation context. It is replaced, not inherited, at nested MovieClips.
 #[derive(Clone, Copy)]
-pub(crate) struct Scope<'a> { key: &'a Keyframe, values: &'a [Override], pub(crate) external: &'a [(ElementId,anicraft_geom::Affine)] }
+pub(crate) struct Scope<'a> { pub(crate) host: Option<(&'a Timeline,LayerId,ElementId,u32,&'a Symbol,&'a [u64])>, key: &'a Keyframe, values: &'a [Override], pub(crate) external: &'a [(ElementId,anicraft_geom::Affine)] }
 impl<'a> Scope<'a> {
     pub(crate) fn new(sym: &'a Symbol, timing: &'a MovieClipTiming, frame: u32) -> Option<Self> {
         if timing.puppet_phase != Some(frame) || timing.puppet_values.is_empty() || !ready(sym) { return None; }
-        Some(Self { key: phase(&sym.timeline,frame)?, values: &timing.puppet_values, external:&[] })
+        Some(Self { host:None, key: phase(&sym.timeline,frame)?, values: &timing.puppet_values, external:&[] })
     }
     fn values(self, target: Target) -> impl Iterator<Item=(Field,f32)> + 'a {
         self.key.puppet_controls.iter().filter(move |c| c.target == target && c.field!=Field::ClipFrame).filter_map(move |c| {
@@ -733,6 +733,9 @@ impl<'a> Scope<'a> {
         copy
     }
     pub(crate) fn apply_rig(self,layer:LayerId,arm:&crate::armature::Armature,pose:&mut crate::armature::Pose){
+        self.apply_rig_inner(layer,arm,pose,None);
+    }
+    pub(crate) fn apply_rig_inner(self,layer:LayerId,arm:&crate::armature::Armature,pose:&mut crate::armature::Pose,mut targets:Option<&mut Vec<crate::stable_ik::Target>>){
         if arm.t_pose || !arm.is_layer_rig() || !self.key.puppet_controls.iter().any(|c|matches!(c.target,Target::Bone{layer:l,..}|Target::Joint{layer:l,..} if l==layer)){return;}
         for b in &arm.bones {for (f,v) in self.values(Target::Bone{layer,id:b.id}) {if f==Field::RigAngle {pose.set(b.id,b.allow(v.to_radians()));}}}
         for id in arm.members(){
@@ -749,6 +752,7 @@ impl<'a> Scope<'a> {
             if values.is_empty(){continue;}
             let Some(mut point)=joint_point(arm,pose,id) else {continue};let current=point;
             for (f,v) in values{match f{Field::JointX=>point.x=v,Field::JointY=>point.y=v,_=>{}}}
+            if let Some(list)=targets.as_deref_mut(){list.push((id,point,1.,None));continue;}
             if point==current || arm.joint_pinned(id){continue;}
             if let Some(b)=arm.bone_into(id){if let Some(solved)=crate::armature::solve_effector_target(arm,&[],pose,b.id,b.tail,point,28,true){*pose=solved.pose;}}
             else {for b in arm.bones.iter().filter(|b|b.parent==id){pose.set_slide(b.id,b.allow_slide(pose.slide(b.id)+point-current));}}

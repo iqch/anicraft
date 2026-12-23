@@ -117,3 +117,17 @@ The solver is bounded (96 iterations per positional target) and is not a global 
 - Outside T-pose, the context menu offers **Reset to T-pose** (subtree by default, Ctrl for local reset). T-pose On/Off itself is allowed even when the bone layer or its parent folder is locked (R391); other editing locks remain in force.
 - IK processes effectors from root toward leaves. R379 reuses CCD transforms, evaluates clip target ancestry only and parallelizes independent candidate bends. R390 considers opposing bends for spring-bearing chains; within the 0.5-pixel target tolerance it scores spring stiffness, rest-angle deviation and pose change. A perfectly straight rest chain does not uniquely specify a bend side. This is a candidate solver, not a guarantee of global optimality.
 - Asset Warp pins and optional contour constraints participate in LayerRig binding; see [Asset Warp](asset-warp.md).
+
+## AC-R393 — choosing an IK solver
+
+Double-click the Bones layer icon in Timeline and open **IK solver** in Layer Properties. The choice applies to the whole LayerRig layer, including its other keys. Existing documents and new layers start in **Classic**. The skinning method is independent of IK.
+
+**Stable** solves active joint effectors in order of increasing depth. Once a target is processed, its ancestors stay fixed for later targets. Pin and Sticky settings are ignored during Stable evaluation and kept for Classic. A root controller can translate its root. An unreachable distal target cannot pull the root along to hide the error.
+
+**Bend crossing** is the allowed deviation from a straight joint when reversing curvature. Start at 5° and reduce it for a stricter transition. The range is 0–30°. Zero requires passing through straight. A change from one nonzero sign to the other must stay inside the window on both frames. The solver also rejects crossing the folded seam. There is no fixed per-frame angular speed cap. The previous solved pose (or authored pose at a history boundary) supplies the reference for local bend sign and folded-seam guards throughout the search. Absolute bone rotation is not restricted by those guards.
+
+The search tries paired pivots and smaller individual rotations. Limits are applied before scoring. For spring stiffness k in [0,1], the allowed relative departure from the rest angle is 180° × (1 − k). Excess strain present at the start can relax but cannot increase. Spring energy also affects ranking inside that range. Stable prioritizes a continuous pose over exact attachment. The search is local and can leave a visible gap.
+
+History follows timeline time, including the containing clock of placed Puppet instances, with bounded in-memory pose checkpoints. Cold seeks can require replaying earlier frames. Gaps, changed rest geometry, incompatible skeletons and phase boundaries can restart history. A detached preview has no parent clock. Explicit root translations, cuts and changes of coordinate space are outside the angular guard.
+
+Automation example: `bone.ik_solver` with `{"layer":12,"solver":"stable","crossing_deg":5}`. Use `"classic"` to switch back. The command is undoable. `bone.info` includes `solver` and `crossing_deg`.

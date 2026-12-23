@@ -646,7 +646,7 @@ impl Armature {
     /// Multiple links may meet on one bone or one joint. Solve them together
     /// by bounded Gauss-Seidel sweeps rather than a one-way dependency tree.
     pub fn constrained_pose<'a>(&self, pose: &'a Pose) -> Cow<'a, Pose> {
-        if self.t_pose { return Cow::Borrowed(pose); }
+        if self.t_pose || pose.0.first().is_some_and(|j| j.stable_resolved) { return Cow::Borrowed(pose); }
         let has_springs = self.angle_links.iter().any(|link| link.enabled && link.stiffness > 0.0);
         let has_constraints = self.is_layer_rig() && (!self.pinned_joints.is_empty() || !self.sticky_joints.is_empty());
         if !has_springs && !has_constraints { return Cow::Borrowed(pose); }
@@ -1073,6 +1073,8 @@ impl Armature {
 pub struct JointAngle {
     /// Evaluation only. IK already resolved this channel in displayed space.
     #[serde(skip)]
+    pub stable_resolved: bool,
+    #[serde(skip)]
     pub effector_driven: bool,
     #[serde(skip)]
     pub effector_slide: bool,
@@ -1104,7 +1106,7 @@ fn is_zero(v: &f32) -> bool {
 
 impl JointAngle {
     pub fn new(bone: BoneId, angle: f32) -> JointAngle {
-        JointAngle { effector_driven: false, effector_slide: false, bone, angle, turn: 0.0, root_turn: 0.0, x: 0.0, y: 0.0, push_along: 0.0, push_normal: 0.0, push_scale: 0.0 }
+        JointAngle { stable_resolved: false, effector_driven: false, effector_slide: false, bone, angle, turn: 0.0, root_turn: 0.0, x: 0.0, y: 0.0, push_along: 0.0, push_normal: 0.0, push_scale: 0.0 }
     }
 
     pub fn slide(&self) -> Vec2 {
@@ -1206,7 +1208,7 @@ impl Pose {
                     } else { b.allow_slide(self.slide(b.id)) };
                     let pushup = if b.layer_joint { arm.joint_pushup(b.parent) } else { b.pushup };
                     let (a, n, scale) = pushup.allowed(self.pushup(b.id).0, self.pushup(b.id).1, self.pushup(b.id).2);
-                    JointAngle { effector_driven: false, effector_slide: false, bone: b.id, angle: b.allow(self.angle(b.id)), turn: self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn), root_turn: self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn), x: s.x, y: s.y, push_along: a, push_normal: n, push_scale: scale - 1.0 }
+                    JointAngle { stable_resolved: false, effector_driven: false, effector_slide: false, bone: b.id, angle: b.allow(self.angle(b.id)), turn: self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn), root_turn: self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn), x: s.x, y: s.y, push_along: a, push_normal: n, push_scale: scale - 1.0 }
                 })
                 .collect(),
         )
@@ -1229,7 +1231,7 @@ impl Pose {
                     let q = o.pushup(b.id);
                     let pushup = if b.layer_joint { arm.joint_pushup(b.parent) } else { b.pushup };
                     let (a, n, scale) = pushup.allowed(anicraft_geom::lerp(p.0, q.0, t), anicraft_geom::lerp(p.1, q.1, t), anicraft_geom::lerp(p.2, q.2, t));
-                    JointAngle { effector_driven: false, effector_slide: false, bone: b.id, angle: b.allow(anicraft_geom::lerp(self.angle(b.id), o.angle(b.id), t)), turn: anicraft_geom::lerp(self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn), o.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn), t), root_turn: anicraft_geom::lerp(self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn), o.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn), t), x: s.x, y: s.y, push_along: a, push_normal: n, push_scale: scale - 1.0 }
+                    JointAngle { stable_resolved: false, effector_driven: false, effector_slide: false, bone: b.id, angle: b.allow(anicraft_geom::lerp(self.angle(b.id), o.angle(b.id), t)), turn: anicraft_geom::lerp(self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn), o.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.turn), t), root_turn: anicraft_geom::lerp(self.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn), o.0.iter().find(|j| j.bone == b.id).map_or(0.0, |j| j.root_turn), t), x: s.x, y: s.y, push_along: a, push_normal: n, push_scale: scale - 1.0 }
                 })
                 .collect(),
         )

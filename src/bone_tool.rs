@@ -758,7 +758,7 @@ pub fn select_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
     if let Some((layer, joint)) = hit_joint(app, xf, press) {
         let rig = app.s.timeline().layer(layer).and_then(|l| l.bone_data_at(app.s.frame))?;
         let modern = rig.is_layer_rig() && !rig.t_pose;
-        let pinned = rig.joint_pinned(joint);
+        let pinned = rig.joint_pinned(joint) && !app.s.timeline().layer(layer)?.stable_ik;
         let world = shown(app).iter().find(|s| s.layer == layer).and_then(|s| {
             s.bones.iter().find_map(|at| {
                 let bone = rig.bone(at.id)?;
@@ -778,7 +778,7 @@ pub fn select_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
     if let Some((layer, bone, Part::Body)) = hit(app, xf, press) {
         let rig = app.s.timeline().layer(layer).and_then(|l| l.bone_data_at(app.s.frame))?;
         if rig.is_layer_rig() {
-            let can_rotate = !rig.t_pose && !armature::movable_chain(rig, bone).is_empty();
+            let can_rotate = !rig.t_pose && (app.s.timeline().layer(layer)?.stable_ik || !armature::movable_chain(rig, bone).is_empty());
             let head = shown(app).iter().find(|s| s.layer == layer)
                 .and_then(|s| s.bones.iter().find(|at| at.id == bone).map(|at| at.head));
             select(app, layer, Some(bone));
@@ -821,7 +821,7 @@ pub fn select_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
         Some(id) => {
             select(app, layer, Some(id));
             let arm = app.s.timeline().layer(layer).and_then(|l| l.bone_data_at(app.s.frame).cloned()).map(std::sync::Arc::new)?;
-            if armature::movable_chain(&arm, id).is_empty() {
+            if !(arm.is_layer_rig() && app.s.timeline().layer(layer)?.stable_ik) && armature::movable_chain(&arm, id).is_empty() {
                 app.status_ok(tr!("That bone is pinned (or hangs from a pinned bone): unpin it in Properties to drag it."));
                 return Some(Drag::None);
             }
@@ -1455,9 +1455,8 @@ fn calculate_preview(task: PreviewTask) -> PreviewResult {
 
 fn current_preview(app: &App, painter: &egui::Painter) -> Option<std::sync::Arc<PreviewResult>> {
     let timeline = app.s.timeline();
-    let puppet = crate::puppet_ui::active_context(app, painter.ctx());
     let eligible = |layer: &Layer| layer.is_layer_rig() && layer.visible && tool_accepts_layer(app, layer)
-        && layer.bone_data_at(app.s.frame).is_some_and(|arm| arm.t_pose || ((puppet || matches!(app.tool, Tool::Bone | Tool::Bind | Tool::Select)) && (app.bone_sel.is_some_and(|id| arm.bone(id).is_some()) || app.bone_multi.iter().any(|id| arm.bone(*id).is_some()))));
+        && layer.bone_data_at(app.s.frame).is_some_and(|arm| arm.t_pose);
     let layer = timeline.layers.iter().filter(|layer| eligible(layer.as_ref())).find(|layer| layer.id == app.s.layer || layer.parent == Some(app.s.layer))
         .or_else(|| timeline.layers.iter().find(|layer| eligible(layer.as_ref())))?;
     PREVIEW.with(|cell| {
@@ -1520,7 +1519,7 @@ fn current_preview(app: &App, painter: &egui::Painter) -> Option<std::sync::Arc<
 fn draw_selected_weights(app: &App, painter: &egui::Painter, xf: Xf) {
     let Some(preview) = current_preview(app, painter) else { return };
     let Some(arm) = app.s.timeline().layer(preview.key.layer).and_then(|layer| layer.bone_data_at(app.s.frame)) else { return };
-    if arm.display_opacity <= 0.001 { return; }
+    if !arm.t_pose || arm.display_opacity <= 0.001 { return; }
     let mut selected: Vec<BoneId> = app.bone_multi.iter().copied().filter(|id| arm.bone(*id).is_some()).collect();
     if let Some(id) = app.bone_sel.filter(|id| arm.bone(*id).is_some()) {
         if !selected.contains(&id) { selected.push(id); }
@@ -1537,10 +1536,6 @@ fn draw_selected_weights(app: &App, painter: &egui::Painter, xf: Xf) {
         ))
     }).collect();
     let puppet = crate::puppet_ui::active_context(app, painter.ctx());
-    let posed = !arm.t_pose;
-    let pose = posed.then(|| anicraft_engine::doc::layer_rig_pose(&app.s.doc, app.s.timeline(), app.s.timeline().layer(preview.key.layer).unwrap(), app.s.timeline().layer(preview.key.layer).and_then(|l| l.parent).unwrap_or(preview.key.layer), app.s.frame));
-    let matrices = pose.as_ref().map(|pose| armature::place(arm, &[], pose));
-    let circles = pose.as_ref().map(|pose| armature::pushup_circles(arm, &[], pose)).unwrap_or_default();
     let pointer = painter.ctx().input(|i| i.pointer.hover_pos()).filter(|p| painter.clip_rect().contains(*p));
     let mut hover = None;
     let mut hover_distance = 8.0f32;
@@ -1554,18 +1549,7 @@ fn draw_selected_weights(app: &App, painter: &egui::Painter, xf: Xf) {
         }
         if !point.is_finite() { continue; }
         let pin = if pins.peek().is_some_and(|entry| entry.0 == index) { pins.next().map(|(_, at)| *at) } else { None };
-        let mut position = pin.unwrap_or(*point);
-        let mut rest_position = *point;
-        let authored = position;
-        if let Some(matrices) = &matrices {
-            for &anicraft_engine::doc::skin::Influence(id, weight) in &binding.bones {
-                if let Some(matrix) = arm.bone(id).and_then(|bone| matrices.get(&bone.child)) {
-                    position = position + (matrix.apply(authored) - authored) * weight;
-                    rest_position = rest_position + (matrix.apply(*point) - *point) * weight;
-                }
-            }
-            position = position + armature::pushup_displacement(&circles, if pin.is_some() { rest_position } else { position });
-        }
+        let position = pin.unwrap_or(*point);
         let at = xf.to_screen(if pin.is_some() { pin_space.as_ref().map_or(position, |space| space.apply(position)) } else { position });
         if (puppet || pin.is_some()) && !infos.is_empty() {
             if let Some(pointer) = pointer {

@@ -328,6 +328,30 @@ pub fn window(app: &mut App, ctx: &egui::Context) {
                         app.run("bone.set_display_width", json!({"layer":d.layer.0,"width":width}));
                     }
                 }
+                if let Some((old, angle)) = app.s.timeline().layer(d.layer)
+                    .filter(|l| l.kind == LayerKind::Armature && l.is_layer_rig())
+                    .map(|l| (l.stable_ik, l.ik_crossing_deg)) {
+                    let (mut stable, mut degrees) = (old, angle);
+                    form_row(ui, FORM_LABEL_DIALOG, tr!("IK solver"), |ui| {
+                        egui::ComboBox::from_id_salt("layer_ik_solver")
+                            .selected_text(if stable { tr!("Stable") } else { tr!("Classic") })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut stable, false, tr!("Classic"));
+                                ui.selectable_value(&mut stable, true, tr!("Stable"));
+                            }).response.named(tr!("IK solver"))
+                            .on_hover_text(tr!("Stable follows effectors from the previous frame, ignoring Pin and Sticky. Limits and springs can keep a joint short of its target."));
+                    });
+                    if stable {
+                        form_row(ui, FORM_LABEL_DIALOG, tr!("Bend crossing"), |ui| {
+                            ui.add(crate::numeric_drag::DragValue::new(&mut degrees).range(0.0..=30.0).speed(0.1).suffix("°"))
+                                .named(tr!("Bend crossing angle"))
+                                .on_hover_text(tr!("A bend can reverse only near straight, within this angle on both frames."));
+                        });
+                    }
+                    if stable != old || degrees != angle {
+                        app.run("bone.ik_solver", json!({"layer":d.layer.0,"solver":if stable {"stable"} else {"classic"},"crossing_deg":degrees}));
+                    }
+                }
                 if let Some((saved_method, saved_iterations, saved_width)) = app.s.timeline().layer(d.layer).and_then(|l| l.bone_data_at(app.s.frame)).filter(|a| a.is_layer_rig()).map(|a| (a.skinning_method, a.harmonic_iterations, a.harmonic_open_width)) {
                     // This UI belongs to the Armature child layer, not to a bone or joint.
                     let mut method = saved_method;

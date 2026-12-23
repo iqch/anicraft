@@ -56,6 +56,7 @@ pub fn specs() -> Vec<CommandSpec> {
         c("bone.set_display_opacity", "Skeleton Display Opacity", "{layer?, opacity:0-100} sets only the on-stage skeleton guides opacity; never fades rendered artwork or changes keys", true, set_display_opacity),
         c("bone.set_display_width", "Skeleton Bone Width", "{layer?, width:50-300} changes the on-stage bone wedge width in percent of the normal screen-space width; does not alter geometry, binding or keys", true, set_display_width),
         c("bone.skinning", "Layer Skinning Method", "{layer?, method:geodesic|harmonic, iterations?:8-256, open_width?:1-512} sets the solver and harmonic parameters on the skeleton layer, without changing authored geometry or keyed poses", true, skinning),
+        c("bone.ik_solver", "IK Solver", "{layer?, solver?:classic|stable, crossing_deg?:0..30} configures the entire Bones layer", true, ik_solver),
         c("bone.t_pose", "Skeleton T-pose", "{layer?, enabled:bool} shows the authored rest skeleton and disables animated pose while editing; the artwork follows its unmodified bind", true, t_pose),
         c("bone.set_joint_rest", "Edit Rest Joint", "{bone, end?:bool (default true), point:[x,y], subtree?:bool (default false)} moves this shared joint in T-pose; subtree also translates every descendant joint. Rebinds the layer geometry without changing stored animation keys", true, set_joint_rest),
         c("bone.set_spring", "Bone Spring", "{bone, strength? (0–100: 0 is no spring; stiffer swings faster and lags less), damping? (0–100: how quickly the swing dies down; 100 absorbs it all)} secondary motion: the bone lags behind and swings past its pose as the bones it hangs from move, then settles. Evaluated, never stored: the keyed poses don't change", true, set_spring),
@@ -976,6 +977,28 @@ fn skinning(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(result)
 }
 
+fn ik_solver(s: &mut Session, p: &Value) -> Result<Value> {
+    let id = opt_u64(p, "layer")?.map(LayerId).unwrap_or(s.layer);
+    unlocked(s, id)?;
+    let mode = match p.get("solver") {
+        None => None,
+        Some(v) if v.as_str() == Some("classic") => Some(false),
+        Some(v) if v.as_str() == Some("stable") => Some(true),
+        _ => return Err(EngineError::Param("solver must be classic or stable".into())),
+    };
+    let angle = opt_f32(p, "crossing_deg")?;
+    if angle.is_some_and(|v| !(0.0..=30.0).contains(&v)) {
+        return Err(EngineError::Param("crossing_deg must be between 0 and 30".into()));
+    }
+    let l = s.layer_mut(Some(id))?;
+    if l.kind != LayerKind::Armature || !l.is_layer_rig() {
+        return Err(EngineError::State("IK solver requires a LayerRig Bones layer".into()));
+    }
+    if let Some(v) = mode { l.stable_ik = v; }
+    if let Some(v) = angle { l.ik_crossing_deg = v; }
+    Ok(json!({"layer":id.0,"solver":if l.stable_ik {"stable"} else {"classic"},"crossing_deg":l.ik_crossing_deg}))
+}
+
 /// Switch the actual armature sublayer between rest and animated playback.
 fn t_pose(s: &mut Session, p: &Value) -> Result<Value> {
     let enabled = opt_bool(p, "enabled")?.ok_or_else(|| EngineError::Param("enabled is required".into()))?;
@@ -1375,6 +1398,7 @@ fn reset_pose(s: &mut Session, p: &Value) -> Result<Value> {
     if layer.keyframe_starting_at(frame).is_none() {
         return Err(EngineError::State("Select an existing keyframe before resetting to T-pose".into()));
     }
+    let stable = layer.stable_ik;
     let joint = opt_u64(p, "joint")?.map(ElementId);
     let clip = opt_u64(p, "clip")?.map(ElementId);
     let ids = opt_u64_list(p, "bones")?;
@@ -1419,6 +1443,7 @@ fn reset_pose(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         edit_pose(s, lid, frame, |arm, key| {
+            if stable { key.stable_reset = true; }
             for b in arm.bones.iter().filter(|b| bones.contains(&b.id)) {
                 key.pose.set(b.id, 0.0);
                 key.pose.set_slide(b.id, Vec2::ZERO);
@@ -1442,6 +1467,7 @@ fn reset_pose(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(joint) = joint {
         if !arm.is_layer_rig() || !arm.contains(joint) { return Err(EngineError::State("joint not found in LayerRig".into())); }
         edit_pose(s, lid, frame, |arm, key| {
+            if stable { key.stable_reset = true; }
             key.pose.set_joint_rotation(arm, joint, 0.0);
             // A non-root joint's position is controlled by the incoming bend;
             // upstream bones are not reset implicitly.
@@ -1459,6 +1485,7 @@ fn reset_pose(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(EngineError::State("select bones of the same skeleton".into()));
         }
         edit_pose(s, lid, frame, |arm, key| {
+            if stable { key.stable_reset = true; }
             for id in bones {
                 key.pose.set(id, 0.0);
                 if !arm.is_layer_rig() {
@@ -1484,6 +1511,7 @@ fn reset_effector(s: &mut Session, lid: LayerId, clip: ElementId) -> Result<Valu
     if bindings.next().is_some() { return Err(EngineError::State("a clip driving multiple joints has no unique T-pose target".into())); }
     drop(bindings);
     if arm.t_pose { return Err(EngineError::State("Switch off T-pose before resetting an animation key".into())); }
+    let reset_owner = bones.stable_ik.then_some(bones.id);
     let joint = binding.joint;
     let rest = arm.bone_into(joint).map(|b| b.tail).or_else(|| arm.bones.iter().find(|b| b.parent == joint).map(|b| b.head))
         .ok_or_else(|| EngineError::State("effector joint not found".into()))?;
@@ -1512,6 +1540,14 @@ fn reset_effector(s: &mut Session, lid: LayerId, clip: ElementId) -> Result<Valu
         Ok(json!({"layer":lid.0,"clip":clip.0,"frame":frame,"reset":true}))
     })();
     s.layer = active;
+    if result.is_ok() {
+        if let Some(owner) = reset_owner {
+            let layer = s.layer_mut(Some(owner))?;
+            if let Some(index) = layer.keyframe_starting_at(frame) {
+                Arc::make_mut(&mut layer.keyframes[index]).stable_reset = true;
+            }
+        }
+    }
     result
 }
 
@@ -1805,22 +1841,41 @@ fn effector(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"layer":lid.0,"joint":joint.0,"clip":desired.map(|id|id.0),"strength":strength}))
 }
 
+fn stable_drag(s:&Session, layer:LayerId, frame:u32)->Option<(f32,Option<armature::Pose>)> {
+    let tl=s.timeline();
+    let l=tl.layer(layer).filter(|l| l.stable_ik && l.is_layer_rig_at(frame))?;
+    let previous=frame.checked_sub(1).filter(|&f| l.bone_data_at(f).is_some_and(|a| !a.t_pose && a.is_layer_rig()))
+        .map(|f|anicraft_doc::layer_rig_pose(&s.doc,tl,l,l.parent.unwrap_or(layer),f));
+    Some((l.ik_crossing_deg,previous))
+}
+
 fn move_joint(s: &mut Session, p: &Value) -> Result<Value> {
     let (layer, rig, joint, _) = find_joint_target(s, p)?;
     if !rig.is_layer_rig() { return Err(EngineError::State("joint pose movement requires LayerRig".into())); }
-    if rig.joint_pinned(joint) { return Err(EngineError::State("that joint is pinned: unpin it to move it".into())); }
+    if !s.timeline().layer(layer).is_some_and(|l| l.stable_ik) && rig.joint_pinned(joint) { return Err(EngineError::State("that joint is pinned: unpin it to move it".into())); }
     let target = Vec2::new(f32_req(p, "x")?, f32_req(p, "y")?);
     if !target.x.is_finite() || !target.y.is_finite() || target.x.abs() > MAX_COORD || target.y.abs() > MAX_COORD {
         return Err(EngineError::Param("the joint target must be finite and within ±1,000,000 px".into()));
     }
     let frame = opt_u32(p, "frame")?.unwrap_or(s.frame);
+    let stable=stable_drag(s,layer,frame);
     edit_pose(s, layer, frame, |arm, key| {
+        let mut unpinned;
+        let arm=if stable.is_some() {
+            unpinned=arm.clone();
+            unpinned.pinned_joints.clear();
+            unpinned.sticky_joints.clear();
+            for b in &mut unpinned.bones { b.pinned=false; }
+            &unpinned
+        } else { arm };
         let shown = armature::bones_at(arm, &key.elements, &key.pose);
         if let Some(incoming) = arm.bone_into(joint) {
             if armature::movable_chain(arm, incoming.id).is_empty() {
                 return Err(EngineError::State("this joint cannot move while its chain is pinned".into()));
             }
-            let result = armature::solve(arm, &key.elements, &key.pose, incoming.id, incoming.tail, target)
+            let result = if let Some((gate,prev))=&stable {
+                anicraft_doc::stable_ik::solve(arm,&key.pose,prev.as_ref(),incoming.id,incoming.tail,target,*gate)
+            } else { armature::solve(arm, &key.elements, &key.pose, incoming.id, incoming.tail, target) }
                 .ok_or_else(|| EngineError::State("unable to evaluate the joint pose".into()))?;
             key.pose = result.pose;
             Ok(json!({"joint":joint.0,"layer":layer.0,"frame":frame,"root":false,"reached":result.error <= 0.5,"error":result.error}))
@@ -1854,12 +1909,15 @@ fn solve(s: &mut Session, p: &Value) -> Result<Value> {
     let local = opt_point(p, "local")?;
     let frame = opt_u32(p, "frame")?.unwrap_or(s.frame);
     let (lid, arm) = find_bone(s, id)?;
-    if armature::movable_chain(&arm, id).is_empty() {
+    let stable=stable_drag(s,lid,frame);
+    if stable.is_none() && armature::movable_chain(&arm, id).is_empty() {
         return Err(EngineError::State("that bone is pinned, or hangs from a pinned bone: unpin it to drag it".into()));
     }
     let tail = arm.bone(id).map_or(Vec2::new(0.0, 0.0), |b| b.tail);
     edit_pose(s, lid, frame, |arm, kf| {
-        let r = armature::solve(arm, &kf.elements, &kf.pose, id, local.unwrap_or(tail), target).ok_or_else(|| EngineError::State("the bone's instances aren't on this frame".into()))?;
+        let r = if let Some((gate,prev))=&stable {
+            anicraft_doc::stable_ik::solve(arm,&kf.pose,prev.as_ref(),id,local.unwrap_or(tail),target,*gate)
+        } else { armature::solve(arm, &kf.elements, &kf.pose, id, local.unwrap_or(tail), target) }.ok_or_else(|| EngineError::State("the bone's instances aren't on this frame".into()))?;
         kf.pose = r.pose;
         Ok(json!({"bone": id.0, "reached": r.error <= 0.5, "error": r.error, "chain": r.chain}))
     })
@@ -1961,7 +2019,7 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             let first = arm.skins.first();
-            let mut out = json!({"layer": l.id.0, "system": if l.is_layer_rig() { "layer_rig" } else { "legacy" }, "name": l.name, "roots": arm.roots().iter().map(|e| e.0).collect::<Vec<_>>(), "members": arm.members().iter().map(|e| e.0).collect::<Vec<_>>(), "poses": poses(l), "bones": bones, "joints": joints, "angle_links": arm.angle_links.iter().map(|link| json!({"id":link.id,"name":link.name,"enabled":link.enabled,"joint":link.joint.0,"first":link.first.0,"second":link.second.0,"rest_angle":link.rest_angle.to_degrees(),"stiffness":link.stiffness * 100.0})).collect::<Vec<_>>(), "shape": first.map(|k| k.shape.0), "shapes": shapes, "mixed": arm.is_mixed(), "springs": !arm.springs_off, "display_opacity": arm.display_opacity * 100.0, "display_width": arm.display_width * 100.0, "t_pose": arm.t_pose});
+            let mut out = json!({"layer": l.id.0, "solver":if l.stable_ik {"stable"} else {"classic"}, "crossing_deg":l.ik_crossing_deg, "system": if l.is_layer_rig() { "layer_rig" } else { "legacy" }, "name": l.name, "roots": arm.roots().iter().map(|e| e.0).collect::<Vec<_>>(), "members": arm.members().iter().map(|e| e.0).collect::<Vec<_>>(), "poses": poses(l), "bones": bones, "joints": joints, "angle_links": arm.angle_links.iter().map(|link| json!({"id":link.id,"name":link.name,"enabled":link.enabled,"joint":link.joint.0,"first":link.first.0,"second":link.second.0,"rest_angle":link.rest_angle.to_degrees(),"stiffness":link.stiffness * 100.0})).collect::<Vec<_>>(), "shape": first.map(|k| k.shape.0), "shapes": shapes, "mixed": arm.is_mixed(), "springs": !arm.springs_off, "display_opacity": arm.display_opacity * 100.0, "display_width": arm.display_width * 100.0, "t_pose": arm.t_pose});
             if with_points && let Some(k) = first {
                 out["points"] = json!(points(k));
             }

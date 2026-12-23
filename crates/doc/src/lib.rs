@@ -50,6 +50,7 @@ pub mod data;
 mod filter;
 mod easing;
 mod eval;
+pub mod stable_ik;
 pub mod field;
 mod hints;
 pub mod nine_slice;
@@ -1545,6 +1546,9 @@ pub struct Keyframe {
     /// On an armature layer: the joint angles this keyframe poses the armature with (ADR 0043).
     #[serde(default, skip_serializing_if = "Pose::is_empty")]
     pub pose: Pose,
+    /// Explicit reset starts a new Stable IK history at this key.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stable_reset: bool,
     /// Complete legacy skeleton authored for this keyframe. Missing data falls
     /// back to the pre-R339 layer field while an old document is migrated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1557,8 +1561,8 @@ pub struct Keyframe {
 impl PartialEq for Keyframe {
     fn eq(&self, o: &Keyframe) -> bool {
         // Every field is named, so a new one cannot be left out (as in `Shape::eq`).
-        let Keyframe { start, duration, elements, native_ids, tween, motion, hints, label, description, python_source, puppet_controls, puppet_selectable, sound, script, pose, armature, layer_rig } = self;
-        *start == o.start && *duration == o.duration && native_ids == &o.native_ids && *tween == o.tween && *motion == o.motion && *hints == o.hints && *label == o.label && *description == o.description && *python_source == o.python_source && *puppet_controls == o.puppet_controls && *puppet_selectable == o.puppet_selectable && *sound == o.sound && *script == o.script && *pose == o.pose && armature == &o.armature && layer_rig == &o.layer_rig && arcs_eq(elements, &o.elements)
+        let Keyframe { start, duration, elements, native_ids, tween, motion, hints, label, description, python_source, puppet_controls, puppet_selectable, sound, script, pose, stable_reset, armature, layer_rig } = self;
+        *start == o.start && *duration == o.duration && native_ids == &o.native_ids && *tween == o.tween && *motion == o.motion && *hints == o.hints && *label == o.label && *description == o.description && *python_source == o.python_source && *puppet_controls == o.puppet_controls && *puppet_selectable == o.puppet_selectable && *sound == o.sound && *script == o.script && *pose == o.pose && *stable_reset == o.stable_reset && armature == &o.armature && layer_rig == &o.layer_rig && arcs_eq(elements, &o.elements)
     }
 }
 
@@ -1567,7 +1571,7 @@ impl Keyframe {
         self.layer_rig.as_ref().map(|r|r.skeleton()).or(self.armature.as_deref())
     }
     pub fn new(start: u32, duration: u32) -> Self {
-        Keyframe { start, duration: duration.max(1), elements: Vec::new(), native_ids: Vec::new(), tween: None, motion: None, hints: Vec::new(), label: String::new(), description: String::new(), python_source: String::new(), puppet_controls: Vec::new(), puppet_selectable: Vec::new(), sound: None, script: None, pose: Pose::default(), armature: None, layer_rig: None }
+        Keyframe { start, duration: duration.max(1), elements: Vec::new(), native_ids: Vec::new(), tween: None, motion: None, hints: Vec::new(), label: String::new(), description: String::new(), python_source: String::new(), puppet_controls: Vec::new(), puppet_selectable: Vec::new(), sound: None, script: None, pose: Pose::default(), stable_reset: false, armature: None, layer_rig: None }
     }
     /// Mutable access to the elements whose ids satisfy `pick`, cloning only those.
     pub fn elements_mut_where(&mut self, mut pick: impl FnMut(ElementId) -> bool) -> Vec<&mut Element> {
@@ -1665,6 +1669,11 @@ pub struct Layer {
     /// Rest-relative smoothing of modern native layer-rig deformation.
     #[serde(default = "yes", skip_serializing_if = "is_true")]
     pub delta_mush: bool,
+    /// Solver settings belong to the Bones layer, across all its keys.
+    #[serde(default, skip_serializing_if = "stable_ik::classic")]
+    pub stable_ik: bool,
+    #[serde(default = "stable_ik::default_crossing", skip_serializing_if = "stable_ik::default_angle")]
+    pub ik_crossing_deg: f32,
     /// Artist-assigned FX instances, bottom-to-top in execution order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fx_stack: Vec<LayerFx>,
@@ -1808,7 +1817,7 @@ pub const MAX_LAYER_HEIGHT: u8 = 3;
 impl PartialEq for Layer {
     fn eq(&self, o: &Layer) -> bool {
         // Every field is named, so a new one cannot be left out (as in `Shape::eq`).
-        let Layer { id, name, description, puppet_labels, discrete_phase: _, pre_visibility, post_visibility, motion_blur, delta_mush, fx_stack, kind, parent, visible, editor_only, locked, outline, color, onion, height_rows, keyframes, depth, depth_keys, attached, volume, muted, armature, layer_rig, mask_mode, opacity, rig_parent, video } = self;
+        let Layer { id, name, description, puppet_labels, discrete_phase: _, pre_visibility, post_visibility, motion_blur, delta_mush, stable_ik, ik_crossing_deg, fx_stack, kind, parent, visible, editor_only, locked, outline, color, onion, height_rows, keyframes, depth, depth_keys, attached, volume, muted, armature, layer_rig, mask_mode, opacity, rig_parent, video } = self;
         *id == o.id
             && *name == o.name
             && *description == o.description
@@ -1816,7 +1825,7 @@ impl PartialEq for Layer {
             && *pre_visibility == o.pre_visibility
             && *post_visibility == o.post_visibility
             && *motion_blur == o.motion_blur
-            && *delta_mush == o.delta_mush
+            && *delta_mush == o.delta_mush && *stable_ik == o.stable_ik && *ik_crossing_deg == o.ik_crossing_deg
             && *fx_stack == o.fx_stack
             && *kind == o.kind
             && *parent == o.parent
@@ -1924,6 +1933,8 @@ impl Layer {
             post_visibility: OutsideFrameMode::Off,
             motion_blur: MotionBlur::default(),
             delta_mush: true,
+            stable_ik: false,
+            ik_crossing_deg: stable_ik::default_crossing(),
             fx_stack: Vec::new(),
             locked: false,
             outline: false,

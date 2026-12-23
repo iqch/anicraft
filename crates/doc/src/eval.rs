@@ -335,7 +335,7 @@ pub fn evaluate_placed_puppet(doc:&Document,tl:&Timeline,host_frame:u32,parent:&
     let mut cx=Ctx::top(parent.transform,&work);
     cx.depth=1;
     cx.instance_path=&path;
-    cx.puppet=scope.map(|s|s.with_external(&external));
+    cx.puppet=scope.map(|s|{let mut v=s.with_external(&external); v.host=Some((tl,LayerId(layer_id),parent.id,host_frame,sym,&path)); v});
     eval_timeline_inner(doc,&sym.timeline,frame,&cx,&mut out,None,None,controllers.then_some(key.puppet_selectable.as_slice()));
     out.left_out|=work.ran_out();
     out
@@ -1426,6 +1426,11 @@ pub(crate) fn scoped_skeleton<'a>(doc:&Document,tl:&Timeline,bones:&'a Layer,hos
     if scope.is_some() && arm.t_pose {
         arm.to_mut().t_pose=false;
     }
+    if bones.stable_ik && arm.is_layer_rig() && !arm.t_pose {
+        crate::stable_ik::free(arm.to_mut());
+        let pose=stable_history::evaluate(doc,tl,bones,host,frame,scope,&arm);
+        return Some((arm,pose));
+    }
     let mut base=if scope.is_some() {
         bones.keyframe_at(sampled).map(|key|key.pose.clone()).unwrap_or_default()
     } else {
@@ -1437,21 +1442,16 @@ pub(crate) fn scoped_skeleton<'a>(doc:&Document,tl:&Timeline,bones:&'a Layer,hos
     Some((arm,pose))
 }
 
-/// Evaluate clip-driven joints after the keyed/sprung pose, without modifying
-/// animation keys. Hard pin has priority; a Free/Sticky joint uses the existing
-/// bounded IK solver with its effector target. Targets are solved once in ascending hierarchy depth.
-#[cfg(test)]
-pub(crate) fn scene_effectored_pose(doc: &Document, tl: &Timeline, arm: &crate::armature::Armature, pose: &crate::armature::Pose, host: LayerId, frame: u32) -> crate::armature::Pose {
-    scene_effectored_pose_scoped(doc, tl, arm, pose, host, frame, None)
-}
+mod stable_history;
 
-fn scene_effectored_pose_scoped(doc: &Document, tl: &Timeline, arm: &crate::armature::Armature, pose: &crate::armature::Pose, host: LayerId, frame: u32, context: Option<(crate::puppet::Scope<'_>,LayerId)>) -> crate::armature::Pose {
-    if arm.t_pose || arm.joint_effectors.is_empty() { return pose.clone(); }
+fn collect_targets(doc:&Document,tl:&Timeline,arm:&crate::armature::Armature,host:LayerId,frame:u32,
+    context:Option<(crate::puppet::Scope<'_>,LayerId)>,limit:usize)->Vec<crate::stable_ik::Target> {
+    if arm.joint_effectors.is_empty() { return Vec::new(); }
     let scope=context.map(|(s,_)|s);
     let host_to_stage = tl.rig_space_scoped(host, frame, doc.stage.fps, scope);
-    let Some(stage_to_host) = host_to_stage.inverse() else { return pose.clone(); };
+    let Some(stage_to_host) = host_to_stage.inverse() else { return Vec::new(); };
     let mut targets = Vec::new();
-    for item in arm.joint_effectors.iter().take(16) {
+    for item in arm.joint_effectors.iter().take(limit) {
         if !arm.contains(item.joint) { continue; }
         let replacement=context.and_then(|(s,layer)|s.drivers().find(|(l,j,_)|*l==layer && *j==item.joint).map(|(_,_,id)|(s,id)));
         let mut follow_rotation=true;
@@ -1481,6 +1481,20 @@ fn scene_effectored_pose_scoped(doc: &Document, tl: &Timeline, arm: &crate::arma
         });
         if local.is_finite() { targets.push((item.joint, local, item.strength.clamp(0.0, 1.0), orientation)); }
     }
+    targets
+}
+
+/// Evaluate clip-driven joints after the keyed/sprung pose, without modifying
+/// animation keys. Hard pin has priority; a Free/Sticky joint uses the existing
+/// bounded IK solver with its effector target. Targets are solved once in ascending hierarchy depth.
+#[cfg(test)]
+pub(crate) fn scene_effectored_pose(doc: &Document, tl: &Timeline, arm: &crate::armature::Armature, pose: &crate::armature::Pose, host: LayerId, frame: u32) -> crate::armature::Pose {
+    scene_effectored_pose_scoped(doc, tl, arm, pose, host, frame, None)
+}
+
+fn scene_effectored_pose_scoped(doc: &Document, tl: &Timeline, arm: &crate::armature::Armature, pose: &crate::armature::Pose, host: LayerId, frame: u32, context: Option<(crate::puppet::Scope<'_>,LayerId)>) -> crate::armature::Pose {
+    if arm.t_pose || arm.joint_effectors.is_empty() { return pose.clone(); }
+    let mut targets=collect_targets(doc,tl,arm,host,frame,context,16);
     if targets.is_empty() { return pose.clone(); }
     let mut result = pose.clone();
     // A controller's rotation must be present DURING positional IK. Applying
@@ -1921,7 +1935,7 @@ fn eval_element(doc: &Document, cx: &Ctx<'_>, lc: &LayerCtx<'_>, el: &Element, o
             let playback=evaluated_timing.as_ref();
             let puppet=crate::puppet::Scope::new(sym,playback,local);
             let external=external_drivers(doc,lc.timeline,lc.host_frame,el.id,xf,lc.host_view,cx.puppet,puppet);
-            let puppet=puppet.map(|scope|scope.with_external(&external));
+            let puppet=puppet.map(|scope|{let mut v=scope.with_external(&external); v.host=Some((lc.timeline,layer.id,el.id,lc.host_frame,sym,&instance_path)); v});
             let inner = Ctx { work: cx.work, xf, color, depth: cx.depth + 1, root: Some((root_layer, root_el)), outline: layer_outline, stage: cx.stage, clip, masks, guide, group, camera: None, slice, puppet, puppet_instance: playback.puppet_phase == Some(local) && crate::puppet::ready(sym), instance_path: &instance_path };
             // A symbol is not a still image: its own tween phase must follow the
             // shutter sample. The integer local frame keeps looping/instance-start
