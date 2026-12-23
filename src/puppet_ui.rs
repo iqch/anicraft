@@ -133,7 +133,7 @@ fn numeric(ui:&mut egui::Ui,row:&Row,compact:bool,limits:Option<[f32;2]>,initial
     if !unit.is_empty(){drag=drag.suffix(format!(" {unit}"));}
     if compact{let label=match row.control.field{Field::Motion(Property::X|Property::ScaleX)=>"X",Field::Motion(Property::Y|Property::ScaleY)=>"Y",Field::NativeControl{component:0,..}=>"X",Field::NativeControl{component:1,..}=>"Y",_=>""};if !label.is_empty(){drag=drag.prefix(format!("{label} "));}}
     if matches!(row.control.field,Field::Custom{kind:1,..}){drag=drag.speed(1.0).max_decimals(0);}
-    let response=ui.scope(|ui|{value_background(ui,std::slice::from_ref(row));ui.add(drag)}).inner.on_hover_text(row.control.field.label());let reset=response.double_clicked();if reset {response.surrender_focus();} if matches!(row.control.field,Field::Custom{kind:1,..}){v=v.round();}(v,response.changed()&&!reset,reset)
+    let response=ui.scope(|ui|{value_background(ui,std::slice::from_ref(row));if initial.is_some() {ui.add_sized([64.0,ui.spacing().interact_size.y],drag)} else {ui.add(drag)}}).inner.on_hover_text(row.control.field.label());let reset=response.double_clicked();if reset {response.surrender_focus();} if matches!(row.control.field,Field::Custom{kind:1,..}){v=v.round();}(v,response.changed()&&!reset,reset)
 }
 fn controls_row(app:&mut App,ui:&mut egui::Ui,label:&str,rows:&[Row],color:Option<&[f32]>,in_motion:bool,limits:Option<[f32;2]>){
     ui.horizontal_wrapped(|ui| controls_inline(app,ui,label,rows,color,in_motion,limits));
@@ -218,13 +218,13 @@ fn controls_inline_impl(app:&mut App,ui:&mut egui::Ui,label:&str,rows:&[Row],col
                 if changed{queue_values(ui,id,(0..rows.len()).map(|i|Some(rgba[i] as f32/255.0*max[i])).collect());}
             }else{
                 let mut changed=false;let mut values=Vec::new();let mut slider_value=None;
-                if let (Some((bounds,integer)),[r])=(slider,rows) {let mut v=r.shown();let reserve=ui.spacing().interact_size.x+24.0+if in_motion{28.0}else{0.0};if layout::numeric_slider(ui,&mut v,bounds,integer,reserve){slider_value=Some(v);changed=true;}}
-                for r in rows{ui.push_id(r.control,|ui|{let (v,c,d)=numeric(ui,r,rows.len()>1,limits,slider_value);values.push(v);changed|=c;reset|=d;});}
+                if let (Some((bounds,integer)),[r])=(slider,rows) {let mut v=r.shown();let reserve=64.0+if in_motion{24.0+ui.spacing().item_spacing.x}else{0.0};if layout::numeric_slider(ui,&mut v,bounds,integer,reserve){slider_value=Some(v);changed=true;}}
+                for r in rows{ui.push_id(r.control,|ui|{let (v,c,d)=numeric(ui,r,rows.len()>1,limits,if slider.is_some(){Some(slider_value.unwrap_or_else(||r.shown()))}else{slider_value});values.push(v);changed|=c;reset|=d;});}
                 if changed&&!reset && values.iter().zip(rows).any(|(v,r)|*v!=r.shown()){queue_values(ui,id,values.into_iter().map(Some).collect());}
             }
             if in_motion{
                 let keyed=rows.iter().all(|r|r.key);
-                let response=ui.small_button(if keyed{"◆"}else{"◇"}).on_hover_text("Set property key at this frame; right-click to remove keys or change easing");
+                let response=if slider.is_some(){ui.add_sized([24.0,ui.spacing().interact_size.y],egui::Button::new(if keyed{"◆"}else{"◇"}))}else{ui.small_button(if keyed{"◆"}else{"◇"})};let response=response.on_hover_text("Set property key at this frame; right-click to remove keys or change easing");
                 if response.clicked(){send_values(app,rows,&rows.iter().map(Row::shown).collect::<Vec<_>>());}
                 response.context_menu(|ui|{
                     if ui.button("Remove key at playhead").clicked(){app.run("element.remove_puppet_key",json!({"controls":controls}));ui.close();}
@@ -464,18 +464,13 @@ fn instance_values_for(app:&mut App,ui:&mut egui::Ui,e:&Element,only:Option<Targ
     let ElementKind::Symbol{symbol,playback,..}=&e.kind else{return};
     let Some(sym)=app.s.doc.library.iter().find(|s|s.id==*symbol&&puppet::ready(s))else{if !screen {ui.small("Puppet definition is unavailable or its label layer is incomplete.");}return};
     let Some(frame)=playback.puppet_phase else{return};let Some(phase)=puppet::phase(&sym.timeline,frame)else{if !screen {ui.small("Puppet phase is unavailable.");}return};
+    let visibility_id=egui::Id::unique(("puppet_onscreen_visible",app.s.object_document_id,app.s.scene,app.s.editing_symbol(),e.id.0));
     let overlay=if screen {
+        if !ui.data(|d|d.get_temp::<bool>(visibility_id).unwrap_or(true)) {return;}
         let Some(items)=layout::screen_entries(&phase.description,&sym.description) else{return};
         Some(items)
     } else {None};
     let selected_layer=app.s.selection.first().map(|(layer,_)|layer).unwrap_or(app.s.layer);
-    #[cfg(all(feature="python",not(target_arch="wasm32")))]
-    if !screen && (phase.description.contains("python:onChange") || sym.description.contains("python:onChange")) {
-        crate::theme::property_block(ui,"auto_evaluation","Auto · last evaluation", |ui| {
-            let message=anicraft_engine::doc::puppet_auto::last_auto(app.s.doc.puppet_session_id,symbol.0,frame,&[selected_layer.0,e.id.0]);
-            ui.monospace(message.as_deref().unwrap_or("No recorded auto call for this instance and phase"));
-        });
-    }
     let layer=app.s.timeline().layer(selected_layer);
     let motion=layer.and_then(|l|l.keyframe_at(app.s.frame)).and_then(|k|{
         let m=k.motion.as_ref()?;if k.elements.get(m.target_index(&k.elements)?)?.id!=e.id{return None;}Some((m,app.s.frame-k.start))
@@ -565,7 +560,7 @@ fn instance_values_for(app:&mut App,ui:&mut egui::Ui,e:&Element,only:Option<Targ
                 };
                 let id=ui.make_persistent_id(("puppet_layout_tab",app.s.object_document_id,symbol.0,e.id.0,frame));
                 let module = phase.python_source.clone();
-                if layout::show(app,ui,id,&tabs,in_motion,&module) {return;}
+                if layout::show(app,ui,id,&tabs,in_motion,&module,visibility_id) {return;}
             }
             Err(error) => {ui.small(format!("Puppet layout: {error}"));}
             Ok(None) => {}

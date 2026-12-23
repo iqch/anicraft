@@ -995,6 +995,7 @@ pub(crate) fn apply_layer_fx_to_pixmap_in_view(pm: &mut Pixmap, doc: Option<&Doc
     let _ = (clock.render_frame, clock.scene_position);
     let scale = if stage_to_pixel.is_finite() && stage_to_pixel > 0.0 { stage_to_pixel } else { 1.0 };
     for fx in fx_stack.iter().filter(|fx| fx.enabled) {
+        let _fx_time = anicraft_doc::render_perf::FX.start();
         match fx.package.as_str() {
             anicraft_doc::COMPOSECRAFT_FX_PACKAGE => {
                 #[cfg(not(target_arch = "wasm32"))]

@@ -101,3 +101,7 @@ Ctrl-click on an unchecked entry selects that entry alone, clearing selections i
 ## R255–R257 — Cutout and published channels
 
 Cutout on closed base/Debris removes the overlapping fill from both; strokes are unchanged and open bases retain the earlier behavior. Publish attachment numeric fields and supported RGBA components with P; see [Puppet controls](puppet-controls.md) and [current handoff](developer-handoff-r276.md).
+
+## R373–R374 — native Cutout rendering and appearance publication
+
+R373 implements mutual fill-mask subtraction for intersecting closed base and Cutout Debris in the native raster renderer, independent of paint color/opacity. Non-overlapping Debris remains visible and both strokes are retained. Open bases and lightweight outline preview retain their previous behavior. R374 extends base appearance publication; see [Puppet controls](puppet-controls.md).

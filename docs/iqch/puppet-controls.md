@@ -162,3 +162,11 @@ AC-R317 — Automatic Puppet callbacks honor the same local trust blobs as inter
 ## Unified Motion Editor (R365–R371)
 
 Published channels of the active phase are available alongside ordinary clip properties in the same Motion Editor. The R365–R366 separate editor modes are superseded by R367. The shared Channels filter, graph, key selection and ease editor operate on existing Puppet motion tracks; discrete channels hold values. R371 prevents display-time range clamping from creating keys during scrubbing. See [workflow and acceptance](motion-editor.md).
+
+## R374–R382 — appearance channels, Python editor and onscreen controls
+
+NURBS Appearance publication includes Closed, Fill enable/RGB, Stroke enable/RGB/width, Opacity, Corner join, Miter limit and End caps. Numeric/color tracks interpolate; Boolean and enum tracks are stepped. Color publication is limited to solid paints; enabling a missing paint starts with white.
+
+The Puppet frame Python editor is a non-modal in-app window; Save keeps it open. Its draft is scoped to the originating document and key, not the current selection. Clipboard shortcuts and context-menu commands use the shared text editing path. One module editor can be open at a time.
+
+The **Onscreen** toggle after All controls controls Stage widgets per Puppet instance across phases. Visibility and slider size are session-local. Drag the left grip to move a widget and its right edge to resize a slider; value and key diamond stay in the same row. The Auto · last evaluation panel was removed in R381, without removing automatic evaluation.

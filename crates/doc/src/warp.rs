@@ -3,12 +3,12 @@
 //! A [`Warp`] sits on a [`Shape`] (a bitmap on the stage is a shape filled with its image). It
 //! keeps the artwork's outline as it was drawn (`rest`), a mesh **resolution**, and the
 //! **pins**: each a point of the artwork as drawn (`rest`) and where it is now (`at`), both in
-//! the shape's own space. The mesh is not stored: it is a grid over the rest outline's bounds,
+//! the shape's own space. Alpha meshes store their topology. The default is a grid over the rest outline's bounds,
 //! `resolution` cells along the longer side (square-ish cells, each split into two triangles,
 //! the diagonals alternating so the grid has no preferred direction), so it is always the same
 //! for the same artwork.
 //!
-//! **Deformation** is the rigid moving-least-squares deformation of S. Schaefer, T. McPhail and
+//! **Classic** is the rigid moving-least-squares deformation of S. Schaefer, T. McPhail and
 //! J. Warren, *Image deformation using moving least squares* (SIGGRAPH 2006, §2.3), evaluated at
 //! the mesh's vertices: each vertex `v` moves by the rotation and translation that best carry
 //! the pins near it (weighted `1 / |p − v|²`) to where they are. It interpolates the pins
@@ -31,6 +31,12 @@
 //! command starts again from the shape as it now is ([`Warp::rebased`]). Pins tween between
 //! keyframes with the keyframe's easing (as bone poses do, ADR 0043): `evaluate` blends the
 //! pins and bends the rest outline, so a tween never accumulates drift.
+
+#[path = "warp_arap.rs"]
+mod arap;
+#[path = "warp_alpha.rs"]
+mod alpha;
+pub use alpha::AlphaMesh;
 
 use crate::Shape;
 use anicraft_geom::{Path, PathCmd, Vec2};
@@ -70,6 +76,19 @@ fn default_resolution() -> u32 {
     DEFAULT_RESOLUTION
 }
 
+/// Stored per mesh. Older files omit this field and retain rigid MLS.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WarpAlgorithm {
+    #[default]
+    Classic,
+    Arap,
+}
+
+impl WarpAlgorithm {
+    fn is_classic(&self) -> bool { *self == Self::Classic }
+}
+
 /// A warp mesh on a shape (see the module docs).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Warp {
@@ -79,18 +98,28 @@ pub struct Warp {
     /// Cells along the mesh's longer side ([`MIN_RESOLUTION`]..=[`MAX_RESOLUTION`]).
     #[serde(default = "default_resolution")]
     pub resolution: u32,
+    #[serde(default, skip_serializing_if = "WarpAlgorithm::is_classic")]
+    pub algorithm: WarpAlgorithm,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha: Option<Arc<AlphaMesh>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pins: Vec<Pin>,
+    #[serde(default = "default_bind_pins")]
+    pub bind_pins: bool,
+    #[serde(default)]
+    pub bind_contour: bool,
     /// Fingerprint of the outline the warp gave the shape ([`fingerprint`]).
     #[serde(default)]
     pub shown: u64,
 }
 
+fn default_bind_pins() -> bool { true }
+
 impl PartialEq for Warp {
     fn eq(&self, o: &Warp) -> bool {
         // Every field is named, so a new one cannot be left out of the comparison.
-        let Warp { rest, resolution, pins, shown } = self;
-        crate::arc_eq(rest, &o.rest) && *resolution == o.resolution && *pins == o.pins && *shown == o.shown
+        let Warp { rest, resolution, algorithm, alpha, pins, shown, bind_pins, bind_contour } = self;
+        *bind_pins == o.bind_pins && *bind_contour == o.bind_contour && crate::arc_eq(rest, &o.rest) && alpha == &o.alpha && *algorithm == o.algorithm && *resolution == o.resolution && *pins == o.pins && *shown == o.shown
     }
 }
 
@@ -340,6 +369,7 @@ pub fn anchor_count(path: &Path) -> usize {
 
 /// The bent mesh: the grid's vertices as drawn and where the pins carry them.
 struct Bent {
+    alpha: Option<Arc<AlphaMesh>>,
     grid: Grid,
     rest: Vec<Vec2>,
     shown: Vec<Vec2>,
@@ -365,6 +395,10 @@ impl Bent {
 
     /// `p` (as drawn) where the mesh carries it, and the triangle that did.
     fn map(&self, p: Vec2) -> (Vec2, [u32; 3]) {
+        if let Some(mesh) = &self.alpha {
+            let (tri, q) = mesh.locate(p);
+            return (self.through(tri, q) + (p-q), tri);
+        }
         let tri = self.grid.locate(p);
         (self.through(tri, p), tri)
     }
@@ -374,12 +408,37 @@ impl Warp {
     /// A warp of the outline `rest` with no pins.
     pub fn new(rest: Arc<Path>, resolution: u32) -> Warp {
         let shown = fingerprint(&rest);
-        Warp { rest, resolution: resolution.clamp(MIN_RESOLUTION, MAX_RESOLUTION), pins: Vec::new(), shown }
+        Warp { rest, alpha: None, algorithm: WarpAlgorithm::Classic, resolution: resolution.clamp(MIN_RESOLUTION, MAX_RESOLUTION), pins: Vec::new(), shown, bind_pins: true, bind_contour: false }
     }
 
     /// Every pin where it was placed: the artwork shows as drawn.
     pub fn at_rest(&self) -> bool {
         self.pins.iter().all(|p| p.at == p.rest)
+    }
+
+    /// Bounded contour constraints, separate from authored pins.
+    pub fn contour_sites(&self) -> Vec<Vec2> {
+        let points: Vec<Vec2> = if let Some(mesh) = &self.alpha {
+            let mut edges = std::collections::BTreeMap::new();
+            for &[a,b,c] in &mesh.tris {
+                for (u,v) in [(a,b),(b,c),(c,a)] { *edges.entry((u.min(v),u.max(v))).or_insert(0u32) += 1; }
+            }
+            let ids: std::collections::BTreeSet<_> = edges.into_iter().filter(|(_,n)| *n == 1).flat_map(|((a,b),_)| [a,b]).collect();
+            ids.into_iter().filter_map(|i| mesh.vertices.get(i as usize).copied()).collect()
+        } else {
+            self.rest.flatten(&anicraft_geom::Affine::IDENTITY, 2.0).into_iter().flat_map(|p| p.points).collect()
+        };
+        let step = points.len().div_ceil(128).max(1);
+        let mut out: Vec<Vec2> = Vec::new();
+        for p in points.into_iter().step_by(step) {
+            if !self.pins.iter().any(|q| q.rest.distance(p) < PIN_SPACING) && !out.iter().any(|q| q.distance(p) < PIN_SPACING) { out.push(p); }
+        }
+        out
+    }
+
+    pub fn contour_constraints(&self) -> Vec<Pin> {
+        let bent = if self.at_rest() { None } else { self.bent() };
+        self.contour_sites().into_iter().enumerate().map(|(i, rest)| Pin { id: PinId(u64::MAX - i as u64), rest, at: bent.as_ref().map_or(rest, |b| b.map(rest).0) }).collect()
     }
 
     pub fn pin(&self, id: PinId) -> Option<&Pin> {
@@ -392,16 +451,23 @@ impl Warp {
 
     fn bent(&self) -> Option<Bent> {
         let grid = self.grid()?;
-        let rest = grid.vertices();
+        let alpha = self.alpha.clone().filter(|m|m.valid());
+        let rest = alpha.as_ref().map_or_else(||grid.vertices(), |m|m.vertices.clone());
         let pins: Vec<(Vec2, Vec2)> = self.pins.iter().map(|p| (p.rest, p.at)).collect();
-        let shown = if self.at_rest() { rest.clone() } else { rest.iter().map(|&v| mls_rigid(&pins, v)).collect() };
-        Some(Bent { grid, rest, shown })
+        let classic = || rest.iter().map(|&v| mls_rigid(&pins, v)).collect::<Vec<_>>();
+        let shown = if self.at_rest() { rest.clone() } else {
+            match self.algorithm {
+                WarpAlgorithm::Classic => classic(),
+                WarpAlgorithm::Arap => arap::solve(grid, &rest, &pins, alpha.as_ref()).unwrap_or_else(classic),
+            }
+        };
+        Some(Bent { grid, rest, shown, alpha })
     }
 
     /// The mesh as it shows (`None` for an outline with no extent).
     pub fn mesh(&self) -> Option<WarpMesh> {
         let b = self.bent()?;
-        Some(WarpMesh { tris: b.grid.triangles(), rest: b.rest, shown: b.shown })
+        Some(WarpMesh { tris: b.alpha.as_ref().map_or_else(||b.grid.triangles(), |m|m.tris.clone()), rest: b.rest, shown: b.shown })
     }
 
     /// Where point `p` of the artwork as drawn shows now.
@@ -412,14 +478,33 @@ impl Warp {
         self.bent().map_or(p, |b| b.map(p).0)
     }
 
+    /// Before the first pin, the outline still uses ordinary layer skinning.
+    /// Approximate its inverse with a bounded grid, then use the exact pin
+    /// transform to place the new handle under the pointer.
+    pub fn first_pin_site(&self, rig: &crate::armature::LayerPinRig, xf: anicraft_geom::Affine, rule: anicraft_geom::FillRule, p: Vec2) -> Option<Vec2> {
+        let grid = Grid::of(&self.rest, 10)?;
+        let mut probe = self.clone();
+        probe.pins = grid.vertices().into_iter().enumerate().map(|(i, rest)| Pin { id: PinId(i as u64), rest, at: rest }).collect();
+        let posed = rig.posed(&probe, xf, rule);
+        for tri in grid.triangles().into_iter().rev() {
+            let [a, b, c] = tri.map(|i| posed.pins[i as usize]);
+            let Some((u, v, w)) = barycentric(a.at, b.at, c.at, p) else { continue };
+            if u.min(v).min(w) >= -1e-4 {
+                let site = a.rest * u + b.rest * v + c.rest * w;
+                if site.is_finite() { return Some(site); }
+            }
+        }
+        self.unmap(p)
+    }
+
     /// The point of the artwork as drawn that shows at `p` (the topmost triangle there, as the
     /// mesh draws); `None` off the mesh.
     pub fn unmap(&self, p: Vec2) -> Option<Vec2> {
         let b = self.bent()?;
-        if self.at_rest() {
+        if self.at_rest() && b.alpha.is_none() {
             return (p.x >= b.grid.min.x && p.x <= b.grid.max.x && p.y >= b.grid.min.y && p.y <= b.grid.max.y).then_some(p);
         }
-        let tris = b.grid.triangles();
+        let tris = b.alpha.as_ref().map_or_else(||b.grid.triangles(), |m|m.tris.clone());
         for tri in tris.iter().rev() {
             let [(ra, sa), (rb, sb), (rc, sc)] = tri.map(|i| b.at(i));
             let Some((l0, l1, l2)) = barycentric(sa, sb, sc, p) else { continue };
@@ -438,7 +523,7 @@ impl Warp {
             return self.rest.clone();
         }
         match self.bent() {
-            Some(b) => Arc::new(bend(&self.rest, &b)),
+            Some(b) => Arc::new(match &b.alpha { Some(m) => m.outline(&b.shown), None => bend(&self.rest, &b) }),
             None => self.rest.clone(),
         }
     }
@@ -452,6 +537,9 @@ impl Warp {
     /// where they show: they are its new rest, so nothing moves.
     pub fn rebased(&self, path: Arc<Path>) -> Warp {
         let mut w = Warp::new(path, self.resolution);
+        w.algorithm = self.algorithm;
+        w.bind_pins = self.bind_pins;
+        w.bind_contour = self.bind_contour;
         w.pins = self.pins.iter().map(|p| Pin { id: p.id, rest: p.at, at: p.at }).collect();
         w
     }
@@ -478,6 +566,7 @@ impl Warp {
         if self.grid().is_none() || anchor_count(&self.rest) > MAX_WARP_POINTS {
             return false;
         }
+        if self.alpha.as_ref().is_some_and(|m| !m.valid()) { return false; }
         self.resolution = self.resolution.clamp(MIN_RESOLUTION, MAX_RESOLUTION);
         let near = |v: Vec2| v.is_finite() && v.x.abs() <= MAX_EXTENT && v.y.abs() <= MAX_EXTENT;
         let mut seen = Vec::with_capacity(self.pins.len());

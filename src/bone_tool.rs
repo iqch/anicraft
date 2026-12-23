@@ -483,6 +483,18 @@ pub fn tpose_joint_drag(app: &mut App, xf: Xf, press: Pos2, subtree: bool) -> Op
     Some(Drag::BoneRestJoint { bone, end, subtree, offset })
 }
 
+fn rest_bone_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
+    let (layer, bone, Part::Body) = hit(app, xf, press)? else { return None; };
+    let l = app.s.timeline().layer(layer)?;
+    let rig = l.bone_data_at(app.s.frame)?;
+    if !rig.is_layer_rig() || !rig.t_pose || l.keyframe_starting_at(app.s.frame).is_none() { return None; }
+    let head = rig.bone(bone)?.head;
+    let cursor = xf.to_stage(press);
+    select(app, layer, Some(bone));
+    app.s.begin_gesture(tr_noop!("Rotate Rest Bone"));
+    Some(Drag::BoneRestRotate { bone, pivot: pos2(head.x, head.y), last: pos2(cursor.x, cursor.y) })
+}
+
 fn legacy_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Drag {
     if let Some(d) = falloff_drag_start(app, xf, press) { return d; }
     if let Some((layer, parent, Part::End)) = hit(app, xf, press) {
@@ -534,6 +546,7 @@ pub fn drag_start(app: &mut App, xf: Xf, press: Pos2, subtree: bool) -> Drag {
     if let Some(d) = pushup_radius_drag_start(app, xf, press) { return d; }
     if let Some(d) = falloff_drag_start(app, xf, press) { return d; }
     if let Some(d) = tpose_joint_drag(app, xf, press, false) { return d; }
+    if let Some(d) = rest_bone_drag_start(app, xf, press) { return d; }
     Drag::None
 }
 
@@ -759,6 +772,7 @@ pub fn select_drag_start(app: &mut App, xf: Xf, press: Pos2) -> Option<Drag> {
         app.s.begin_gesture(tr_noop!("Pose Joint"));
         return Some(Drag::JointPose { layer, joint, offset: egui::vec2(world.x - pressed.x, world.y - pressed.y) });
     }
+    if let Some(d) = rest_bone_drag_start(app, xf, press) { return Some(d); }
     // In LayerRig animation mode, the body rotates only that bone. It must
     // not be passed to bone.solve, which would pull its end with IK instead.
     if let Some((layer, bone, Part::Body)) = hit(app, xf, press) {
@@ -840,6 +854,14 @@ pub fn drag_to(app: &mut App, drag: &mut Drag, c: Pos2) {
                 }
             }
             *last = c;
+        }
+        Drag::BoneRestRotate { bone, pivot, last } => {
+            let previous = *last - *pivot;
+            let next = c - *pivot;
+            if previous.length_sq() > 1e-6 && next.length_sq() > 1e-6 {
+                let delta = (previous.x * next.y - previous.y * next.x).atan2(previous.dot(next));
+                if delta.is_finite() && delta.abs() > 1e-7 && app.run("bone.rotate_rest_branch", json!({"bone":bone.0,"rotate_by":delta.to_degrees()})).is_some() { *last = c; }
+            }
         }
         Drag::BoneRotate { bone, pivot, last } => {
             let previous = *last - *pivot;
@@ -1130,8 +1152,37 @@ fn reset_target(app: &App) -> Option<(serde_json::Value, bool)> {
     Some((json!({"layer":lid.0,"clip":clip.0}), ready(tl.layer(lid)?) && !owner.t_pose && unique))
 }
 
+pub struct MirrorPick {
+    pub document: u64,
+    pub scene: usize,
+    pub editing: Vec<anicraft_engine::editing::EditLevel>,
+    pub frame: u32,
+    pub layer: LayerId,
+    pub bone: BoneId,
+    pub origin: Vec2,
+}
+
+pub fn topology_menu(app: &mut App, ui: &mut egui::Ui) -> bool {
+    let Some(id) = app.bone_sel else { return false; };
+    let Some((layer, origin, ready)) = app.s.timeline().layers.iter().find_map(|l| {
+        let arm = l.bone_data_at(app.s.frame)?;
+        let bone = arm.bone(id)?;
+        (arm.is_layer_rig() && arm.t_pose).then_some((l.id,bone.head,!l.locked && !app.s.timeline().locked_by_folder(l.id) && l.keyframe_starting_at(app.s.frame).is_some()))
+    }) else { return false; };
+    let ready = ready && app.s.puppet_child_target().is_none();
+    if ui.add_enabled(ready,egui::Button::new(tr!("Split"))).clicked() {
+        app.run("bone.split",json!({"bone":id.0})); ui.close();
+    }
+    if ui.add_enabled(ready,egui::Button::new(tr!("Mirror"))).clicked() {
+        app.bone_mirror = Some(MirrorPick { document:app.s.object_document_id,scene:app.s.scene,editing:app.s.editing.clone(),frame:app.s.frame,layer,bone:id,origin });
+        app.status_ok(tr!("Choose the second point of the mirror axis. Escape cancels.")); ui.close();
+    }
+    true
+}
+
 pub fn reset_button(app: &mut App, ui: &mut egui::Ui) -> bool {
     let Some((mut params, enabled)) = reset_target(app) else { return false; };
+    if app.bone_sel.is_some_and(|id| app.s.timeline().layers.iter().any(|l| l.bone_data_at(app.s.frame).is_some_and(|a| a.t_pose && a.bone(id).is_some()))) { return false; }
     if ui.add_enabled(enabled, egui::Button::new(tr!("Reset to T-pose")))
         .on_hover_text(tr!("Reset this branch and its effectors at the current key. Hold Ctrl to reset only the selected target. Rest geometry and other keys are unchanged.")).clicked() {
         params["subtree"] = json!(!ui.input(|i| i.modifiers.ctrl));
@@ -1287,6 +1338,7 @@ struct PreviewResult {
     key: PreviewKey,
     controls: Vec<(Vec2, anicraft_engine::doc::skin::Binding)>,
     native_controls: Vec<(usize, Vec2)>,
+    pin_controls: Vec<(usize, Vec2)>,
 }
 
 struct PreviewTask {
@@ -1350,10 +1402,28 @@ fn preview_task(app: &App, key: PreviewKey) -> Option<PreviewTask> {
 fn calculate_preview(task: PreviewTask) -> PreviewResult {
     let mut controls = Vec::new();
     let mut native_controls = Vec::new();
+    let mut pin_controls = Vec::new();
     let regions = anicraft_engine::doc::skin::BindRegionFields::new(&task.arm);
     if let Some((_, elements)) = evaluate_layer_elements(&task.host, task.key.frame) {
         for element in elements.iter() {
             if let ElementKind::Shape(shape) = &element.kind {
+                if let Some(warp) = shape.live_warp() {
+                    if warp.bind_pins {
+                    let (sites, bindings) = armature::warp_pin_bindings(warp, element.transform, shape.fill_rule, &task.segments, &task.captures, task.method, task.harmonic_iterations, &regions);
+                    let start = controls.len();
+                    pin_controls.extend(warp.pins.iter().enumerate().map(|(i, pin)| (start + i, element.transform.apply(pin.at))));
+                    controls.extend(sites.into_iter().zip(bindings));
+                    }
+                    if warp.bind_contour {
+                        let mut probe = warp.clone();
+                        probe.pins = warp.contour_constraints();
+                        let (sites, bindings) = armature::warp_pin_bindings(&probe, element.transform, shape.fill_rule, &task.segments, &task.captures, task.method, task.harmonic_iterations, &regions);
+                        let start = controls.len();
+                        pin_controls.extend(probe.pins.iter().enumerate().map(|(i, pin)| (start + i, element.transform.apply(pin.at))));
+                        controls.extend(sites.into_iter().zip(bindings));
+                    }
+                    continue;
+                }
                 let mut bindings = if task.method == armature::SkinningMethod::Harmonic {
                     anicraft_engine::doc::skin::harmonic_path_bindings_with_capture(&shape.path, &element.transform, shape.fill_rule, shape.fill.is_some(), shape.stroke.as_ref().map(|s| s.width), &task.segments, &task.captures, task.harmonic_iterations, task.harmonic_open_width)
                 } else if shape.fill.is_some() {
@@ -1380,14 +1450,14 @@ fn calculate_preview(task: PreviewTask) -> PreviewResult {
         }));
         controls.extend(sites.into_iter().zip(bindings));
     }
-    PreviewResult { key: task.key, controls, native_controls }
+    PreviewResult { key: task.key, controls, native_controls, pin_controls }
 }
 
 fn current_preview(app: &App, painter: &egui::Painter) -> Option<std::sync::Arc<PreviewResult>> {
     let timeline = app.s.timeline();
     let puppet = crate::puppet_ui::active_context(app, painter.ctx());
     let eligible = |layer: &Layer| layer.is_layer_rig() && layer.visible && tool_accepts_layer(app, layer)
-        && layer.bone_data_at(app.s.frame).is_some_and(|arm| arm.t_pose || (puppet && (app.bone_sel.is_some_and(|id| arm.bone(id).is_some()) || app.bone_multi.iter().any(|id| arm.bone(*id).is_some()))));
+        && layer.bone_data_at(app.s.frame).is_some_and(|arm| arm.t_pose || ((puppet || matches!(app.tool, Tool::Bone | Tool::Bind | Tool::Select)) && (app.bone_sel.is_some_and(|id| arm.bone(id).is_some()) || app.bone_multi.iter().any(|id| arm.bone(*id).is_some()))));
     let layer = timeline.layers.iter().filter(|layer| eligible(layer.as_ref())).find(|layer| layer.id == app.s.layer || layer.parent == Some(app.s.layer))
         .or_else(|| timeline.layers.iter().find(|layer| eligible(layer.as_ref())))?;
     PREVIEW.with(|cell| {
@@ -1467,7 +1537,7 @@ fn draw_selected_weights(app: &App, painter: &egui::Painter, xf: Xf) {
         ))
     }).collect();
     let puppet = crate::puppet_ui::active_context(app, painter.ctx());
-    let posed = puppet && !arm.t_pose;
+    let posed = !arm.t_pose;
     let pose = posed.then(|| anicraft_engine::doc::layer_rig_pose(&app.s.doc, app.s.timeline(), app.s.timeline().layer(preview.key.layer).unwrap(), app.s.timeline().layer(preview.key.layer).and_then(|l| l.parent).unwrap_or(preview.key.layer), app.s.frame));
     let matrices = pose.as_ref().map(|pose| armature::place(arm, &[], pose));
     let circles = pose.as_ref().map(|pose| armature::pushup_circles(arm, &[], pose)).unwrap_or_default();
@@ -1475,23 +1545,29 @@ fn draw_selected_weights(app: &App, painter: &egui::Painter, xf: Xf) {
     let mut hover = None;
     let mut hover_distance = 8.0f32;
     let mut native = preview.native_controls.iter().peekable();
+    let mut pins = preview.pin_controls.iter().peekable();
+    let pin_space = app.s.timeline().layer(preview.key.layer).and_then(|l| l.parent).map(|host| app.s.timeline().rig_space(host, app.s.frame, app.s.doc.stage.fps));
     for (index, (point, binding)) in preview.controls.iter().take(16_384).enumerate() {
         let mut point = point;
         if native.peek().is_some_and(|entry| entry.0 == index) {
             if let Some((_, cv)) = native.next() { if puppet { point = cv; } }
         }
         if !point.is_finite() { continue; }
-        let mut position = *point;
+        let pin = if pins.peek().is_some_and(|entry| entry.0 == index) { pins.next().map(|(_, at)| *at) } else { None };
+        let mut position = pin.unwrap_or(*point);
+        let mut rest_position = *point;
+        let authored = position;
         if let Some(matrices) = &matrices {
             for &anicraft_engine::doc::skin::Influence(id, weight) in &binding.bones {
                 if let Some(matrix) = arm.bone(id).and_then(|bone| matrices.get(&bone.child)) {
-                    position = position + (matrix.apply(*point) - *point) * weight;
+                    position = position + (matrix.apply(authored) - authored) * weight;
+                    rest_position = rest_position + (matrix.apply(*point) - *point) * weight;
                 }
             }
-            position = position + armature::pushup_displacement(&circles, position);
+            position = position + armature::pushup_displacement(&circles, if pin.is_some() { rest_position } else { position });
         }
-        let at = xf.to_screen(position);
-        if puppet && !infos.is_empty() {
+        let at = xf.to_screen(if pin.is_some() { pin_space.as_ref().map_or(position, |space| space.apply(position)) } else { position });
+        if (puppet || pin.is_some()) && !infos.is_empty() {
             if let Some(pointer) = pointer {
                 let distance = pointer.distance(at);
                 if distance < hover_distance { hover_distance = distance; hover = Some((at, binding)); }
@@ -1522,7 +1598,7 @@ fn draw_selected_weights(app: &App, painter: &egui::Painter, xf: Xf) {
             blue += weight * mix(first.b(), last.b());
         }
         if total <= 0.0 {
-            if puppet { painter.circle_stroke(at, 2.5, Stroke::new(1.0, fade_guide(Color32::GRAY, arm.display_opacity))); }
+            if puppet || pin.is_some() { painter.circle_stroke(at, 2.5, Stroke::new(1.0, fade_guide(Color32::GRAY, arm.display_opacity))); }
             continue;
         }
         let clamped = total.clamp(0.0, 1.0);
@@ -1533,7 +1609,7 @@ fn draw_selected_weights(app: &App, painter: &egui::Painter, xf: Xf) {
             (blue * inv).round().clamp(0.0, 255.0) as u8,
             255,
         );
-        let radius = 2.5 + 4.0 * clamped;
+        let radius = if pin.is_some() { 4.5 } else { 2.5 } + 4.0 * clamped;
         painter.circle_filled(at, radius, fade_guide(color, arm.display_opacity));
         painter.circle_stroke(at, radius, Stroke::new(0.75, fade_guide(Color32::BLACK, arm.display_opacity)));
     }

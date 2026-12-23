@@ -1291,18 +1291,46 @@ fn layer_rig_rest_anchor(arm: &Armature, b: &Bone) -> Vec2 {
     )
 }
 
+// Topology stays fixed during a solve. Keep the first outgoing bone as
+// the shared root driver even when solving a different branch.
+#[derive(Clone, Copy)]
+struct RigStep<'a> {
+    bone: &'a Bone,
+    driver: &'a Bone,
+    root: bool,
+}
+
+impl<'a> RigStep<'a> {
+    fn new(arm: &'a Armature, bone: &'a Bone) -> Self {
+        let incoming = arm.bone_into(bone.parent).filter(|b| b.layer_joint);
+        let driver = incoming.or_else(|| arm.bones.iter().find(|b| b.layer_joint && b.parent == bone.parent)).unwrap_or(bone);
+        Self { bone, driver, root: incoming.is_none() }
+    }
+
+    fn anchor(self) -> Vec2 {
+        if self.root { self.driver.head } else { self.driver.tail }
+    }
+
+    fn slide(self, pose: &Pose) -> Vec2 {
+        if self.root { self.driver.allow_slide(pose.slide(self.driver.id)) } else { Vec2::ZERO }
+    }
+}
+
 fn layer_rig_joint(arm: &Armature, b: &Bone, wp: &Affine, pose: &Pose) -> (Vec2, Affine, Vec2) {
-    let incoming = arm.bone_into(b.parent).filter(|parent| parent.layer_joint);
-    let anchor = layer_rig_rest_anchor(arm, b);
-    let slide = if incoming.is_some() { Vec2::ZERO } else {
-        let first = arm.bones.iter().find(|candidate| candidate.layer_joint && candidate.parent == b.parent).unwrap_or(b);
-        first.allow_slide(pose.slide(first.id))
-    };
+    place_step(RigStep::new(arm, b), wp, pose)
+}
+
+fn place_step(step: RigStep<'_>, wp: &Affine, pose: &Pose) -> (Vec2, Affine, Vec2) {
+    let b = step.bone;
+    let anchor = step.anchor();
+    let slide = step.slide(pose);
+    let turn = pose.0.iter().find(|v| v.bone == step.driver.id)
+        .map_or(0.0, |v| if step.root { v.root_turn } else { v.turn });
     let offset = slide_step(wp, slide);
     let center = wp.apply(anchor) + offset;
     // LayerRig's rest coordinates are in a single stage space; the bone's
     // rest transform cannot provide an alternative disconnected topology.
-    let child = turn_about(center, b.allow(pose.angle(b.id)) + pose.joint_rotation(arm, b.parent)).mul(&Affine::translate(offset.x, offset.y).mul(wp));
+    let child = turn_about(center, b.allow(pose.angle(b.id)) + turn).mul(&Affine::translate(offset.x, offset.y).mul(wp));
     (center, child, slide)
 }
 
@@ -1423,20 +1451,104 @@ pub(crate) fn active_layer_pushups(arm: &Armature, pose: &Pose) -> Vec<BoneAt> {
     circles
 }
 
+/// Rest-space weights shared by deformation and the binding inspector.
+pub fn warp_pin_bindings(warp: &crate::warp::Warp, xf: Affine, rule: anicraft_geom::FillRule, segments: &[(BoneId, Vec2, Vec2)], captures: &[skin::Capture], method: SkinningMethod, iterations: u16, regions: &skin::BindRegionFields) -> (Vec<Vec2>, Vec<skin::Binding>) {
+        let sites: Vec<_> = warp.pins.iter().map(|p| xf.apply(p.rest)).collect();
+        let contours = warp.rest.flatten(&xf, 0.75);
+        let mut bindings = match method {
+            SkinningMethod::Geodesic => skin::surface_geodesic_with_capture(&sites, &contours, rule, segments, captures),
+            SkinningMethod::Harmonic => skin::surface_harmonic_with_capture(&sites, &contours, rule, segments, captures, iterations),
+        }.unwrap_or_else(|| skin::geodesic_polyline_bindings_with_capture(&sites, segments, false, captures));
+        // A surface solve can succeed while leaving sites outside its sampled domain unbound.
+        // Fall back per site, before explicit Bind Regions (which may intentionally zero weights).
+        if bindings.len() != sites.len() || bindings.iter().any(|b| b.bones.is_empty()) {
+            let fallback = skin::geodesic_polyline_bindings_with_capture(&sites, segments, false, captures);
+            if bindings.len() != sites.len() { bindings = fallback; }
+            else { for (b, f) in bindings.iter_mut().zip(fallback) { if b.bones.is_empty() { *b = f; } } }
+        }
+        regions.apply(sites.iter().copied(), &mut bindings);
+    (sites, bindings)
+}
+
+/// Immutable layer-local skinning data, also used by the Asset Warp overlay
+/// and commands so the editor and the renderer agree on pin positions.
+pub struct LayerPinRig {
+    segments: Vec<(BoneId, Vec2, Vec2)>,
+    captures: Vec<skin::Capture>,
+    transforms: HashMap<BoneId, Affine>,
+    circles: Vec<BoneAt>,
+    regions: skin::BindRegionFields,
+    method: SkinningMethod,
+    iterations: u16,
+}
+
+impl LayerPinRig {
+    pub fn at(doc: &crate::Document, tl: &crate::Timeline, layer: crate::LayerId, frame: u32) -> Option<Self> {
+        let bones = tl.bone_sublayer(layer)?;
+        let (arm, pose) = crate::eval::scoped_skeleton(doc, tl, bones, layer, frame, None)?;
+        Self::new(&arm, &pose)
+    }
+
+    fn new(arm: &Armature, pose: &Pose) -> Option<Self> {
+        if arm.t_pose { return None; }
+        let segments = layer_segments(arm);
+        if segments.is_empty() { return None; }
+        let placed = place(arm, &[], pose);
+        let transforms: HashMap<_, _> = arm.bones.iter().filter(|b| b.layer_joint)
+            .filter_map(|b| placed.get(&b.child).copied().map(|m| (b.id, m))).collect();
+        let circles = active_layer_pushups(arm, pose);
+        if circles.is_empty() && transforms.values().all(|m| *m == Affine::IDENTITY) { return None; }
+        Some(Self { segments, captures: layer_captures(arm), transforms, circles,
+            regions: skin::BindRegionFields::new(arm), method: arm.skinning_method, iterations: arm.harmonic_iterations })
+    }
+
+    // Weights belong to the rest sites. Transform the animated pin, including
+    // its hand-authored offset. Push-up translates the pin's local frame.
+    pub fn pin_maps(&self, warp: &crate::warp::Warp, xf: Affine, rule: anicraft_geom::FillRule) -> Vec<Affine> {
+        let Some(inv) = xf.inverse() else { return vec![Affine::IDENTITY; warp.pins.len()] };
+        if !warp.bind_pins { return vec![Affine::IDENTITY; warp.pins.len()]; }
+        if warp.pins.is_empty() { return Vec::new(); }
+        let (sites, bindings) = warp_pin_bindings(warp, xf, rule, &self.segments, &self.captures, self.method, self.iterations, &self.regions);
+        sites.into_iter().zip(bindings).map(|(site, binding)| {
+            let mut blend = Affine::IDENTITY;
+            for skin::Influence(id, weight) in binding.bones {
+                if let Some(m) = self.transforms.get(&id) {
+                    for i in 0..6 { blend.m[i] += weight * (m.m[i] - Affine::IDENTITY.m[i]); }
+                }
+            }
+            let shift = pushup_displacement(&self.circles, blend.apply(site));
+            blend.m[4] += shift.x;
+            blend.m[5] += shift.y;
+            if blend == Affine::IDENTITY { return blend; }
+            let local = inv.mul(&blend).mul(&xf);
+            if local.is_finite() { local } else { Affine::IDENTITY }
+        }).collect()
+    }
+
+    pub fn posed(&self, warp: &crate::warp::Warp, xf: Affine, rule: anicraft_geom::FillRule) -> crate::warp::Warp {
+        let mut result = warp.clone();
+        for (pin, map) in result.pins.iter_mut().zip(self.pin_maps(warp, xf, rule)) {
+            let at = map.apply(pin.at);
+            if at.is_finite() { pin.at = at; }
+        }
+        if warp.bind_contour {
+            let mut probe = warp.clone();
+            probe.bind_pins = true;
+            probe.pins = warp.contour_constraints();
+            let maps = self.pin_maps(&probe, xf, rule);
+            for (mut pin, map) in probe.pins.into_iter().zip(maps) {
+                let at = map.apply(pin.at);
+                if at.is_finite() { pin.at = at; result.pins.push(pin); }
+            }
+        }
+        result
+    }
+}
+
 pub(crate) fn apply_layer_rig(arm: &Armature, elements: &mut [Arc<Element>], pose: &Pose) -> bool {
-    // T-pose edits author original geometry. No skin or Pushup evaluation
-    // belongs in the interactive rendering path while editing rest shape.
-    if arm.t_pose { return false; }
-    let segments = layer_segments(arm);
-    if segments.is_empty() { return false; }
-    let captures = layer_captures(arm);
-    let placed = place(arm, &[], pose);
-    let transforms: HashMap<BoneId, Affine> = arm.bones.iter().filter(|b| b.layer_joint)
-        .filter_map(|b| placed.get(&b.child).copied().map(|m| (b.id, m))).collect();
-    let circles = active_layer_pushups(arm, pose);
+    let Some(rig) = LayerPinRig::new(arm, pose) else { return false };
+    let LayerPinRig { segments, captures, transforms, circles, regions, .. } = &rig;
     let active_pushups = !circles.is_empty();
-    if transforms.values().all(|m| *m == Affine::IDENTITY) && !active_pushups { return false; }
-    let regions = skin::BindRegionFields::new(arm);
     let deform = |element: &mut Arc<Element>| {
         let mut changed = false;
         // A referenced clip is an independent controller even when authored
@@ -1446,17 +1558,28 @@ pub(crate) fn apply_layer_rig(arm: &Armature, elements: &mut [Arc<Element>], pos
         match &element.kind {
             crate::ElementKind::Shape(shape) => {
                 let Some(inv) = original.inverse() else { return false };
+                // A live pinned mesh owns the outline AND the bitmap UVs.
+                // Never pass its bent outline through ordinary vertex skinning.
+                if let Some(warp) = shape.live_warp() {
+                    let posed = rig.posed(warp, original, shape.fill_rule);
+                    if posed.pins == warp.pins { return false; }
+                    if let crate::ElementKind::Shape(sh) = &mut Arc::make_mut(element).kind {
+                        sh.set_warp(posed);
+                        return true;
+                    }
+                    return false;
+                }
                 let mut skin = skin::Skin::new(element.id, shape.path.clone());
                 skin.points = if arm.skinning_method == SkinningMethod::Harmonic {
-                    skin::harmonic_path_bindings_with_capture(&skin.rest, &original, shape.fill_rule, shape.fill.is_some(), shape.stroke.as_ref().map(|s| s.width), &segments, &captures, arm.harmonic_iterations, arm.harmonic_open_width)
+                    skin::harmonic_path_bindings_with_capture(&skin.rest, &original, shape.fill_rule, shape.fill.is_some(), shape.stroke.as_ref().map(|s| s.width), segments, captures, arm.harmonic_iterations, arm.harmonic_open_width)
                 } else if shape.fill.is_some() {
-                    skin::geodesic_filled_path_bindings_with_capture(&skin.rest, &original, shape.fill_rule, &segments, &captures)
-                } else { skin::geodesic_path_bindings_with_capture(&skin.rest, &original, &segments, &captures) };
+                    skin::geodesic_filled_path_bindings_with_capture(&skin.rest, &original, shape.fill_rule, segments, captures)
+                } else { skin::geodesic_path_bindings_with_capture(&skin.rest, &original, segments, captures) };
                 let local_matrices: HashMap<BoneId, Affine> = transforms.iter().map(|(id, m)| (*id, inv.mul(m).mul(&original))).collect();
                 regions.apply(skin::anchors(&skin.rest).into_iter().map(|p| original.apply(p)), &mut skin.points);
                 let bent = skin::deform_with_matrices(&skin, &local_matrices);
                 let bent = if active_pushups {
-                    let remap = |p: Vec2| { let q = original.apply(p); inv.apply(q + pushup_displacement(&circles, q)) };
+                    let remap = |p: Vec2| { let q = original.apply(p); inv.apply(q + pushup_displacement(circles, q)) };
                     Arc::new(anicraft_geom::Path { cmds: bent.cmds.iter().map(|c| match *c {
                         anicraft_geom::PathCmd::MoveTo(p) => anicraft_geom::PathCmd::MoveTo(remap(p)),
                         anicraft_geom::PathCmd::LineTo(p) => anicraft_geom::PathCmd::LineTo(remap(p)),
@@ -1672,23 +1795,52 @@ pub fn solve(arm: &Armature, elements: &[Arc<Element>], pose: &Pose, id: BoneId,
     solve_limited(arm, elements, pose, id, local, target, IK_SWEEPS)
 }
 
+// Include fixed ancestors above the movable chain. Constraints still
+// see the entire rig, but only ancestors contribute to this endpoint.
+fn ik_endpoint<'a>(arm: &'a Armature, elements: &'a [Arc<Element>], bone: &'a Bone, local: Vec2)
+    -> impl Fn(&Pose) -> Option<(HashMap<ElementId, Affine>, Vec2)> + 'a
+{
+    let path = if bone.layer_joint && elements.is_empty() {
+        let chain = arm.chain(bone.id);
+        if chain.iter().all(|b| b.layer_joint) && chain.last().is_some_and(|b| arm.bone_into(b.parent).is_none()) {
+            chain.into_iter().rev().map(|b| RigStep::new(arm, b)).collect::<Vec<_>>()
+        } else { Vec::new() }
+    } else { Vec::new() };
+    move |pose| {
+        if path.is_empty() {
+            let world = place(arm, elements, pose);
+            let endpoint = world.get(&bone.child)?.apply(local);
+            return Some((world, endpoint));
+        }
+        let resolved = arm.constrained_pose(pose);
+        let mut world = HashMap::with_capacity(path.len());
+        let mut wp = Affine::IDENTITY;
+        for &step in &path {
+            world.insert(step.bone.parent, wp);
+            wp = place_step(step, &wp, &resolved).1;
+            if !wp.is_finite() { return None; }
+        }
+        Some((world, wp.apply(local)))
+    }
+}
+
 /// Bounded IK for procedural effectors. The same continuity-aware solver is used for interactive
 /// drags and for clip-driven targets, but procedural evaluations have a smaller iteration budget.
 pub fn solve_limited(arm: &Armature, elements: &[Arc<Element>], pose: &Pose, id: BoneId, local: Vec2, target: Vec2, max_sweeps: usize) -> Option<Solved> {
+    solve_limited_with_links(arm, elements, pose, id, local, target, max_sweeps, &arm.angle_links)
+}
+
+pub(crate) fn solve_limited_with_links(arm: &Armature, elements: &[Arc<Element>], pose: &Pose, id: BoneId, local: Vec2, target: Vec2, max_sweeps: usize, links: &[AngleLink]) -> Option<Solved> {
     let bone = arm.bone(id)?;
     if !(local.x.is_finite() && local.y.is_finite() && target.x.is_finite() && target.y.is_finite()) {
         return None;
     }
     let chain = movable_chain(arm, id);
-    let effector = |candidate: &Pose| -> Option<(HashMap<ElementId, Affine>, Vec2)> {
-        let world = place(arm, elements, candidate);
-        let endpoint = world.get(&bone.child)?.apply(local);
-        Some((world, endpoint))
-    };
+    let effector = ik_endpoint(arm, elements, bone, local);
     let reference = pose.allowed(arm);
-    effector(&reference)?;
+    let start = effector(&reference)?.1;
     if chain.is_empty() {
-        let error = effector(&reference)?.1.distance(target);
+        let error = start.distance(target);
         return Some(Solved { pose: reference, error, chain: 0 });
     }
     if !arm.is_layer_rig() {
@@ -1711,6 +1863,7 @@ pub fn solve_limited(arm: &Armature, elements: &[Arc<Element>], pose: &Pose, id:
     // These are *bounded* restarts, not random kicks or a reset to the T-pose. Never visit an
     // unrelated branch while ordinary small moves already reach their targets smoothly.
     if max_sweeps > 0 && (primary_error > IK_SELECTION_TOLERANCE || primary_turn > IK_PREFERRED_TURN * 0.75) {
+        let mut seeds = Vec::with_capacity(4);
         let indices = [0usize, chain.len() / 2];
         for (which, index) in indices.into_iter().enumerate() {
             if which == 1 && index == indices[0] { continue; }
@@ -1720,8 +1873,16 @@ pub fn solve_limited(arm: &Armature, elements: &[Arc<Element>], pose: &Pose, id:
                 let next = b.allow(reference.angle(b.id) + sign * 0.28);
                 if next == reference.angle(b.id) { continue; }
                 seed.set(b.id, next);
-                candidates.push(ccd(arm, &chain, &effector, seed, &reference, target, false, max_sweeps.min(256), Some(IK_PREFERRED_TURN)));
+                seeds.push(seed);
             }
+        }
+        let retry = |seed| ccd(arm, &chain, &effector, seed, &reference, target, false, max_sweeps.min(256), Some(IK_PREFERRED_TURN));
+        // Indexed collection preserves the original tie-breaking order.
+        if seeds.len() > 1 && chain.len() >= 3 && max_sweeps >= 64 && rayon::current_num_threads() > 1 {
+            use rayon::prelude::*;
+            candidates.extend(seeds.into_par_iter().map(retry).collect::<Vec<_>>());
+        } else {
+            candidates.extend(seeds.into_iter().map(retry));
         }
     }
 
@@ -1732,11 +1893,30 @@ pub fn solve_limited(arm: &Armature, elements: &[Arc<Element>], pose: &Pose, id:
         candidates.push(ccd(arm, &chain, &effector, reference.clone(), &reference, target, false, max_sweeps, None));
     }
 
+    let active: Vec<_> = links.iter().filter(|link| link.enabled && link.stiffness > 0.0
+        && chain.iter().any(|b| b.parent == link.joint && (b.id == link.first || b.id == link.second))).collect();
+    if !active.is_empty() && chain.len() >= 2 && max_sweeps > 0 {
+        let primary = candidates[0].0.clone();
+        spring_branches(arm, &chain, &effector, &primary, target, &mut candidates);
+        if chain.len() > 2 {
+            // Starting from the authored pose leaves the other hinges relaxed.
+            spring_branches(arm, &chain, &effector, &reference, target, &mut candidates);
+        }
+        // Never exchange a reachable controller for lower spring energy.
+        let closest = candidates.iter().map(|c| c.1).fold(f32::INFINITY, f32::min);
+        if closest.is_finite() {
+            candidates.retain(|c| c.1 <= IK_SELECTION_TOLERANCE.max(closest + 1e-4));
+        }
+    }
+    if candidates.len() == 1 && candidates[0].1 <= IK_TOLERANCE {
+        let (pose, error) = candidates.swap_remove(0);
+        return Some(Solved { pose, error, chain: chain.len() });
+    }
     let reference_bones = bones_at(arm, elements, &reference);
     let mut chosen = 0;
     let mut best_score = f32::INFINITY;
     for (i, (candidate, error)) in candidates.iter().enumerate() {
-        let score = ik_candidate_cost(arm, elements, &chain, &reference, &reference_bones, candidate, *error);
+        let score = ik_candidate_cost(arm, elements, &chain, &reference, &reference_bones, &active, candidate, *error);
         if score < best_score {
             best_score = score;
             chosen = i;
@@ -1748,8 +1928,8 @@ pub fn solve_limited(arm: &Armature, elements: &[Arc<Element>], pose: &Pose, id:
     // A LayerRig permits only shared root slide; the CCD slide branch enforces that invariant.
     if error > IK_SELECTION_TOLERANCE && chain.iter().any(|b| b.slides() && (!b.layer_joint || arm.bone_into(b.parent).is_none())) {
         let (alternative, miss) = ccd(arm, &chain, &effector, result.clone(), &reference, target, true, max_sweeps.min(256), Some(IK_PREFERRED_TURN));
-        let selected_score = ik_candidate_cost(arm, elements, &chain, &reference, &reference_bones, &result, error);
-        let alternate_score = ik_candidate_cost(arm, elements, &chain, &reference, &reference_bones, &alternative, miss);
+        let selected_score = ik_candidate_cost(arm, elements, &chain, &reference, &reference_bones, &active, &result, error);
+        let alternate_score = ik_candidate_cost(arm, elements, &chain, &reference, &reference_bones, &active, &alternative, miss);
         if alternate_score < selected_score {
             (result, error) = (alternative, miss);
         }
@@ -1764,17 +1944,17 @@ pub fn solve_limited(arm: &Armature, elements: &[Arc<Element>], pose: &Pose, id:
 /// unpinned root when no rotation of the chain can reach the target. Multiple
 /// controllers cannot each translate the same root independently.
 pub fn solve_effector_target(arm: &Armature, elements: &[Arc<Element>], pose: &Pose, id: BoneId, local: Vec2, target: Vec2, max_sweeps: usize, allow_root_slide: bool) -> Option<Solved> {
-    let mut result = solve_limited(arm, elements, pose, id, local, target, max_sweeps)?;
+    solve_effector_target_with_links(arm, elements, pose, id, local, target, max_sweeps, allow_root_slide, &arm.angle_links)
+}
+
+pub(crate) fn solve_effector_target_with_links(arm: &Armature, elements: &[Arc<Element>], pose: &Pose, id: BoneId, local: Vec2, target: Vec2, max_sweeps: usize, allow_root_slide: bool, links: &[AngleLink]) -> Option<Solved> {
+    let mut result = solve_limited_with_links(arm, elements, pose, id, local, target, max_sweeps, links)?;
     if !arm.is_layer_rig() || result.error <= IK_SELECTION_TOLERANCE { return Some(result); }
     let bone = arm.bone(id)?;
     let chain = movable_chain(arm, id);
     if chain.is_empty() { return Some(result); }
     let reference = pose.allowed(arm);
-    let effector = |candidate: &Pose| -> Option<(HashMap<ElementId, Affine>, Vec2)> {
-        let world = place(arm, elements, candidate);
-        let endpoint = world.get(&bone.child)?.apply(local);
-        Some((world, endpoint))
-    };
+    let effector = ik_endpoint(arm, elements, bone, local);
     // An intentionally moving controller values an exact reachable target
     // more strongly than the ordinary pointer-drag solver's pose preference.
     // Warm-starting from that solver keeps the previous bend when possible.
@@ -1802,11 +1982,75 @@ pub fn solve_effector_target(arm: &Armature, elements: &[Arc<Element>], pose: &P
     Some(result)
 }
 
+// Rotate two pivots while keeping all intervening local angles fixed. The
+// two circles give both bend signs, even if CCD already hit the target.
+// Re-evaluate FK after limits and any interactive pose constraints.
+fn spring_branches(arm: &Armature, chain: &[&Bone], effector: &Effector<'_>, seed: &Pose,
+    target: Vec2, candidates: &mut Vec<(Pose, f32)>) {
+    let Some((world, end)) = effector(seed) else { return };
+    let pivot = |bone: &Bone| {
+        let step = RigStep::new(arm, bone);
+        world.get(&bone.parent).map(|wp| wp.apply(step.anchor()) + slide_step(wp, step.slide(seed)))
+    };
+    let root = chain.len() - 1;
+    // Bound extra FK work on long chains while sampling both ends.
+    let count = root.min(16);
+    for sample in 0..count {
+        let i = sample * (root - 1) / (count - 1).max(1);
+        let distal = chain[i];
+        let Some(elbow) = pivot(distal) else { continue };
+        for j in [i + 1, root] {
+            let proximal = chain[j];
+            let Some(base) = pivot(proximal) else { continue };
+            let (u, v, goal) = (elbow - base, end - elbow, target - base);
+            let (a, b, d) = (u.length(), v.length(), goal.length());
+            if a.min(b).min(d) > 1e-5 {
+                let opening = ((d*d - a*a - b*b) / (2.0*a*b)).clamp(-1.0, 1.0).acos();
+                let bend = u.cross(v).atan2(u.dot(v));
+                let aim = u.cross(goal).atan2(u.dot(goal));
+                for sign in [-1.0f32, 1.0] {
+                    let theta = sign * opening;
+                    let shoulder = aim - (b * theta.sin()).atan2(a + b * theta.cos());
+                    let mut trial = seed.clone();
+                    for (bone, by) in [(proximal, shoulder), (distal, theta - bend)] {
+                        trial.set(bone.id, bone.allow(seed.angle(bone.id) + wrapped_angle(by)));
+                    }
+                    if let Some((_, at)) = effector(&trial) {
+                        candidates.push((trial, at.distance(target)));
+                    }
+                    if opening.sin().abs() < 1e-6 { break; }
+                }
+            }
+            if i + 1 == root { break; }
+        }
+    }
+}
+
+// Evaluate signed angles on the displayed rays. Incoming rays point back
+// to their heads. This includes joint rotation channels and sibling links.
+fn spring_cost(arm: &Armature, links: &[&AngleLink], shown: &[BoneAt]) -> f32 {
+    let mut energy = 0.0;
+    for link in links {
+        let ray = |id: BoneId| {
+            let bone = arm.bone(id)?;
+            let at = shown.iter().find(|at| at.id == id)?;
+            if bone.parent == link.joint { Some(at.tail - at.head) }
+            else if bone.child == link.joint { Some(at.head - at.tail) }
+            else { None }
+        };
+        let (Some(u), Some(v)) = (ray(link.first), ray(link.second)) else { continue };
+        if u.length().min(v.length()) < 1e-5 { continue; }
+        let strain = wrapped_angle(u.cross(v).atan2(u.dot(v)) - link.rest_angle);
+        energy += link.stiffness.clamp(0.0, 1.0) * strain * strain;
+    }
+    energy
+}
+
 /// Stage-space pose comparison: local joint angles alone miss flips caused by an ancestor.
 /// Evaluate the actual bone rays too, so a nearly unchanged endpoint never wins at the price
 /// of a limb suddenly reversing its world-space direction. Angles beyond 90° have a much
 /// steeper penalty, but are still available for genuinely large motions.
-fn ik_candidate_cost(arm: &Armature, elements: &[Arc<Element>], chain: &[&Bone], reference: &Pose, reference_bones: &[BoneAt], pose: &Pose, error: f32) -> f32 {
+fn ik_candidate_cost(arm: &Armature, elements: &[Arc<Element>], chain: &[&Bone], reference: &Pose, reference_bones: &[BoneAt], links: &[&AngleLink], pose: &Pose, error: f32) -> f32 {
     if !error.is_finite() { return f32::INFINITY; }
     let shown = bones_at(arm, elements, pose);
     let mut deviation = 0.0f32;
@@ -1826,7 +2070,14 @@ fn ik_candidate_cost(arm: &Armature, elements: &[Arc<Element>], chain: &[&Bone],
     // Once the effector is within a sub-pixel distance, select the least distorted solution
     // instead of chasing an irrelevant extra 0.01 px at the expense of a flipped elbow.
     let miss = (error - IK_SELECTION_TOLERANCE).max(0.0);
-    let cost = miss * miss + deviation;
+    // Keep the historical continuity penalty for unsprung chains. With
+    // springs, bound the flip penalty so a 90-degree crossing cannot
+    // overwhelm a stiff link. Weak springs still favour continuity.
+    let cost = if links.is_empty() { miss * miss + deviation } else {
+        let stiffness = links.iter().map(|l| l.stiffness).fold(0.0f32, f32::max).clamp(0.0, 1.0);
+        let continuity = deviation / (1.0 + stiffness * deviation);
+        miss * miss + continuity + 16.0 * spring_cost(arm, links, &shown)
+    };
     if cost.is_finite() { cost } else { f32::INFINITY }
 }
 
@@ -1933,21 +2184,21 @@ fn ccd_legacy(arm: &Armature, chain: &[&Bone], effector: &Effector<'_>, mut pose
 /// motions, but a continuous branch is always tried first. A stalled collinear chain receives
 /// short deterministic bends rather than a large random perturbation.
 fn ccd(arm: &Armature, chain: &[&Bone], effector: &Effector<'_>, mut pose: Pose, reference: &Pose, target: Vec2, slide: bool, max_sweeps: usize, trust: Option<f32>) -> (Pose, f32) {
-    let chain: Vec<(BoneId, ElementId, Vec2)> = chain.iter().map(|b| (b.id, b.parent, b.head)).collect();
-    let Some((_, start)) = effector(&pose) else { return (pose, f32::INFINITY) };
-    let mut error = start.distance(target);
+    let chain: Vec<_> = chain.iter().map(|&b| (b, b.layer_joint.then(|| RigStep::new(arm, b)))).collect();
+    let Some(mut state) = effector(&pose) else { return (pose, f32::INFINITY) };
+    let mut error = state.1.distance(target);
     let mut best = (pose.clone(), error);
     let mut kicks = 0;
     for _ in 0..max_sweeps.min(IK_SWEEPS) {
         if error < best.1 { best = (pose.clone(), error); }
         if error <= IK_TOLERANCE || chain.is_empty() { break; }
-        let Some((world, mut e)) = effector(&pose) else { break };
+        let (world, mut e) = state;
         let mut turned = 0.0f32;
-        for &(b, parent, head) in &chain {
-            let Some(wp) = world.get(&parent) else { continue };
-            let Some(joint) = arm.bone(b) else { continue };
-            let j = if joint.layer_joint { layer_rig_joint(arm, joint, wp, &pose).0 }
-                else { wp.apply(head) + slide_step(wp, pose.slide(b)) };
+        for &(joint, step) in &chain {
+            let b = joint.id;
+            let Some(wp) = world.get(&joint.parent) else { continue };
+            let j = if let Some(step) = step { wp.apply(step.anchor()) + slide_step(wp, step.slide(&pose)) }
+                else { wp.apply(joint.head) + slide_step(wp, pose.slide(b)) };
             let (u, v) = (e - j, target - j);
             if u.length() >= 1e-6 && v.length() >= 1e-6 {
                 let want = u.cross(v).atan2(u.dot(v));
@@ -1987,15 +2238,17 @@ fn ccd(arm: &Armature, chain: &[&Bone], effector: &Effector<'_>, mut pose: Pose,
                 }
             }
         }
-        let Some((_, e)) = effector(&pose) else { break };
+        drop(world);
+        let Some(next_state) = effector(&pose) else { break };
+        state = next_state;
         let was = error;
-        error = e.distance(target);
+        error = state.1.distance(target);
         if turned < 1e-7 || ((was - error).abs() < 1e-6 * was.max(1.0) && turned < 1e-4) {
             if error < best.1 { best = (pose.clone(), error); }
             if kicks >= IK_KICKS { break; }
             kicks += 1;
-            for (i, &(b, _, _)) in chain.iter().enumerate() {
-                let Some(joint) = arm.bone(b) else { continue };
+            for (i, &(joint, _)) in chain.iter().enumerate() {
+                let b = joint.id;
                 let cur = pose.angle(b);
                 let kick = IK_KICK * if (i + kicks) % 2 == 0 { 1.0 } else { -1.0 };
                 let trial = |amount: f32| {
@@ -2006,7 +2259,9 @@ fn ccd(arm: &Armature, chain: &[&Bone], effector: &Effector<'_>, mut pose: Pose,
                 let next = trial(kick);
                 pose.set(b, if next != cur { next } else { trial(-kick) });
             }
-            error = effector(&pose).map_or(error, |(_, e)| e.distance(target));
+            let Some(kicked) = effector(&pose) else { break };
+            state = kicked;
+            error = state.1.distance(target);
             continue;
         }
     }

@@ -7,7 +7,7 @@
 
 These notes document the additions developed alongside the VectorCraft integration. Keep them separate from upstream documentation so that routine upstream merges do not overwrite the explanations or blur upstream and fork features. Some API pages record contracts introduced in the R76 candidate; later R116 direct MCP, R186 scene extension and R201–R210 Stage/Reference Editor changes are not certified by those earlier tests. Dated notes remain historical, not current build instructions; implementation status is not equivalent to verification. See [verification status and review checklist](verification.md) for the evidence and open tasks.
 
-**Latest source additions (R361–R371):** [unified Motion Editor](motion-editor.md), [ordered IK and springs](layer-rig-joint-effectors.md#r361r362--ordered-positional-ik-and-angular-springs), and [render diagnostics / section headers](gui-and-workflow.md). R372 updates documentation only.
+**Earlier source additions (R361–R371):** [unified Motion Editor](motion-editor.md), [ordered IK and springs](layer-rig-joint-effectors.md#r361r362--ordered-positional-ik-and-angular-springs), and [render diagnostics / section headers](gui-and-workflow.md). R372 updates documentation only.
 
 **Historical review:** [AC-R276 handoff](developer-handoff-r276.md) covers AC-R275 runtime source and supersedes earlier inventory pointers without replacing historical verification.
 
@@ -103,3 +103,10 @@ The older reference/sequence pages are retained as dated implementation history.
 **Shared Corner parameterization (Craft NURBS CN.011):** stable public CV parameter landmarks and periodic seam across Corner changes, using the optional `parameter_map` in the shared native path. This changes the shared library, not AniCraft's key storage. The supplied AniCraft lockfile still resolves the previous Git SHA; update to a validated CN.011-or-later commit and rebuild before claiming the correction in the host. Legacy paths without a map retain their saved evaluation; old readers can discard newly mapped data. The library and host require separate acceptance.
 
 **AC-R241 — appearance and Properties:** [current workflow and limitations](native-nurbs-attachments.md#r241-appearance-and-compact-properties). Runtime source candidate, not yet build/GUI accepted.
+
+## Current source (R391; documentation R392)
+
+- **Asset Warp (R383–R389):** Classic/ARAP deformation, Grid/Alpha topology, bone-driven pins and optional contour constraints, weight overlays and Ctrl-drag pin relocation. [Workflow and limits](asset-warp.md).
+- **LayerRig (R379–R391):** spring-aware opposing IK candidates, root-to-leaf effectors, Split/Mirror, interactive rest-subtree rotation, and T-pose switching independently of layer locks. [Rig workflow](layer-rig-joint-effectors.md).
+- **Stage and Timeline (R377–R380):** relocated navigation, U/Ctrl+U, shared rig preparation, bounded NURBS cache, ordered parallel rasterization, interactive cancellation and cumulative diagnostics. [GUI and rendering](gui-and-workflow.md).
+- **Puppet and NURBS (R373–R382):** native Debris Cutout, expanded appearance channels, non-modal Python editor and resizable per-instance onscreen controls. [Puppet](puppet-controls.md) · [Attachments](native-nurbs-attachments.md).

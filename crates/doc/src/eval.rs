@@ -1189,6 +1189,7 @@ fn eval_timeline_inner(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, 
         .flat_map(|arm| arm.joint_effectors.iter().filter(|e|e.editor_only).map(|e| e.clip)).collect();
     let mut pin_cache = crate::native_pin::PinCache::default();
     for k in 0..n {
+        if crate::render_perf::cancelled() { return; }
         let index = sorted.as_ref().map_or(n - 1 - k, |o| o.get(k).copied().unwrap_or(n));
         let Some(layer) = tl.layers.get(index) else { continue };
         // A layer looked at counts as an element does, so a timeline of empty layers, repeated
@@ -1353,6 +1354,8 @@ fn eval_timeline_inner(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, 
         }
         let non_shapes: Vec<_> = elements.iter().filter(|el| !matches!(el.kind, ElementKind::Shape(_))).collect();
         let native_objects: Vec<_> = doc.native_objects_iter().filter(|obj| controllers.is_none() && obj.owner == NativeOwner::Layer(layer.id) && native_in_keyframe(layer, obj.id, obj.keyed, native_clock)).collect();
+        let skin = layer_pose.as_ref().filter(|_| !native_objects.is_empty())
+            .map(|(arm, pose)| crate::native_motion::LayerSkin::new(arm, pose));
         for slot in 0..=non_shapes.len() {
             let batch: Vec<_> = native_objects.iter().copied().filter(|obj| {
                 let position = obj.stack_position.map(|n| n as usize).unwrap_or_else(|| {
@@ -1365,7 +1368,7 @@ fn eval_timeline_inner(doc: &Document, tl: &Timeline, frame: u32, cx: &Ctx<'_>, 
                 }).min(non_shapes.len());
                 position == slot
             }).collect();
-            emit_native_batch(doc, NativeOwner::Layer(layer.id), &native_cx, layer.id, tl, frame, subframe, out, &batch, layer_pose.as_ref().map(|(arm, pose)| (arm.as_ref(), pose)));
+            emit_native_batch(doc, NativeOwner::Layer(layer.id), &native_cx, layer.id, tl, frame, subframe, out, &batch, skin.as_ref());
             if let Some(el) = non_shapes.get(slot) {
                 let editor = layer.editor_only || effectors.contains(&el.id) || controllers.is_some();
                 let lc = LayerCtx { guide: lc.guide || editor, clip: if editor { None } else { lc.clip }, ..lc };
@@ -1418,6 +1421,7 @@ pub(crate) fn scoped_skeleton<'a>(doc:&Document,tl:&Timeline,bones:&'a Layer,hos
     -> Option<(Cow<'a,crate::armature::Armature>,crate::armature::Pose)> {
     let sampled=bones.displayed_frame(frame).unwrap_or(frame);
     let source=bones.bone_data_at(sampled)?;
+    let _rig_time = crate::render_perf::RIG.start();
     let mut arm=scope.and_then(|s|s.instance_arm(bones,source)).map(Cow::Owned).unwrap_or(Cow::Borrowed(source));
     if scope.is_some() && arm.t_pose {
         arm.to_mut().t_pose=false;
@@ -1501,7 +1505,8 @@ fn scene_effectored_pose_scoped(doc: &Document, tl: &Timeline, arm: &crate::arma
     };
     targets.sort_by_key(|&(joint, ..)| arm.bone_into(joint).map_or(0, |b| arm.chain(b.id).len()));
     // CCD works on displayed angles, without projecting Sticky or springs
-    // again on every trial. Bone locks here only bound movable_chain. They
+    // again on every trial. Pass links separately for branch scoring.
+    // Bone locks here only bound movable_chain. They
     // are never added to pinned_joints, which would reset the pose to rest.
     let mut rig = crate::armature::Armature { bones: arm.bones.clone(), ..Default::default() };
     for bone in &mut rig.bones {
@@ -1522,7 +1527,7 @@ fn scene_effectored_pose_scoped(doc: &Document, tl: &Timeline, arm: &crate::arma
         if let Some(incoming) = arm.bone_into(joint).filter(|b| b.layer_joint) {
             let shared = targets.iter().any(|&(other, _, power, _)| other != joint && power > 0.0 && root_of(other) == root);
             let can_slide = !shared && !root_fixed && strength >= 0.999;
-            let Some(solved) = crate::armature::solve_effector_target(&rig, &[], &displayed, incoming.id, incoming.tail, target, 96, can_slide) else { continue };
+            let Some(solved) = crate::armature::solve_effector_target_with_links(&rig, &[], &displayed, incoming.id, incoming.tail, target, 96, can_slide, &arm.angle_links) else { continue };
             let blended = displayed.lerp(&solved.pose, strength, arm);
             let chain = crate::armature::movable_chain(&rig, incoming.id);
             if can_slide {
@@ -1560,7 +1565,7 @@ fn native_in_keyframe(layer: &Layer, native: u64, keyed: bool, frame: u32) -> bo
 /// Emit independent native raster tiles through the *same* DisplayList consumed by Stage,
 /// the CPU renderer and frame export. Each tile inherits the native object's layer/clip,
 /// mask, transform, color and symbol-instance identity. The renderer owns no authored data.
-fn emit_native(doc: &Document, owner: NativeOwner, placement: NativePlacement, cx: &Ctx<'_>, layer: LayerId, tl: &Timeline, frame: u32, subframe: Option<f32>, out: &mut DisplayList, native_filter: Option<u64>, layer_pose: Option<(&crate::armature::Armature, &crate::armature::Pose)>) {
+fn emit_native(doc: &Document, owner: NativeOwner, placement: NativePlacement, cx: &Ctx<'_>, layer: LayerId, tl: &Timeline, frame: u32, subframe: Option<f32>, out: &mut DisplayList, native_filter: Option<u64>, layer_pose: Option<&crate::native_motion::LayerSkin<'_>>) {
     let objects: Vec<_> = doc.native_objects_iter().filter(|obj| obj.owner == owner && obj.placement == placement && native_filter.is_none_or(|id| obj.id == id)).filter(|obj| {
         match owner {
             NativeOwner::Layer(id) => tl.layer(id).is_none_or(|layer| native_in_keyframe(layer, obj.id, obj.keyed, layer.displayed_frame(frame).unwrap_or(frame))),
@@ -1570,12 +1575,13 @@ fn emit_native(doc: &Document, owner: NativeOwner, placement: NativePlacement, c
     emit_native_batch(doc, owner, cx, layer, tl, frame, subframe, out, &objects, layer_pose);
 }
 
-/// Sample on the evaluation thread, deform independent owned files on Rayon,
-/// then rasterize and publish in authored order. Never send the mutable Work
+/// Sample on the evaluation thread, deform owned files and rasterize small
+/// independent ROIs on Rayon, then publish in authored order. Never send the mutable Work
 /// budget or Puppet context to workers. Bound speculative geometry to four objects.
-fn emit_native_batch<'a>(doc: &Document, owner: NativeOwner, cx: &Ctx<'_>, layer: LayerId, tl: &Timeline, frame: u32, subframe: Option<f32>, out: &mut DisplayList, objects: &[&'a crate::native_nurbs::NativeNurbsObject], layer_pose: Option<(&crate::armature::Armature, &crate::armature::Pose)>) {
+fn emit_native_batch<'a>(doc: &Document, owner: NativeOwner, cx: &Ctx<'_>, layer: LayerId, tl: &Timeline, frame: u32, subframe: Option<f32>, out: &mut DisplayList, objects: &[&'a crate::native_nurbs::NativeNurbsObject], layer_pose: Option<&crate::native_motion::LayerSkin<'_>>) {
     let width = rayon::current_num_threads().clamp(1, 4);
     for batch in objects.chunks(width) {
+        if crate::render_perf::cancelled() { return; }
         let mut jobs = Vec::with_capacity(batch.len());
         for &obj in batch {
             if !cx.work.spend(1) { break; }
@@ -1596,8 +1602,9 @@ fn emit_native_batch<'a>(doc: &Document, owner: NativeOwner, cx: &Ctx<'_>, layer
         let deform = |(obj, sampled): (&'a crate::native_nurbs::NativeNurbsObject, Result<(crate::native_nurbs::NativeNurbsObject, craft_nurbs::CurveFile), String>)| {
             let result = sampled.and_then(|(sampled, mut file)| {
                 if sampled.visible && sampled.opacity != 0.0 {
-                    if let Some((arm, pose)) = layer_pose {
-                        crate::native_motion::apply_layer_skeleton(&mut file, &sampled, arm, pose, tl.layer(layer).is_none_or(|l| l.delta_mush))?;
+                    let _time = crate::render_perf::DEFORM.start();
+                    if let Some(skin) = layer_pose {
+                        skin.apply(&mut file, &sampled, false, tl.layer(layer).is_none_or(|l| l.delta_mush))?;
                     } else {
                         crate::native_motion::apply_legacy_bone_anchors(&mut file, &sampled, tl, frame)?;
                     }
@@ -1609,48 +1616,76 @@ fn emit_native_batch<'a>(doc: &Document, owner: NativeOwner, cx: &Ctx<'_>, layer
         let jobs: Vec<_> = if jobs.len() > 1 && (layer_pose.is_some() || jobs.iter().any(|(obj, _)| !obj.anchors.is_empty())) {
             jobs.into_par_iter().map(deform).collect()
         } else { jobs.into_iter().map(deform).collect() };
-        for (obj, sampled) in jobs {
-            let sampled = sampled.and_then(|(sampled, mut file)| {
-                if !sampled.visible || sampled.opacity == 0.0 { return Ok((sampled, Vec::new())); }
-                doc.hide_transient_debris(obj.id,&mut file);
-                let previews = if matches!(sampled.representation, crate::NativeRepresentation::Region { .. }) {
-                    // Inherited transforms can enlarge a Region even when its own
-                    // matrix is unchanged. Evaluate at the resulting pixel density.
-                    let m = cx.xf.m;
-                    let parent = m[0].hypot(m[1]).max(m[2].hypot(m[3])).max(1.0);
-                    crate::native_render::with_native_display_scale(crate::native_render::display_scale()*parent, || {
-                        crate::native_render::render_previews(&sampled, &file, |bitmap| doc.bitmap(crate::BitmapId(bitmap)).and_then(|b| b.pixels()))
-                    })?
-                } else {
-                    crate::native_render::render_previews(&sampled, &file, |bitmap| doc.bitmap(crate::BitmapId(bitmap)).and_then(|b| b.pixels()))?
-                };
-                Ok((sampled, previews))
-            });
-            match sampled {
-                Ok((sampled, previews)) => {
-                    // Do not leave a partially tiled object if the evaluation memory cap is hit.
-                    let needed: u64 = previews.iter().map(|tile| u64::from(tile.pixels.width) * u64::from(tile.pixels.height)).sum();
-                    if !cx.work.native_pixels(needed) { out.left_out = true; return; }
-                    for preview in previews {
-                        let (x, y) = (preview.x, preview.y);
-                        let (w, h) = (preview.pixels.width as f32 / preview.scale, preview.pixels.height as f32 / preview.scale);
-                        let (layer, element) = cx.root.unwrap_or((layer, crate::ElementId(obj.id)));
-                        out.items.push(DisplayItem {
-                            path: Arc::new(Path::rect(x, y, w, h)),
-                            transform: cx.xf.mul(&sampled.transform),
-                            fill: Some(Paint::Bitmap { bitmap: crate::BitmapId(0), repeat: false, matrix: Affine::translate(x, y).mul(&Affine::scale(1.0 / preview.scale, 1.0 / preview.scale)) }),
-                            stroke: None, fill_rule: FillRule::NonZero,
-                            color: cx.color.concat(&ColorTransform::alpha(sampled.opacity)),
-                            layer, element, outline: cx.outline, clip: cx.clip, masks: cx.masks,
-                            guide: cx.guide, group: cx.group, image: Some(preview.pixels), smooth: true, warp: None,
-                        });
+        if crate::render_perf::cancelled() { return; }
+        let mut jobs = jobs.into_iter().peekable();
+        while jobs.peek().is_some() {
+            let mut plans = Vec::with_capacity(jobs.len());
+            let mut pending = 0usize;
+            for (obj, sampled) in jobs.by_ref() {
+                if crate::render_perf::cancelled() { return; }
+                let sampled = sampled.and_then(|(sampled, mut file)| {
+                    if !sampled.visible || sampled.opacity == 0.0 { return Ok((sampled, None)); }
+                    doc.hide_transient_debris(obj.id,&mut file);
+                    let previews = if matches!(sampled.representation, crate::NativeRepresentation::Region { .. }) {
+                        // Inherited transforms can enlarge a Region even when its own
+                        // matrix is unchanged. Evaluate at the resulting pixel density.
+                        let m = cx.xf.m;
+                        let parent = m[0].hypot(m[1]).max(m[2].hypot(m[3])).max(1.0);
+                        crate::native_render::with_native_display_scale(crate::native_render::display_scale()*parent, || {
+                            crate::native_render::prepare_preview(&sampled, &file, |bitmap| doc.bitmap(crate::BitmapId(bitmap)).and_then(|b| b.pixels()))
+                        })?
+                    } else {
+                        crate::native_render::prepare_preview(&sampled, &file, |bitmap| doc.bitmap(crate::BitmapId(bitmap)).and_then(|b| b.pixels()))?
+                    };
+                    pending += usize::from(previews.pending());
+                    Ok((sampled, Some(previews)))
+                });
+                // Account a large ready image against the frame budget before
+                // preparing another one. Only small ROIs accumulate in a group.
+                let flush = matches!(&sampled, Ok((_, Some(plan))) if plan.large());
+                plans.push((obj, sampled));
+                if flush { break; }
+            }
+            if crate::render_perf::cancelled() { return; }
+            // The plan already owns the effective scale. No thread-local Stage
+            // state, mutable frame budget or Puppet context crosses this boundary.
+            let finish = |(obj, plan): (&'a crate::native_nurbs::NativeNurbsObject, Result<(crate::native_nurbs::NativeNurbsObject, Option<crate::native_render::PreviewPlan>), String>)| {
+                let result = plan.and_then(|(sampled, plan)| {
+                    let tiles = match plan { Some(plan) => plan.finish(pending > 1)?, None => Vec::new() };
+                    Ok((sampled, tiles))
+                });
+                (obj, result)
+            };
+            let results: Vec<_> = if pending > 1 {
+                plans.into_par_iter().map(finish).collect()
+            } else { plans.into_iter().map(finish).collect() };
+            for (obj, sampled) in results {
+                match sampled {
+                    Ok((sampled, previews)) => {
+                        // Do not leave a partially tiled object if the evaluation memory cap is hit.
+                        let needed: u64 = previews.iter().map(|tile| u64::from(tile.pixels.width) * u64::from(tile.pixels.height)).sum();
+                        if !cx.work.native_pixels(needed) { out.left_out = true; return; }
+                        for preview in previews {
+                            let (x, y) = (preview.x, preview.y);
+                            let (w, h) = (preview.pixels.width as f32 / preview.scale, preview.pixels.height as f32 / preview.scale);
+                            let (layer, element) = cx.root.unwrap_or((layer, crate::ElementId(obj.id)));
+                            out.items.push(DisplayItem {
+                                path: Arc::new(Path::rect(x, y, w, h)),
+                                transform: cx.xf.mul(&sampled.transform),
+                                fill: Some(Paint::Bitmap { bitmap: crate::BitmapId(0), repeat: false, matrix: Affine::translate(x, y).mul(&Affine::scale(1.0 / preview.scale, 1.0 / preview.scale)) }),
+                                stroke: None, fill_rule: FillRule::NonZero,
+                                color: cx.color.concat(&ColorTransform::alpha(sampled.opacity)),
+                                layer, element, outline: cx.outline, clip: cx.clip, masks: cx.masks,
+                                guide: cx.guide, group: cx.group, image: Some(preview.pixels), smooth: true, warp: None,
+                            });
+                        }
                     }
-                }
-                // The native object remains authored, but the evaluation explicitly reports
-                // unsupported geometry or exhausted budgets instead of pretending to render it.
-                Err(error) => {
-                    crate::native_render::report_native_issue(obj, "scene/evaluate", &error);
-                    out.left_out = true;
+                    // The native object remains authored, but the evaluation explicitly reports
+                    // unsupported geometry or exhausted budgets instead of pretending to render it.
+                    Err(error) => {
+                        crate::native_render::report_native_issue(obj, "scene/evaluate", &error);
+                        out.left_out = true;
+                    }
                 }
             }
         }

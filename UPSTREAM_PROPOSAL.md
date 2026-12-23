@@ -92,12 +92,21 @@ AC-R339 — Bone keys store independent skeletons, poses and skin bindings. F6 c
 <!-- R297: shared Puppet address resolver, document-session approval and bounded evaluation memoization. Auto callbacks receive the declared/source default as old, not the previous timeline sample. Evaluation proxies support channels and clips, not live document editing. -->
 # AniCraft: production workflow extensions and upstream collaboration proposal
 
-**Final discussion package · 2026-12-18 · AC-R279 (documentation for AC-R275 runtime source)**
+**Discussion package · 2026-12-23 · AC-R392 (documentation for AC-R391 runtime source)**
 **Upstream:** [storytold/anicraft](https://github.com/storytold/anicraft) · **Fork:** [iqch/anicraft](https://github.com/iqch/anicraft)
 
 This proposal describes the production-oriented work in our fork and invites an architectural discussion with the maintainers. It is not a request to merge the entire fork, replace upstream's workflow, or accept every external dependency. We would like to determine which ideas fit AniCraft, which interfaces would be useful to upstream, and how to separate any contributions into reviewable changes.
 
-Start with the [issue text](docs/iqch/upstream-issue.md), [developer handoff](docs/iqch/developer-handoff-r240.md) and [engineering index](docs/iqch/README.md). The current source inventory is based on the supplied AC-R261 tree plus the issued AC-R262–R275 deltas; R240 updates documentation only, R241 refines appearance, selection and Properties; R244–R248 extend scene copies, Puppet controller editing and rig workflow. The older [R211 handoff](docs/iqch/developer-handoff-r211.md) and [verification records](docs/iqch/verification.md) remain historical evidence. No current upstream HEAD or passing AC-R219–R275 build is asserted.
+Start with the [issue text](docs/iqch/upstream-issue.md), [developer handoff](docs/iqch/developer-handoff-r240.md) and [engineering index](docs/iqch/README.md). The current source inventory is based on AC-R378 plus R379–R391 deltas; R240 updates documentation only, R241 refines appearance, selection and Properties; R244–R248 extend scene copies, Puppet controller editing and rig workflow. The older [R211 handoff](docs/iqch/developer-handoff-r211.md) and [verification records](docs/iqch/verification.md) remain historical evidence. No current upstream HEAD or passing AC-R219–R275 build is asserted.
+
+## Current source additions (R373–R391)
+
+- **Asset Warp (R383–R389):** Classic/ARAP deformation, Grid/Alpha topology, bone-driven pins and optional contour constraints, weight overlays and Ctrl-drag pin relocation. [Workflow and limits](docs/iqch/asset-warp.md).
+- **LayerRig (R379–R391):** spring-aware opposing IK candidates, root-to-leaf effectors, Split/Mirror, interactive rest-subtree rotation, and T-pose switching independently of layer locks. [Rig workflow](docs/iqch/layer-rig-joint-effectors.md).
+- **Stage and Timeline (R377–R380):** relocated navigation, U/Ctrl+U, shared rig preparation, bounded NURBS cache, ordered parallel rasterization, interactive cancellation and cumulative diagnostics. [GUI and rendering](docs/iqch/gui-and-workflow.md).
+- **Puppet and NURBS (R373–R382):** native Debris Cutout, expanded appearance channels, non-modal Python editor and resizable per-instance onscreen controls. [Puppet](docs/iqch/puppet-controls.md) · [Attachments](docs/iqch/native-nurbs-attachments.md).
+
+Upstream review should isolate mesh topology and deformation from editor state, preserve serialized defaults and deterministic compositing, and verify spring/effector constraints, cache invalidation, cancellation and export parity independently. Alpha topology and ARAP are source implementations, not validated production guarantees. R392 changes documentation only.
 
 ## 1. Production motivation
 
@@ -302,7 +311,7 @@ AC-R320 — Frame Python module editor uses shared clipboard and selection-prese
 
 AC-R321 — Player traversal, controller overlays and child picking apply transient Puppet auto output after host tween sampling, including child clip frames. Empty phase controls fall back to the symbol layout.
 
-AC-R322 — An automatic callback that raises or returns False loses its own writes only. Invalid output values are skipped individually. Puppet Controls → Auto · last evaluation shows the last recorded inputs, child frame writes and errors for the instance and phase. Opening it never runs Python.
+AC-R322 — An automatic callback that raises or returns False loses its own writes only. Invalid output values are skipped individually. The former Auto · last evaluation panel was removed in R381; automatic evaluation remains.
 
 ## AC-R361–R371 — unified animation editing, IK and render diagnostics
 

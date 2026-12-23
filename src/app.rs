@@ -350,6 +350,7 @@ pub enum Drag {
     /// Move a LayerRig joint in the animated pose; pointer offset avoids snapping on grab.
     JointPose { layer: anicraft_engine::doc::LayerId, joint: anicraft_engine::doc::ElementId, offset: egui::Vec2 },
     /// Rotate a LayerRig bone by dragging its body, without moving the starting joint.
+    BoneRestRotate { bone: anicraft_engine::doc::BoneId, pivot: egui::Pos2, last: egui::Pos2 },
     BoneRotate { bone: anicraft_engine::doc::BoneId, pivot: egui::Pos2, last: egui::Pos2 },
     /// Drag the selected joint's rotation handle, in pose or T-pose mode.
     JointRotate { layer: anicraft_engine::doc::LayerId, joint: anicraft_engine::doc::ElementId, pivot: egui::Pos2, last: egui::Pos2 },
@@ -699,6 +700,7 @@ pub struct App {
     /// A joint is selected independently of its incident bones, including the root.
     pub joint_sel: Option<(anicraft_engine::doc::LayerId, anicraft_engine::doc::ElementId)>,
     /// Uncommitted Bone joint chain: one undoable write only on Enter/Esc/right-click.
+    pub bone_mirror: Option<crate::bone_tool::MirrorPick>,
     pub bone_draft: Option<crate::bone_tool::BoneDraft>,
     /// The Bind tool's options: Paint Weights, the brush, the focused point (ADR 0090).
     pub bind: crate::bind_tool::BindOptions,
@@ -1116,6 +1118,7 @@ impl App {
             bone_multi: Vec::new(),
             angle_link_sel: None,
             joint_sel: None,
+            bone_mirror: None,
             bone_draft: None,
             bind: crate::bind_tool::BindOptions::default(),
             warp_pin: None,
@@ -1313,7 +1316,7 @@ impl App {
         }
         match result {
             Ok(v) => {
-                if id.starts_with("native.") || id.starts_with("bone.") || matches!(id, "scene.copy_to_movieclip" | "modify.convert_to_symbol" | "element.move_to_layer" | "file.import" | "file.import_to_library" | "edit.paste" | "edit.duplicate" | "edit.cut" | "edit.delete") {
+                if id.starts_with("native.") || id.starts_with("warp.") || id.starts_with("bone.") || matches!(id, "scene.copy_to_movieclip" | "modify.convert_to_symbol" | "element.move_to_layer" | "file.import" | "file.import_to_library" | "edit.paste" | "edit.duplicate" | "edit.cut" | "edit.delete") {
                     crate::bone_tool::invalidate_binding_preview();
                 }
                 if matches!(id, "edit.copy" | "edit.cut" | "timeline.copy_frames" | "timeline.cut_frames" | "frames.copy" | "frames.cut") {

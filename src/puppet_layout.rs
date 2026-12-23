@@ -354,12 +354,12 @@ fn show_script(app:&mut App,ui:&mut egui::Ui,w:&ScriptWidget){
     let trusted=false;
     ui.add_enabled_ui(trusted,|ui|{ui.horizontal(|ui|{
         ui.label(&w.name);
-        if w.slider { if let Some(bounds)=w.limits {let reserve=ui.spacing().interact_size.x+24.0;numeric_slider(ui,&mut new[0],bounds,false,reserve);} }
+        if w.slider { if let Some(bounds)=w.limits {let reserve=64.0;numeric_slider(ui,&mut new[0],bounds,false,reserve);} }
         let mut reset=false;
         match w.kind.to_ascii_lowercase().as_str(){
             "rgb"=>{let mut c=[new[0],new[1],new[2]];reset|=ui.color_edit_button_rgb(&mut c).double_clicked();new.copy_from_slice(&c);},
             "rgba"=>{let mut c=[new[0],new[1],new[2],new[3]];reset|=ui.color_edit_button_rgba_unmultiplied(&mut c).double_clicked();new.copy_from_slice(&c);},
-            _=>for v in &mut new{let mut drag=egui::DragValue::new(v).speed(0.1);if let Some([lo,hi])=w.limits{drag=drag.range(lo..=hi);}let r=ui.add(drag);if r.double_clicked(){r.surrender_focus();reset=true;}},
+            _=>for v in &mut new{let mut drag=egui::DragValue::new(v).speed(0.1);if let Some([lo,hi])=w.limits{drag=drag.range(lo..=hi);}let r=if w.slider {ui.add_sized([64.0,ui.spacing().interact_size.y],drag)} else {ui.add(drag)};if r.double_clicked(){r.surrender_focus();reset=true;}},
         }
         if reset{new=w.default.clone();}
     });});
@@ -433,13 +433,18 @@ fn handle_action(_app: &mut App, _ui: &mut egui::Ui, _id: egui::Id, _tab: &Resol
 
 /// Return false for the existing generic view. Custom tabs are the default, with a generic
 /// escape hatch for authored properties omitted from the layout or invalid descriptors.
-pub(super) fn show(app: &mut App, ui: &mut egui::Ui, id: egui::Id, tabs: &[ResolvedTab], in_motion: bool, module: &str) -> bool {
+pub(super) fn show(app: &mut App, ui: &mut egui::Ui, id: egui::Id, tabs: &[ResolvedTab], in_motion: bool, module: &str, visibility_id: egui::Id) -> bool {
     let mut selected = ui.data(|d| d.get_temp::<usize>(id).unwrap_or(0)).min(tabs.len());
     ui.horizontal_wrapped(|ui| {
         for (index, tab) in tabs.iter().enumerate() {
             if ui.selectable_label(selected == index, &tab.name).clicked() { selected = index; }
         }
         if ui.selectable_label(selected == tabs.len(), "All controls").clicked() { selected = tabs.len(); }
+        let mut visible=ui.data(|d|d.get_temp::<bool>(visibility_id).unwrap_or(true));
+        if ui.checkbox(&mut visible,"Onscreen").changed() {
+            ui.data_mut(|d|d.insert_temp(visibility_id,visible));
+            ui.ctx().request_repaint();
+        }
     });
     ui.data_mut(|d| d.insert_temp(id, selected));
     let Some(tab) = tabs.get(selected) else { return false };
@@ -497,18 +502,38 @@ pub(super) fn draw_screen(app:&mut App,host:&mut egui::Ui,base:egui::Id,widgets:
         let pos_id=id.with("grip_position");
         let pos=ctx.data(|d|d.get_temp::<egui::Pos2>(pos_id)).map(|offset|canvas.min+offset.to_vec2()).unwrap_or(at);
         let mut delta=egui::Vec2::ZERO;
+        let width_id=id.with("width");
+        let resizable=tab.items.iter().any(|item|matches!(&item.content,Ok(Content::Property(w)) if w.slider.is_some()) || matches!(&item.content,Ok(Content::Script(w)) if w.slider));
+        let max_width=(canvas.width()-16.0).max(48.0);
+        let mut width=ctx.data(|d|d.get_temp::<f32>(width_id)).unwrap_or(490.0).clamp(260.0_f32.min(max_width),max_width);
         let area=egui::Area::new(id).order(egui::Order::Foreground).current_pos(pos).movable(false)
             .constrain_to(canvas).show(&ctx,|ui|{
-                ui.set_max_width((canvas.width()-16.0).clamp(48.0,490.0));
-                egui::Frame::popup(ui.style()).show(ui,|ui|{
-                    ui.horizontal_wrapped(|ui|{
+                ui.set_max_width(if resizable {width} else {max_width.min(490.0)});
+                let frame=egui::Frame::popup(ui.style()).show(ui,|ui|{
+                    let mut row=|ui:&mut egui::Ui|{
+                        if resizable {ui.set_min_width(ui.available_width());}
                         let grip=ui.add(egui::Label::new("::").sense(egui::Sense::drag()))
                             .on_hover_cursor(egui::CursorIcon::Grab).on_hover_text("Drag to move this control");
                         if grip.dragged() {delta=grip.drag_delta();}
-                        for item in &tab.items {show_item(app,ui,item,motion,&mut clicked);}
-                    });
+                        if resizable {
+                            let content_width=ui.available_width().max(24.0);
+                            ui.allocate_ui_with_layout(egui::vec2(content_width,ui.spacing().interact_size.y),egui::Layout::left_to_right(egui::Align::Center),|ui|{
+                                ui.set_max_width(content_width);
+                                for item in &tab.items {show_item(app,ui,item,motion,&mut clicked);}
+                            });
+
+                        } else {for item in &tab.items {show_item(app,ui,item,motion,&mut clicked);}}
+                    };
+                    if resizable {ui.horizontal(&mut row);} else {ui.horizontal_wrapped(&mut row); }
                 });
+                if resizable {
+                    let rect=frame.response.rect;
+                    let edge=egui::Rect::from_min_max(egui::pos2(rect.right()-5.0,rect.top()),rect.right_bottom());
+                    let resize=ui.interact(edge,id.with("resize_edge"),egui::Sense::drag()).on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+                    if resize.dragged() {width=(width+resize.drag_delta().x).clamp(260.0_f32.min(max_width),max_width);ctx.request_repaint();}
+                }
             });
+        if resizable {ctx.data_mut(|d|d.insert_temp(width_id,width));}
         ctx.data_mut(|d|d.insert_temp(pos_id,egui::Pos2::ZERO+(area.response.rect.min+delta-canvas.min)));
         if delta!=egui::Vec2::ZERO {ctx.request_repaint();}
         handle_action(app,host,id,&tab,clicked,module);
@@ -529,6 +554,8 @@ fn show_items(app: &mut App, ui: &mut egui::Ui, items: &[Item], in_motion: bool,
                 };
                 if end > start + 1 || items[start].no_wrap {
                     egui::ScrollArea::horizontal().id_salt("no_wrap_row").auto_shrink([true,true]).show(ui, |ui| { ui.horizontal(&mut row); });
+                } else if matches!(&items[start].content,Ok(Content::Property(w)) if w.slider.is_some()) || matches!(&items[start].content,Ok(Content::Script(w)) if w.slider) {
+                    ui.horizontal(&mut row);
                 } else { ui.horizontal_wrapped(&mut row); }
             }
         });

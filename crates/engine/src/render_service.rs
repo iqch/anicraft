@@ -726,10 +726,22 @@ fn render_batch_by_until(jobs: &[FrameJob], slot: &RasterSlot, cancelled: impl F
 /// Reuse evaluated scenes across passes, while allowing the worker to stop before
 /// starting another evaluation or tile when the service is shutting down.
 fn render_batch_from(jobs: &[FrameJob], slot: &RasterSlot, known: &Scenes, cancelled: impl Fn() -> bool + Sync) -> (Vec<FrameImage>, Scenes) {
+    render_batch_scoped(jobs, slot, known, cancelled, None)
+}
+
+fn render_batch_scoped(jobs: &[FrameJob], slot: &RasterSlot, known: &Scenes, cancelled: impl Fn() -> bool + Sync, token: Option<&Arc<AtomicBool>>) -> (Vec<FrameImage>, Scenes) {
     let mut scenes = Scenes::new();
     for j in jobs {
         if cancelled() { return (Vec::new(), Scenes::new()); }
-        scenes.entry(j.scene).or_insert_with(|| known.get(&j.scene).cloned().unwrap_or_else(|| Arc::new(j.display_list())));
+        scenes.entry(j.scene).or_insert_with(|| known.get(&j.scene).cloned().unwrap_or_else(|| {
+            let dl = match token {
+                Some(flag) => anicraft_doc::render_perf::with_stage_cancel(flag.clone(), || j.display_list()),
+                None => j.display_list(),
+            };
+            Arc::new(dl)
+        }));
+        // A cancelled walk can be partial. Never retain it for another batch.
+        if cancelled() { return (Vec::new(), Scenes::new()); }
     }
     let draw = |j: &FrameJob| {
         if cancelled() { return None; }
@@ -746,6 +758,7 @@ fn render_batch_from(jobs: &[FrameJob], slot: &RasterSlot, known: &Scenes, cance
     // independent workers all starting the same costly nested FX composition.
     let mut primed = HashSet::new();
     for job in jobs {
+        if cancelled() { return (Vec::new(), Scenes::new()); }
         if !job.doc.resolved_scene_sources.is_empty() && job.preview_fx
             && primed.insert(job.scene) {
             // The tile renderer reports any preparation error in its FrameImage.
@@ -973,6 +986,8 @@ struct Queue {
     /// Look-ahead: margin tiles and upcoming playback frames (replaced wholesale).
     prefetch: VecDeque<FrameJob>,
     busy: HashSet<u64>,
+    active: Option<(Vec<u64>, Arc<AtomicBool>)>,
+    active_prefetch: bool,
     shutdown: bool,
     started: u64,
     completed: u64,
@@ -982,6 +997,16 @@ struct Queue {
 }
 
 impl Queue {
+    // Repeated requests for other tiles of the same scene must not starve it.
+    // Once cancelled, a batch stays cancelled even if the user scrubs back.
+    fn supersede(&self, wanted: &[FrameJob]) -> bool {
+        let Some((scenes, token)) = &self.active else { return false };
+        if !wanted.iter().any(|j| scenes.contains(&j.scene)) {
+            token.store(true, Ordering::Release);
+        }
+        token.load(Ordering::Acquire)
+    }
+
     /// Do not mix urgent work with speculative look-ahead. One FX tile can
     /// trigger a complete native Stage render: allow only a small group of
     /// presentations of that same raster, then check the latest urgent queue.
@@ -1136,8 +1161,10 @@ impl RenderService {
     fn request_some(&self, jobs: Vec<FrameJob>, budget: Option<std::time::Duration>) -> Vec<Option<Arc<FrameImage>>> {
         let mut out = Vec::with_capacity(jobs.len());
         let mut missing = Vec::new();
+        let generation;
         {
             let mut cache = self.cache();
+            generation = cache.cleared;
             for j in jobs {
                 match cache.get(j.key) {
                     Some(img) => out.push(Some(img)),
@@ -1151,7 +1178,9 @@ impl RenderService {
         if missing.is_empty() {
             // The new visible view is already cached. Old urgent requests are
             // no longer wanted, even if no replacement render is necessary.
-            self.queue().urgent.clear();
+            let mut q = self.queue();
+            if !q.active_prefetch { q.supersede(&[]); }
+            q.urgent.clear();
             return out;
         }
         if self.worker.is_none() {
@@ -1159,10 +1188,11 @@ impl RenderService {
             let imgs: Vec<Arc<FrameImage>> = match budget {
                 None => render_batch_by(&missing, &self.slot()).into_iter().map(Arc::new).collect(),
                 Some(budget) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
-                    self.render_within(&missing, budget))).unwrap_or_else(|payload|
+                    self.render_within(&missing, budget, generation))).unwrap_or_else(|payload|
                         failed_batch(&missing, payload).into_iter().map(Arc::new).collect()),
             };
             let mut cache = self.cache();
+            if cache.cleared != generation { return out; }
             for img in &imgs {
                 cache.insert(img.clone());
             }
@@ -1174,8 +1204,10 @@ impl RenderService {
             return out;
         }
         let mut q = self.queue();
-        let busy = q.busy.clone();
-        q.urgent = missing.into_iter().filter(|j| !busy.contains(&j.key)).collect();
+        if self.cache().cleared != generation { return out; }
+        let cancelled = q.supersede(&missing);
+        let urgent = missing.into_iter().filter(|j| cancelled || !q.busy.contains(&j.key)).collect();
+        q.urgent = urgent;
         // The caller may enqueue fresh look-ahead for the new frame after this.
         q.prefetch.clear();
         if !q.urgent.is_empty() {
@@ -1186,7 +1218,7 @@ impl RenderService {
 
     /// The first of `jobs`, one after another on this thread, until `budget` is spent (always
     /// at least one). Their scene is evaluated once and kept for the next call.
-    fn render_within(&self, jobs: &[FrameJob], budget: std::time::Duration) -> Vec<Arc<FrameImage>> {
+    fn render_within(&self, jobs: &[FrameJob], budget: std::time::Duration, generation: u64) -> Vec<Arc<FrameImage>> {
         let started = Instant::now();
         let slot = self.slot();
         let mut out = Vec::new();
@@ -1194,16 +1226,16 @@ impl RenderService {
             if !out.is_empty() && started.elapsed() >= budget {
                 break;
             }
-            let dl = {
-                let mut memo = self.shared.scene.lock().unwrap_or_else(PoisonError::into_inner);
-                match memo.as_ref().filter(|(k, _)| *k == j.scene) {
-                    Some((_, dl)) => dl.clone(),
-                    None => {
-                        let dl = Arc::new(j.display_list());
-                        *memo = Some((j.scene, dl.clone()));
-                        dl
-                    }
-                }
+            let hit = {
+                let memo = self.shared.scene.lock().unwrap_or_else(PoisonError::into_inner);
+                memo.as_ref().filter(|(k, _)| *k == j.scene).map(|(_, dl)| dl.clone())
+            };
+            let dl = if let Some(dl) = hit { dl } else {
+                let dl = Arc::new(j.display_list());
+                let cache = self.cache();
+                if cache.cleared != generation { break; }
+                *self.shared.scene.lock().unwrap_or_else(PoisonError::into_inner) = Some((j.scene, dl.clone()));
+                dl
             };
             let raster = slot.raster.as_ref().filter(|_| j.raster != 0 && j.raster == slot.id);
             out.push(Arc::new(render_job_by(j, &dl, raster)));
@@ -1219,7 +1251,7 @@ impl RenderService {
     /// Renders on the calling thread (one scene evaluation, tiles in parallel) and caches the
     /// results: for edits, where showing the change in this frame matters most.
     pub fn render_now_batch(&self, jobs: Vec<FrameJob>) -> Vec<Arc<FrameImage>> {
-        let (mut out, missing): (Vec<Option<Arc<FrameImage>>>, Vec<FrameJob>) = {
+        let (mut out, missing, generation): (Vec<Option<Arc<FrameImage>>>, Vec<FrameJob>, u64) = {
             let mut cache = self.cache();
             let mut missing = Vec::new();
             let out = jobs
@@ -1232,13 +1264,13 @@ impl RenderService {
                     hit
                 })
                 .collect();
-            (out, missing)
+            (out, missing, cache.cleared)
         };
         let fresh: Vec<Arc<FrameImage>> = render_batch_by(&missing, &self.slot()).into_iter().map(Arc::new).collect();
         {
             let mut cache = self.cache();
-            for img in &fresh {
-                cache.insert(img.clone());
+            if cache.cleared == generation {
+                for img in &fresh { cache.insert(img.clone()); }
             }
         }
         let mut it = fresh.into_iter();
@@ -1283,8 +1315,8 @@ impl RenderService {
             Some(_) if !q.busy.is_empty() => "rendering",
             Some(_) => "idle",
         };
-        format!("Worker: {} | batches started/completed: {}/{} | queued: {} | in flight: {} | discarded tiles: {} | last scene items: {} | {}",
-            worker, q.started, q.completed, q.urgent.len() + q.prefetch.len(), q.busy.len(), q.discarded, q.items, q.last_issue)
+        format!("Worker: {} | batches started/completed: {}/{} | queued: {} | in flight: {} | discarded tiles: {} | last scene items: {} | {}\n{}",
+            worker, q.started, q.completed, q.urgent.len() + q.prefetch.len(), q.busy.len(), q.discarded, q.items, q.last_issue, anicraft_doc::render_perf::summary())
     }
 
     /// Recover a terminated worker without retaining its abandoned busy keys.
@@ -1293,6 +1325,7 @@ impl RenderService {
         if let Some(w) = self.worker.take() { let _ = w.join(); }
         {
             let mut q = self.queue();
+            q.active = None;
             q.busy.clear();
             q.urgent.clear();
             q.prefetch.clear();
@@ -1323,9 +1356,11 @@ impl RenderService {
             let mut q = self.queue();
             q.urgent.clear();
             q.prefetch.clear();
-            self.cache().clear();
+            q.supersede(&[]);
+            let mut cache = self.cache();
+            cache.clear();
+            *self.shared.scene.lock().unwrap_or_else(PoisonError::into_inner) = None;
         }
-        *self.shared.scene.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     /// Change the memory limit without clearing existing frame pictures.
@@ -1387,16 +1422,19 @@ fn worker_loop(s: &Shared) {
     loop {
         // Bounded batches from one priority class; the cache generation is
         // captured under the queue lock, just as in forget_pictures.
-        let (jobs, cleared): (Vec<FrameJob>, u64) = {
+        let (jobs, cleared, token) = {
             let mut q = s.queue.lock().unwrap_or_else(PoisonError::into_inner);
             loop {
                 if q.shutdown {
                     return;
                 }
                 if !q.urgent.is_empty() || !q.prefetch.is_empty() {
+                    q.active_prefetch = q.urgent.is_empty();
                     let batch = q.take_batch();
+                    let token = Arc::new(AtomicBool::new(false));
+                    q.active = Some((batch.iter().map(|j| j.scene).collect(), token.clone()));
                     let cleared = s.cache.lock().unwrap_or_else(PoisonError::into_inner).cleared;
-                    break (batch, cleared);
+                    break (batch, cleared, token);
                 }
                 q = s.wake.wait(q).unwrap_or_else(PoisonError::into_inner);
             }
@@ -1414,7 +1452,7 @@ fn worker_loop(s: &Shared) {
         #[cfg(not(target_arch = "wasm32"))]
         let _trace = anicraft_render::lifecycle_trace::span("render_worker.batch");
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(||
-            render_batch_from(&todo, &slot, &scenes, || s.stopping.load(Ordering::Acquire))));
+            render_batch_scoped(&todo, &slot, &scenes, || s.stopping.load(Ordering::Acquire) || token.load(Ordering::Acquire), Some(&token))));
         let (imgs, evaluated) = match result {
             Ok(result) => result,
             Err(payload) => {
@@ -1431,7 +1469,11 @@ fn worker_loop(s: &Shared) {
         {
             let mut cache = s.cache.lock().unwrap_or_else(PoisonError::into_inner);
             // Cleared meanwhile (`forget_pictures`): these show a document put aside.
-            if cache.cleared == cleared {
+            if token.load(Ordering::Acquire) {
+                discarded += todo.len();
+                issue = "Superseded Stage request";
+                scenes.clear();
+            } else if cache.cleared == cleared {
                 for img in imgs {
                     if !cache.keeps(img.set) { discarded += 1; issue = "Retired picture set"; }
                     else if let Some(error) = &img.error {
@@ -1447,6 +1489,7 @@ fn worker_loop(s: &Shared) {
         }
         {
             let mut q = s.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            q.active = None;
             q.completed += 1;
             q.discarded += discarded as u64;
             q.items = items;

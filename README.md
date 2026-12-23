@@ -249,7 +249,14 @@ with extensions for connected animation and digital production workflows. The Fe
 section above describes the upstream foundation; the following highlights the areas
 added or extended in this fork, rather than claiming every underlying capability as new.
 
-**Current review scope: AC-R275 runtime source, AC-R279 documentation.** This section is a map of fork capabilities, **not a claim of current Windows release acceptance**. The [final upstream proposal](UPSTREAM_PROPOSAL.md) and [developer handoff](docs/iqch/developer-handoff-r240.md) distinguish verified historical runs from later source candidates. AC-R222 adds continuous appearance interpolation for existing Native NURBS frame states.
+**Current review scope: AC-R391 runtime source, AC-R392 documentation.** This section is a map of fork capabilities, **not a claim of current Windows release acceptance**. The [final upstream proposal](UPSTREAM_PROPOSAL.md) and [developer handoff](docs/iqch/developer-handoff-r240.md) distinguish verified historical runs from later source candidates. AC-R222 adds continuous appearance interpolation for existing Native NURBS frame states.
+
+### Current additions (R373–R391)
+
+- **Asset Warp (R383–R389):** Classic/ARAP deformation, Grid/Alpha topology, bone-driven pins and optional contour constraints, weight overlays and Ctrl-drag pin relocation. [Workflow and limits](docs/iqch/asset-warp.md).
+- **LayerRig (R379–R391):** spring-aware opposing IK candidates, root-to-leaf effectors, Split/Mirror, interactive rest-subtree rotation, and T-pose switching independently of layer locks. [Rig workflow](docs/iqch/layer-rig-joint-effectors.md).
+- **Stage and Timeline (R377–R380):** relocated navigation, U/Ctrl+U, shared rig preparation, bounded NURBS cache, ordered parallel rasterization, interactive cancellation and cumulative diagnostics. [GUI and rendering](docs/iqch/gui-and-workflow.md).
+- **Puppet and NURBS (R373–R382):** native Debris Cutout, expanded appearance channels, non-modal Python editor and resizable per-instance onscreen controls. [Puppet](docs/iqch/puppet-controls.md) · [Attachments](docs/iqch/native-nurbs-attachments.md).
 
 ### Animation and production workflow
 
@@ -382,7 +389,7 @@ The details, including the server entry for other MCP clients, are in [`docs/mcp
 
 [**docs/roadmap.md**](docs/roadmap.md) has the prioritised backlog, where every open pull request fits, and the honest status by dimension; [**docs/parity.md**](docs/parity.md) compares AniCraft with the reference app feature by feature.
 
-**Fork status:** AC-R279 is a source candidate for discussion, not a production-ready release. The Sequence Editor is a prototype; general cross-object property links and optional Python expressions are design-only; phase-local Puppet controls include host-timeline animation and direct-child manipulation in source. Full deferred compositor migration and genuine Viewer proxy computation remain unfinished. [Scope and limitations](UPSTREAM_PROPOSAL.md#8-explicitly-experimental-or-design-only).
+**Fork status:** AC-R392 is a source candidate for discussion, not a production-ready release. The Sequence Editor is a prototype; general cross-object property links and optional Python expressions are design-only; phase-local Puppet controls include host-timeline animation and direct-child manipulation in source. Full deferred compositor migration and genuine Viewer proxy computation remain unfinished. [Scope and limitations](UPSTREAM_PROPOSAL.md#8-explicitly-experimental-or-design-only).
 
 **What's missing (upstream foundation):** ActionScript beyond the timeline subset (frame scripts are kept, and those
 that control the timeline run; ADR 0013), and motion tweens from XFL.
@@ -666,7 +673,7 @@ AC-R320 — Frame Python module editor uses shared clipboard and selection-prese
 
 AC-R321 — Player traversal, controller overlays and child picking apply transient Puppet auto output after host tween sampling, including child clip frames. Empty phase controls fall back to the symbol layout.
 
-AC-R322 — An automatic callback that raises or returns False loses its own writes only. Invalid output values are skipped individually. Puppet Controls → Auto · last evaluation shows the last recorded inputs, child frame writes and errors for the instance and phase. Opening it never runs Python.
+AC-R322 — An automatic callback that raises or returns False loses its own writes only. Invalid output values are skipped individually. The former Auto · last evaluation panel was removed in R381; automatic evaluation remains.
 
 ## AC-R361–R371 — unified animation editing, IK and render diagnostics
 

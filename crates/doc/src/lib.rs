@@ -31,6 +31,7 @@ pub mod native_routing;
 pub mod native_pin;
 pub mod geometry_context;
 mod native_render;
+pub mod render_perf;
 mod native_bake;
 pub use native_bake::NativeBake;
 pub use usd_hydra::{UsdHydra, UsdHydraSpec};

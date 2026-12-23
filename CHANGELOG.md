@@ -1,3 +1,17 @@
+## AC-R392 — Documentation only: consolidate R373–R391; update README, upstream proposal and engineering guides. No runtime changes or new acceptance runs.
+
+## AC-R390–R391 — Spring-aware opposing IK candidates; T-pose toggle independent of layer lock.
+
+## AC-R387–R389 — Bone context actions, rest-subtree rotation, independent Warp binding switches and Ctrl-drag pin relocation.
+
+## AC-R383–R386 — Bone-driven Asset Warp pins, Classic/ARAP, Grid/Alpha topology and pin weight diagnostics.
+
+## AC-R379–R382 — IK and Stage optimizations, render counters, onscreen controls and edge resizing.
+
+## AC-R377–R378 — Timeline navigation relocation and layout correction.
+
+## AC-R373–R376 — Native Debris Cutout, NURBS appearance publication, non-modal Puppet Python editor and compilation correction.
+
 ## AC-R372 — Documentation only: consolidate R361–R371 Motion Editor, IK, render diagnostics and section headers; update README and upstream proposal. No runtime changes or new acceptance runs.
 
 ## AC-R371 — Prevent display-time numeric clamping from creating Motion Editor keys during scrubbing.

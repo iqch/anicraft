@@ -39,22 +39,29 @@ fn shown(app: &App) -> Vec<Shown> {
         if !l.visible || tl.hidden_by_folder(i) || !matches!(l.kind, LayerKind::Normal) {
             continue;
         }
-        let Some((_, els)) = evaluate_layer_elements(l, app.s.frame) else { continue };
+        let Some((_, els)) = anicraft_engine::doc::evaluate_timeline_layer(&app.s.doc, tl, l.id, app.s.frame) else { continue };
+        let rig = std::cell::OnceCell::new();
+        let space = tl.rig_space(l.id, app.s.frame, app.s.doc.stage.fps);
         for e in els.iter() {
             let ElementKind::Shape(sh) = &e.kind else { continue };
             let Some(w) = sh.live_warp() else { continue };
+            let authored_count = w.pins.len();
+            let posed = rig.get_or_init(|| anicraft_engine::doc::armature::LayerPinRig::at(&app.s.doc, tl, l.id, app.s.frame))
+                .as_ref().map(|rig| rig.posed(w, e.transform, sh.fill_rule));
+            let w = posed.as_ref().unwrap_or(w);
             let Some(mesh) = w.mesh() else { continue };
-            let m: Affine = e.transform;
+            let m: Affine = space.mul(&e.transform);
             let at = |i: u32| mesh.shown.get(i as usize).map(|v| m.apply(*v));
             let mut edges = Vec::with_capacity(mesh.tris.len() * 2);
-            for t in &mesh.tris {
-                // Each triangle's first two edges draw the grid and its diagonals once.
-                if let (Some(a), Some(b), Some(c)) = (at(t[0]), at(t[1]), at(t[2])) {
-                    edges.push((a, b));
-                    edges.push((b, c));
+            let mut seen = std::collections::HashSet::new();
+            for &[a,b,c] in &mesh.tris {
+                for (u,v) in [(a,b),(b,c),(c,a)] {
+                    if seen.insert((u.min(v),u.max(v))) && let (Some(p),Some(q)) = (at(u),at(v)) {
+                        edges.push((p,q));
+                    }
                 }
             }
-            let pins = w.pins.iter().map(|p| (p.id, m.apply(p.at))).collect();
+            let pins = w.pins.iter().take(authored_count).map(|p| (p.id, m.apply(p.at))).collect();
             out.push(Shown { element: e.id, color: to_color32(l.color), locked: l.locked || tl.locked_by_folder(l.id), edges, pins });
         }
     }
@@ -138,8 +145,8 @@ pub fn drag_start(app: &mut App, xf: Xf, press: Pos2) -> Drag {
 }
 
 /// Continues a pin drag to stage point `c`.
-pub fn drag_to(app: &mut App, element: ElementId, pin: PinId, c: Pos2) {
-    app.run("warp.pin_move", json!({"element": element.0, "pin": pin.0, "x": c.x, "y": c.y}));
+pub fn drag_to(app: &mut App, element: ElementId, pin: PinId, c: Pos2, relocate: bool) {
+    app.run("warp.pin_move", json!({"element": element.0, "pin": pin.0, "x": c.x, "y": c.y, "relocate": relocate}));
 }
 
 /// Delete removes the picked pin; Esc drops the pick.

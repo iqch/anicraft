@@ -86,3 +86,11 @@ R363 releases mutable thread-local cache borrows before computing cache misses i
 Collapsible headings in Properties and other panels using the shared section component use a 14-point heading font, bold when available, and a neutral `#999999` border, left strip and focus outline. Hover background remains theme-dependent. Disclosure and existing open/closed state are preserved.
 
 See also [unified Motion Editor](motion-editor.md).
+
+## R377–R382 — Timeline navigation and Stage performance
+
+Scene selection and symbol breadcrumbs are above the Timeline toolbar, including the floating Timeline. The duplicate Scene selector and former Stage header controls (dimensions, Onion skin, Clip Stage and Zoom field/list) are removed from that location, not from the underlying functionality. With the pointer over Timeline, U ascends one level and Ctrl+U returns to the originating scene or root Library symbol; elsewhere Ctrl+U retains Preferences.
+
+R380 prepares shared rig deformation data once per layer pose, expands the NURBS raster cache to 64 entries and a 64 MiB pixel-buffer budget, and batches small independent NURBS raster jobs (up to four) while preserving compositing order. Interactive background Stage work can cancel obsolete requests between layers and object groups; incomplete display lists are not published. Export is not cancelled by scrubbing.
+
+Render Diagnostics reports cumulative process-wide skeleton, deformation, NURBS raster and layer FX timings and call counts, plus cache hits, misses and memory. Parallel task times may exceed elapsed frame time. No measured speedup or pixel-equivalence guarantee is asserted.

@@ -940,72 +940,103 @@ pub(crate) fn apply_layer_skeleton(file: &mut CurveFile, object: &NativeNurbsObj
 }
 
 pub(crate) fn apply_pin_skeleton(file: &mut CurveFile, object: &NativeNurbsObject, arm: &armature::Armature, pose: &armature::Pose, authored_indices: bool, delta_mush: bool) -> Result<(), String> {
-    // In T-pose the live editor must display authored NURBS immediately;
-    // only the off-thread diagnostics recalculate rest-space bindings.
-    if arm.t_pose { return Ok(()); }
-    let segments = armature::layer_segments(arm);
-    let captures = armature::layer_captures(arm);
-    if segments.is_empty() { return Ok(()) }
-    // Shape instances, Native NURBS and FX exports must all use the same
-    // scene-evaluated pose, including keyed motion, springs and clip effectors.
-    let placed = armature::place(arm, &[], pose);
-    let matrices: std::collections::HashMap<armature::BoneId, anicraft_geom::Affine> = arm.bones.iter().filter(|b| b.layer_joint)
-        .filter_map(|b| placed.get(&b.child).copied().map(|m| (b.id, m))).collect();
-    let circles = armature::active_layer_pushups(arm, pose);
-    let active_pushups = !circles.is_empty();
-    if matrices.values().all(|m| *m == anicraft_geom::Affine::IDENTITY) && !active_pushups { return Ok(()) }
-    let inv_object = object.transform.inverse().ok_or("non-invertible native object in layer rig")?;
-    // Only the root curve is the layer-rig target. Additional CurveRecords are
-    // source geometry (e.g. hidden Debris phases), not separate skin members.
-    let root = file.root;
-    let refined_root = if authored_indices { file.curve(root).ok_or("missing root")?.clone() } else { layer_root_bind_geometry(file, object)? };
-    let regions = crate::skin::BindRegionFields::new(arm);
-    for rec in file.curves.iter_mut().filter(|record| record.id == root) {
-        // The evaluated CurveFile is transient: enhance only the root's skin
-        // geometry before computing weights; authored CV indices are untouched.
-        rec.curve = refined_root.clone();
-        let inv_curve = rec.curve.xf.inverse();
-        if !inv_curve.as_coeffs().iter().all(|v| v.is_finite()) { return Err("non-invertible native curve in layer rig".into()); }
-        let (sites, mut bindings) = layer_curve_sites_and_bindings_with_capture(&rec.curve, object, &segments, &captures, arm.skinning_method, arm.harmonic_iterations, arm.harmonic_open_width)?;
-        regions.apply(sites, &mut bindings);
-        // Evaluate every original control in stage space, then refine the transient
-        // contour as one object. A point-by-point edit would hide neighbourhood
-        // information from the rest-relative Delta Mush pass.
-        let curve_xf = rec.curve.xf;
-        let object_xf = object.transform;
-        let rest = map_cv(rec.curve.path.controls(), 256, |_, cp| {
-            let control = curve_xf * cp.position;
-            object_xf.apply(anicraft_geom::Vec2::new(control.x as f32, control.y as f32))
-        });
-        let posed = map_cv(&rest, 64, |index, &point| {
-            let mut offset = anicraft_geom::Vec2::ZERO;
-            if let Some(binding) = bindings.get(index) {
-                for &crate::skin::Influence(bone, weight) in &binding.bones {
-                    if let Some(matrix) = matrices.get(&bone) { offset = offset + (matrix.apply(point) - point) * weight; }
-                }
-            }
-            let moved = point + offset;
-            moved + armature::pushup_displacement(&circles, moved)
-        });
-        let smoothed = if delta_mush {
-            let mut bound: Vec<bool> = bindings.iter().map(|binding| !binding.bones.is_empty()).collect();
-            // Corners separate smoothing spans.
-            for &i in rec.curve.path.corners() {
-                if let Some(flag) = bound.get_mut(i) { *flag = false; }
-            }
-            crate::skin::delta_mush_contour(&rest, &posed, &bound, rec.curve.path.is_periodic())
-        } else { posed };
-        if smoothed != rest {
-            let controls = rec.curve.path.controls();
-            let positions = map_cv(&smoothed, 256, |i, &moved| {
-                if moved == rest[i] { return controls[i].position; }
-                let local = inv_object.apply(moved);
-                inv_curve * Point::new(f64::from(local.x), f64::from(local.y))
-            });
-            rec.curve.path = rec.curve.path.with_control_positions(&positions).map_err(|e| e.to_string())?;
-        }
+    LayerSkin::new(arm, pose).apply(file, object, authored_indices, delta_mush)
+}
+
+// Lifetime is one evaluated layer, including all stacking slots in that layer.
+// None is a valid identity/T-pose, distinct from a legacy object without a rig.
+pub(crate) struct LayerSkin<'a> {
+    arm: &'a armature::Armature,
+    data: Option<SkinData>,
+}
+struct SkinData {
+    segments: Vec<(armature::BoneId, anicraft_geom::Vec2, anicraft_geom::Vec2)>,
+    captures: Vec<crate::skin::Capture>,
+    matrices: std::collections::HashMap<armature::BoneId, anicraft_geom::Affine>,
+    circles: Vec<armature::BoneAt>,
+    regions: crate::skin::BindRegionFields,
+}
+impl<'a> LayerSkin<'a> {
+    pub(crate) fn new(arm: &'a armature::Armature, pose: &armature::Pose) -> Self {
+        let _time = crate::render_perf::RIG.start();
+        Self { arm, data: SkinData::prepare(arm, pose) }
     }
-    file.validate().map_err(|e| e.to_string())
+
+    pub(crate) fn apply(&self, file: &mut CurveFile, object: &NativeNurbsObject, authored_indices: bool, delta_mush: bool) -> Result<(), String> {
+        let Some(SkinData { segments, captures, matrices, circles, regions }) = &self.data else { return Ok(()) };
+        let arm = self.arm;
+        let inv_object = object.transform.inverse().ok_or("non-invertible native object in layer rig")?;
+        // Only the root curve is the layer-rig target. Additional CurveRecords are
+        // source geometry (e.g. hidden Debris phases), not separate skin members.
+        let root = file.root;
+        let refined_root = if authored_indices { file.curve(root).ok_or("missing root")?.clone() } else { layer_root_bind_geometry(file, object)? };
+        for rec in file.curves.iter_mut().filter(|record| record.id == root) {
+            // The evaluated CurveFile is transient: enhance only the root's skin
+            // geometry before computing weights; authored CV indices are untouched.
+            rec.curve = refined_root.clone();
+            let inv_curve = rec.curve.xf.inverse();
+            if !inv_curve.as_coeffs().iter().all(|v| v.is_finite()) { return Err("non-invertible native curve in layer rig".into()); }
+            let (sites, mut bindings) = layer_curve_sites_and_bindings_with_capture(&rec.curve, object, segments, captures, arm.skinning_method, arm.harmonic_iterations, arm.harmonic_open_width)?;
+            regions.apply(sites, &mut bindings);
+            // Evaluate every original control in stage space, then refine the transient
+            // contour as one object. A point-by-point edit would hide neighbourhood
+            // information from the rest-relative Delta Mush pass.
+            let curve_xf = rec.curve.xf;
+            let object_xf = object.transform;
+            let rest = map_cv(rec.curve.path.controls(), 256, |_, cp| {
+                let control = curve_xf * cp.position;
+                object_xf.apply(anicraft_geom::Vec2::new(control.x as f32, control.y as f32))
+            });
+            let posed = map_cv(&rest, 64, |index, &point| {
+                let mut offset = anicraft_geom::Vec2::ZERO;
+                if let Some(binding) = bindings.get(index) {
+                    for &crate::skin::Influence(bone, weight) in &binding.bones {
+                        if let Some(matrix) = matrices.get(&bone) { offset = offset + (matrix.apply(point) - point) * weight; }
+                    }
+                }
+                let moved = point + offset;
+                moved + armature::pushup_displacement(circles, moved)
+            });
+            let smoothed = if delta_mush {
+                let mut bound: Vec<bool> = bindings.iter().map(|binding| !binding.bones.is_empty()).collect();
+                // Corners separate smoothing spans.
+                for &i in rec.curve.path.corners() {
+                    if let Some(flag) = bound.get_mut(i) { *flag = false; }
+                }
+                crate::skin::delta_mush_contour(&rest, &posed, &bound, rec.curve.path.is_periodic())
+            } else { posed };
+            if smoothed != rest {
+                let controls = rec.curve.path.controls();
+                let positions = map_cv(&smoothed, 256, |i, &moved| {
+                    if moved == rest[i] { return controls[i].position; }
+                    let local = inv_object.apply(moved);
+                    inv_curve * Point::new(f64::from(local.x), f64::from(local.y))
+                });
+                rec.curve.path = rec.curve.path.with_control_positions(&positions).map_err(|e| e.to_string())?;
+            }
+        }
+        file.validate().map_err(|e| e.to_string())
+    }
+}
+
+impl SkinData {
+    fn prepare(arm: &armature::Armature, pose: &armature::Pose) -> Option<Self> {
+        // In T-pose the live editor must display authored NURBS immediately;
+        // only the off-thread diagnostics recalculate rest-space bindings.
+        if arm.t_pose { return None; }
+        let segments = armature::layer_segments(arm);
+        let captures = armature::layer_captures(arm);
+        if segments.is_empty() { return None }
+        // Shape instances, Native NURBS and FX exports must all use the same
+        // scene-evaluated pose, including keyed motion, springs and clip effectors.
+        let placed = armature::place(arm, &[], pose);
+        let matrices: std::collections::HashMap<armature::BoneId, anicraft_geom::Affine> = arm.bones.iter().filter(|b| b.layer_joint)
+            .filter_map(|b| placed.get(&b.child).copied().map(|m| (b.id, m))).collect();
+        let circles = armature::active_layer_pushups(arm, pose);
+        let active_pushups = !circles.is_empty();
+        if matrices.values().all(|m| *m == anicraft_geom::Affine::IDENTITY) && !active_pushups { return None }
+        Some(Self { segments, captures, matrices, circles, regions: crate::skin::BindRegionFields::new(arm) })
+    }
 }
 
 /// Evaluate the modern host rig, or (only without a LayerRig) the old named

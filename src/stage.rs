@@ -778,7 +778,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             _ if let Some(i) = guide_hot => crate::rulers::cursor(app, i),
             _ if let Drag::SliceGuide { guide } = app.drag => guide.cursor(),
             _ if let Some(guide) = slice_hot => guide.cursor(),
-            _ if matches!(app.drag, Drag::Hint { .. } | Drag::CameraPan { .. } | Drag::BonePose { .. } | Drag::JointPose { .. } | Drag::BoneRotate { .. } | Drag::JointRotate { .. } | Drag::WarpPin { .. }) => CursorIcon::Grabbing,
+            _ if matches!(app.drag, Drag::Hint { .. } | Drag::CameraPan { .. } | Drag::BonePose { .. } | Drag::JointPose { .. } | Drag::BoneRestRotate { .. } | Drag::BoneRotate { .. } | Drag::JointRotate { .. } | Drag::WarpPin { .. }) => CursorIcon::Grabbing,
             _ if matches!(app.drag, Drag::ArmatureMove { .. }) => CursorIcon::Move,
             Tool::Select if app.drag == Drag::None && pointer.is_some_and(|p| crate::bone_tool::pick(app, xf, p).is_some()) => CursorIcon::Grab,
             _ if paused => CursorIcon::NotAllowed,
@@ -853,7 +853,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         crate::pathtools::pen_input(app, ui, &resp, xf);
     }
 
-    if resp.drag_started() {
+    if app.bone_mirror.is_none() && resp.drag_started() {
         let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(canvas.center());
         let sp = to_stage(press);
         let effector_pressed = app.s.hit_test(to_v(sp), 9.0 / zoom.max(1e-3))
@@ -1075,7 +1075,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 Tool::Zoom => Drag::None,
             }
         };
-        if matches!(app.drag, Drag::NativeControl { .. } | Drag::NativeAttachment { .. } | Drag::NativeWeight { .. } | Drag::NativeEditMove { .. } | Drag::BoneAttraction { .. } | Drag::BoneRestJoint { .. }) {
+        if matches!(app.drag, Drag::NativeControl { .. } | Drag::NativeAttachment { .. } | Drag::NativeWeight { .. } | Drag::NativeEditMove { .. } | Drag::BoneAttraction { .. } | Drag::BoneRestJoint { .. } | Drag::BoneRestRotate { .. }) {
             crate::bone_tool::set_binding_preview_dragging(true);
         }
     }
@@ -1090,7 +1090,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
     if resp.dragged()
         && let Some(c) = resp.interact_pointer_pos().map(to_stage)
-        && matches!(app.drag, Drag::Bone { .. } | Drag::NativeBone { .. } | Drag::BoneDraftJoint { .. } | Drag::BoneRestJoint { .. } | Drag::PushupFalloff { .. } | Drag::BoneAttraction { .. } | Drag::PushupRadius { .. } | Drag::BonePose { .. } | Drag::JointPose { .. } | Drag::BoneRotate { .. } | Drag::JointRotate { .. } | Drag::ArmatureMove { .. })
+        && matches!(app.drag, Drag::Bone { .. } | Drag::NativeBone { .. } | Drag::BoneDraftJoint { .. } | Drag::BoneRestJoint { .. } | Drag::PushupFalloff { .. } | Drag::BoneAttraction { .. } | Drag::PushupRadius { .. } | Drag::BonePose { .. } | Drag::JointPose { .. } | Drag::BoneRestRotate { .. } | Drag::BoneRotate { .. } | Drag::JointRotate { .. } | Drag::ArmatureMove { .. })
     {
         let mut d = app.drag;
         crate::bone_tool::drag_to(app, &mut d, c);
@@ -1325,7 +1325,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             }
             (Drag::WarpPin { element, pin }, Some(c)) => {
                 let (element, pin) = (*element, *pin);
-                crate::warp_tool::drag_to(app, element, pin, c);
+                crate::warp_tool::drag_to(app, element, pin, c, ctrl);
             }
             (d @ Drag::Width { .. }, Some(c)) => {
                 let d = *d;
@@ -1349,7 +1349,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     }
 
     if resp.drag_stopped() {
-        if matches!(app.drag, Drag::NativeControl { .. } | Drag::NativeAttachment { .. } | Drag::NativeWeight { .. } | Drag::NativeEditMove { .. } | Drag::BoneAttraction { .. } | Drag::BoneRestJoint { .. }) {
+        if matches!(app.drag, Drag::NativeControl { .. } | Drag::NativeAttachment { .. } | Drag::NativeWeight { .. } | Drag::NativeEditMove { .. } | Drag::BoneAttraction { .. } | Drag::BoneRestJoint { .. } | Drag::BoneRestRotate { .. }) {
             crate::bone_tool::set_binding_preview_dragging(false);
         }
         match app.drag {
@@ -1359,7 +1359,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 app.s.end_gesture();
             }
             Drag::Bend { .. } | Drag::RawPoint { .. } | Drag::RawHandle { .. } => end_raw_drag(app),
-            Drag::Transform { .. } | Drag::SliceGuide { .. } | Drag::Points { .. } | Drag::Hint { .. } | Drag::MotionMove { .. } | Drag::CameraPan { .. } | Drag::CameraRotate { .. } | Drag::BonePose { .. } | Drag::JointPose { .. } | Drag::BoneRotate { .. } | Drag::JointRotate { .. } | Drag::ArmatureMove { .. } | Drag::PushupFalloff { .. } | Drag::BoneAttraction { .. } | Drag::PushupRadius { .. } | Drag::BoneRestJoint { .. } | Drag::WarpPin { .. } | Drag::NativeControl { .. } | Drag::NativeAttachment { .. } | Drag::NativeWeight { .. } | Drag::NativeMove { .. } | Drag::NativeEditMove { .. } | Drag::NativeXf { .. } => app.s.end_gesture(),
+            Drag::Transform { .. } | Drag::SliceGuide { .. } | Drag::Points { .. } | Drag::Hint { .. } | Drag::MotionMove { .. } | Drag::CameraPan { .. } | Drag::CameraRotate { .. } | Drag::BonePose { .. } | Drag::JointPose { .. } | Drag::BoneRestRotate { .. } | Drag::BoneRotate { .. } | Drag::JointRotate { .. } | Drag::ArmatureMove { .. } | Drag::PushupFalloff { .. } | Drag::BoneAttraction { .. } | Drag::PushupRadius { .. } | Drag::BoneRestJoint { .. } | Drag::WarpPin { .. } | Drag::NativeControl { .. } | Drag::NativeAttachment { .. } | Drag::NativeWeight { .. } | Drag::NativeMove { .. } | Drag::NativeEditMove { .. } | Drag::NativeXf { .. } => app.s.end_gesture(),
             Drag::Bone { from, parent, head, cur } => crate::bone_tool::drag_end(app, xf, from, parent, head, cur),
             Drag::NativeBone { native, curve, parent, head, cur } => crate::bone_tool::native_drag_end(app, native, curve, parent, head, cur),
             Drag::BoneDraftJoint { .. } => {},
@@ -1397,7 +1397,27 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         app.path_pick = None;
         app.status_ok(tr!("Attach to Path cancelled."));
     }
-    if resp.clicked()
+    let mirror_active = app.bone_mirror.is_some();
+    if let Some(pick) = app.bone_mirror.take() {
+        let valid = !preview && pick.document == app.s.object_document_id && pick.scene == app.s.scene && pick.editing == app.s.editing && pick.frame == app.s.frame
+            && app.s.timeline().layer(pick.layer).and_then(|l| l.bone_data_at(app.s.frame)).is_some_and(|a| a.t_pose && a.bone(pick.bone).is_some_and(|b| b.head == pick.origin));
+        if valid && !ui.input(|i| i.key_pressed(egui::Key::Escape)) && !resp.secondary_clicked() {
+            if let Some(p) = resp.hover_pos() {
+                let start = xf.to_screen(pick.origin);
+                let d = p-start;
+                if d.length() > 0.1 {
+                    let ray = d.normalized() * canvas.size().length();
+                    painter.line_segment([start-ray,start+ray],egui::Stroke::new(1.0,egui::Color32::LIGHT_BLUE));
+                }
+            }
+            if resp.clicked() && !panning && let Some(p) = resp.interact_pointer_pos() {
+                let point = xf.to_stage(p);
+                if point.distance(pick.origin)>0.001 { app.run("bone.mirror",json!({"bone":pick.bone.0,"point":[point.x,point.y]})); }
+                else { app.bone_mirror = Some(pick); }
+            } else { app.bone_mirror = Some(pick); }
+        }
+    }
+    if !mirror_active && resp.clicked()
         && !paused
         && let Some(p) = resp.interact_pointer_pos() {
             let sp = to_stage(p);
@@ -1564,7 +1584,7 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         app.hint_menu = resp.interact_pointer_pos().and_then(hint_at).map(|m| m.index);
     }
     let mut rig_context_hit = false;
-    if resp.secondary_clicked() && !completed_bone_this_event && !preview
+    if !mirror_active && resp.secondary_clicked() && !completed_bone_this_event && !preview
         && matches!(app.tool, Tool::Select | Tool::Bone | Tool::Bind)
         && app.bone_draft.is_none() && let Some(p) = resp.interact_pointer_pos()
     {
@@ -1711,10 +1731,11 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         crate::pathtools::subselect_double_click(app, p, xf);
     }
 
-    if !completed_bone_this_event && !preview && app.tool != Tool::NativeNurbs
+    if !mirror_active && !completed_bone_this_event && !preview && app.tool != Tool::NativeNurbs
         && (app.tool != Tool::Bone || app.bone_draft.is_none()) { resp.context_menu(|ui| {
         ui.set_min_width(220.0);
         crate::native_tool::pin_menu(app,ui);
+        if crate::bone_tool::topology_menu(app,ui) { return; }
         if crate::bone_tool::reset_button(app,ui) { ui.close(); return; }
         if let Some((layer, joint)) = app.joint_sel {
             if ui.button(tr!("Create Joint Effector")).clicked() {

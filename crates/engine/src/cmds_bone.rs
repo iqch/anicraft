@@ -22,6 +22,9 @@ use std::sync::Arc;
 pub fn specs() -> Vec<CommandSpec> {
     let c = |id, label, params, mutates, run| CommandSpec { id, label, menu: "", shortcut: None, params, mutates, run };
     vec![
+        c("bone.rotate_rest_branch", "Rotate Rest Bone", "{bone, rotate_by:degrees} rotates the rest branch without changing pose angles", true, rotate_rest_branch),
+        c("bone.split", "Split", "{bone} splits a LayerRig bone in T-pose", true, split_bone),
+        c("bone.mirror", "Mirror", "{bone, point:[x,y]} mirrors a LayerRig branch in T-pose", true, mirror_bone),
         c("bone.layer_chain", "Draw Bone Chain on Layer", "{layer?, joints:[[x,y],...], parent?:bone id, start_joint?:node id} creates or extends a virtual joint chain, including from a root joint; automatically rigs every drawable on the hosting layer, never moves objects to another layer", true, layer_chain),
         c("bone.add_native", "Add Bone to Native NURBS", "{native, curve, head:[x,y], tail:[x,y], parent?:bone id, radius?:local units} creates a real Bone on an Armature layer and binds a stable main control anchor; no proxy Shape or Element", true, add_native),
         c(
@@ -977,7 +980,7 @@ fn skinning(s: &mut Session, p: &Value) -> Result<Value> {
 fn t_pose(s: &mut Session, p: &Value) -> Result<Value> {
     let enabled = opt_bool(p, "enabled")?.ok_or_else(|| EngineError::Param("enabled is required".into()))?;
     let id = opt_u64(p, "layer")?.map(LayerId).unwrap_or(s.layer);
-    unlocked(s, id)?;
+    // Rest/animated display is independent of layer editing locks.
     let frame=s.frame;
     let layer = s.layer_mut(Some(id))?;
     if layer.kind != LayerKind::Armature { return Err(EngineError::State("T-pose is available only on an armature layer".into())); }
@@ -1023,6 +1026,159 @@ fn rotate_joint(s: &mut Session, p: &Value) -> Result<Value> {
 /// outgoing bones, so all siblings are edited together, never pulled apart.
 /// The bind is procedural against the authored rest geometry and is evaluated
 /// afresh after every rest edit; pose keyframes remain unchanged.
+fn topology_target(s: &Session, p: &Value) -> Result<(LayerId, Armature, Bone)> {
+    let id = bone_param(p)?;
+    let (lid, arm) = find_bone(s, id)?;
+    unlocked(s, lid)?;
+    if !arm.is_layer_rig() || !arm.t_pose || !s.timeline().layer(lid).is_some_and(|l| l.keyframe_starting_at(s.frame).is_some()) {
+        return Err(EngineError::State("Select an exact LayerRig key in T-pose".into()));
+    }
+    let bone = arm.bone(id).ok_or_else(|| EngineError::State("bone not found".into()))?.clone();
+    Ok((lid, (*arm).clone(), bone))
+}
+
+fn rotate_rest_branch(s: &mut Session, p: &Value) -> Result<Value> {
+    let (lid, mut arm, root) = topology_target(s, p)?;
+    let by = opt_f32(p, "rotate_by")?.ok_or_else(|| EngineError::Param("rotate_by is required".into()))?.to_radians();
+    if !by.is_finite() { return Err(EngineError::Param("rotation must be finite".into())); }
+    let rotation = Affine::translate(root.head.x, root.head.y).mul(&Affine::rotate(by)).mul(&Affine::translate(-root.head.x, -root.head.y));
+    let branch: std::collections::HashSet<_> = arm.subtree(root.id).into_iter().collect();
+    let joints: std::collections::HashSet<_> = arm.bones.iter().filter(|b| branch.contains(&b.id)).map(|b| b.child).collect();
+    for b in arm.bones.iter_mut().filter(|b| branch.contains(&b.id)) {
+        if b.id != root.id { b.head = rotation.apply(b.head); }
+        b.tail = rotation.apply(b.tail);
+        if [b.head, b.tail].iter().any(|v| !v.is_finite() || v.x.abs() > MAX_COORD || v.y.abs() > MAX_COORD) { return Err(EngineError::Param("rotated joint exceeds coordinate range".into())); }
+    }
+    let frame = s.frame;
+    let host = s.timeline().layer(lid).and_then(|l| l.parent).unwrap_or(lid);
+    let host_space = s.timeline().rig_space(host, frame, s.doc.stage.fps);
+    let inverse = host_space.inverse().ok_or_else(|| EngineError::State("singular rig transform".into()))?;
+    let world_rotation = host_space.mul(&rotation).mul(&inverse);
+    let mut effectors = Vec::new();
+    for binding in arm.joint_effectors.iter().filter(|e| joints.contains(&e.joint)) {
+        let found = find_instance(s, binding.clip).ok_or_else(|| EngineError::State("branch effector missing at current frame".into()))?;
+        unlocked(s, found.layer)?;
+        if s.timeline().layer(found.layer).and_then(|l| l.keyframe_starting_at(frame)).is_none() { return Err(EngineError::State("Select an existing effector keyframe before rotating the branch".into())); }
+        if effectors.iter().any(|(_, clip, _)| *clip == binding.clip) { continue; }
+        let mut target = s.layer_space(found.layer).mul(&found.el.transform);
+        let point = world_rotation.apply(target.translation());
+        target.m[4] = point.x; target.m[5] = point.y;
+        if !target.is_finite() { return Err(EngineError::State("invalid effector transform".into())); }
+        effectors.push((found.layer, binding.clip, target));
+    }
+    arm.refresh_angle_link_rest();
+    store_bone_data(s, lid, arm)?;
+    let active = s.layer;
+    let result = (|| {
+        for (layer, clip, target) in effectors {
+            s.layer = layer;
+            let key = s.editable_keyframe()?;
+            let el = key.elements.iter_mut().find(|e| e.id == clip).ok_or_else(|| EngineError::State("effector missing from key".into()))?;
+            Arc::make_mut(el).transform = target;
+            s.settle_rig();
+            if let Some(edit) = s.motion_edit.take() { crate::cmds_motion::finish_edit(s, edit); }
+        }
+        Ok(json!({"bone":root.id.0,"rest":true,"rebound":true}))
+    })();
+    s.layer = active;
+    result
+}
+
+fn split_bone(s: &mut Session, p: &Value) -> Result<Value> {
+    let (lid, mut arm, original) = topology_target(s, p)?;
+    if arm.bones.len() >= MAX_BONES || original.head.distance(original.tail) < 0.002 {
+        return Err(EngineError::State("Cannot split this bone".into()));
+    }
+    let joint = ElementId(s.doc.alloc_id());
+    let id = BoneId(s.doc.alloc_id());
+    let mid = (original.head + original.tail) * 0.5;
+    let fallback = s.timeline().layer(lid).unwrap().color;
+    let a = arm.joint_color(original.parent).unwrap_or(fallback);
+    let b = arm.joint_color(original.child).unwrap_or(fallback);
+    let style = arm.joint_style_mut(joint);
+    style.name = format!("Joint_{}", joint.0);
+    style.color = Some(Rgba::new((a.r+b.r)*0.5,(a.g+b.g)*0.5,(a.b+b.b)*0.5,(a.a+b.a)*0.5));
+    let radius = (original.attraction_head + original.attraction_tail)*0.5;
+    let inner = (original.head_inner()+original.tail_inner())*0.5;
+    let index = arm.bones.iter().position(|b| b.id == original.id).unwrap();
+    let first = &mut arm.bones[index];
+    first.child = joint; first.tail = mid; first.attraction_tail = radius; first.attraction_tail_inner = Some(inner);
+    let mut second = Bone::new(id, joint, original.child, mid, original.tail, Affine::IDENTITY);
+    second.layer_joint = true;
+    second.name = format!("{}_{}", original.name, id.0);
+    second.attraction_head = radius; second.attraction_head_inner = Some(inner);
+    second.attraction_tail = original.attraction_tail; second.attraction_tail_inner = original.attraction_tail_inner;
+    second.color = original.color;
+    second.bind_regions = original.bind_regions;
+    arm.bones.insert(index+1, second);
+    for link in &mut arm.angle_links {
+        if link.joint == original.child {
+            if link.first == original.id { link.first = id; }
+            if link.second == original.id { link.second = id; }
+        }
+    }
+    arm.refresh_angle_link_rest();
+    store_bone_data(s,lid,arm)?;
+    Ok(json!({"bone":id.0,"joint":joint.0}))
+}
+
+fn mirror_name(name: &str, id: u64) -> String {
+    for (a,b) in [('R','L'),('r','l'),('L','R'),('l','r')] {
+        if let Some(rest) = name.strip_prefix(a) { return format!("{b}{rest}"); }
+    }
+    format!("{name}_{id}")
+}
+
+fn mirror_bone(s: &mut Session, p: &Value) -> Result<Value> {
+    let (lid, mut arm, root) = topology_target(s,p)?;
+    let point = opt_point(p,"point")?.ok_or_else(|| EngineError::Param("axis point required".into()))?;
+    let d = point-root.head;
+    let norm = d.dot(d);
+    if norm < 0.000001 || !norm.is_finite() { return Err(EngineError::Param("Choose a distinct axis point".into())); }
+    let reflect = |v: Vec2| { let q = v-root.head; root.head + d*(2.0*q.dot(d)/norm)-q };
+    let mut nodes = std::collections::HashMap::from([(root.parent,root.parent)]);
+    let mut ids = std::collections::HashMap::new();
+    let mut branch = Vec::new();
+    let mut reached = std::collections::HashSet::new();
+    for b in &arm.bones {
+        if b.id == root.id || reached.contains(&b.parent) { reached.insert(b.child); branch.push(b.clone()); }
+    }
+    if arm.bones.len()+branch.len()>MAX_BONES { return Err(EngineError::State("Bone limit exceeded".into())); }
+    let flip = |l: Limits| Limits { min:-l.max,max:-l.min };
+    let m00 = 2.0*d.x*d.x/norm-1.0; let m01 = 2.0*d.x*d.y/norm; let m11 = 2.0*d.y*d.y/norm-1.0;
+    let offset = reflect(Vec2::new(0.0,0.0));
+    let matrix = craft_nurbs::geom::Affine::new([m00 as f64,m01 as f64,m01 as f64,m11 as f64,offset.x as f64,offset.y as f64]);
+    for mut b in branch {
+        let old = b.id; let child = b.child;
+        b.id = BoneId(s.doc.alloc_id()); b.child = ElementId(s.doc.alloc_id());
+        b.parent = nodes[&b.parent]; nodes.insert(child,b.child); ids.insert(old,b.id);
+        b.name = mirror_name(&b.name,b.id.0);
+        b.head = reflect(b.head); b.tail = reflect(b.tail);
+        if !b.head.is_finite() || !b.tail.is_finite() || [b.head.x,b.head.y,b.tail.x,b.tail.y].iter().any(|v| v.abs()>MAX_COORD) { return Err(EngineError::Param("Mirrored joint exceeds coordinate range".into())); }
+        b.limits = b.limits.map(flip); b.rest_rotation = -b.rest_rotation;
+        for region in &mut b.bind_regions { for contour in &mut region.contours {
+            let mut file: craft_nurbs::CurveFile = serde_json::from_value(contour.clone()).map_err(|e| EngineError::Param(e.to_string()))?;
+            for curve in &mut file.curves { curve.curve.xf = matrix * curve.curve.xf; }
+            *contour = serde_json::to_value(file).map_err(|e| EngineError::Param(e.to_string()))?;
+        }}
+        if let Some(mut style) = arm.joint_style(child).cloned() {
+            style.joint = b.child; style.name = mirror_name(&style.name,b.child.0); style.rest_rotation = -style.rest_rotation; style.pushup.normal = style.pushup.normal.map(flip);
+            arm.joint_styles.push(style);
+        }
+        if arm.pinned_joints.contains(&child) { arm.pinned_joints.push(b.child); }
+        if let Some(mut sticky) = arm.sticky_joints.iter().find(|j| j.joint == child).copied() { sticky.joint=b.child; arm.sticky_joints.push(sticky); }
+        arm.bones.push(b);
+    }
+    for mut link in arm.angle_links.clone() {
+        if let (Some(&first),Some(&second),Some(&joint)) = (ids.get(&link.first),ids.get(&link.second),nodes.get(&link.joint)) {
+            link.id=s.doc.alloc_id(); link.name=mirror_name(&link.name,link.id); link.first=first; link.second=second; link.joint=joint; arm.angle_links.push(link);
+        }
+    }
+    arm.refresh_angle_link_rest();
+    store_bone_data(s,lid,arm)?;
+    Ok(json!({"bone":ids[&root.id].0}))
+}
+
 fn set_joint_rest(s: &mut Session, p: &Value) -> Result<Value> {
     let bone_id = bone_param(p)?;
     let end = opt_bool(p, "end")?.unwrap_or(true);

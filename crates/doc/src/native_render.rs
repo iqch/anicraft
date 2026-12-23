@@ -66,7 +66,7 @@ pub(crate) struct NativePreview {
     pub pixels: Arc<Pixels>,
 }
 
-/// A two-entry, bounded *derived-pixel* cache for the synchronous Stage render.
+/// Byte-bounded derived pixels shared by Stage and export.
 /// Native object placement/opacity are deliberately absent from the key because
 /// emit_native applies those in the DisplayList. Moving a selected object no
 /// longer rerasterizes a multi-megapixel bitmap on every mouse event.
@@ -82,31 +82,65 @@ struct NativeRenderKey {
 }
 impl PartialEq for NativeRenderKey {
     fn eq(&self, other: &Self) -> bool {
-        self.file == other.file && self.debris_colors == other.debris_colors && self.representation == other.representation && self.components == other.components
+        self.debris_colors == other.debris_colors && self.representation == other.representation && self.components == other.components
             && self.region_style == other.region_style && self.sampling == other.sampling && self.scale == other.scale && self.bitmaps.len() == other.bitmaps.len()
-            && self.bitmaps.iter().zip(&other.bitmaps).all(|((id, image), (other_id, other_image))| id == other_id && Arc::ptr_eq(image, other_image))
+            && self.bitmaps.iter().zip(&other.bitmaps).all(|((id, image), (other_id, other_image))| id == other_id && Arc::ptr_eq(image, other_image)) && self.file == other.file
     }
 }
-const NATIVE_RENDER_CACHE_ENTRIES: usize = 2;
-const NATIVE_RENDER_CACHE_MAX_PIXELS: u64 = 8_000_000;
-type NativeRenderCache = Mutex<VecDeque<(NativeRenderKey, Arc<Vec<NativePreview>>)>>;
-static NATIVE_RENDER_CACHE: OnceLock<NativeRenderCache> = OnceLock::new();
-fn render_cache() -> &'static NativeRenderCache { NATIVE_RENDER_CACHE.get_or_init(|| Mutex::new(VecDeque::new())) }
-fn cached_render(key: &NativeRenderKey) -> Option<Vec<NativePreview>> {
+// Account for both output buffers and retained input images. Count shared
+// sources conservatively per entry. Bound the number of geometry keys too.
+const CACHE_BYTES: usize = 64 * 1024 * 1024;
+const CACHE_ENTRIES: usize = 64;
+struct Entry {
+    key: NativeRenderKey,
+    previews: Arc<Vec<NativePreview>>,
+    bytes: usize,
+}
+#[derive(Default)]
+struct PreviewCache {
+    entries: VecDeque<Entry>,
+    bytes: usize,
+}
+fn render_cache() -> &'static Mutex<PreviewCache> {
+    static CACHE: OnceLock<Mutex<PreviewCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(PreviewCache::default()))
+}
+fn cached_render(object: &NativeNurbsObject, file: &CurveFile, style: &Option<crate::native_nurbs::NativeRegionStyle>,
+    scale: u32, images: &[(u64, Arc<Pixels>)]) -> Option<Vec<NativePreview>> {
     let mut cache = render_cache().lock().ok()?;
-    let index = cache.iter().position(|(existing, _)| existing == key)?;
-    let entry = cache.remove(index)?;
-    let previews = entry.1.as_ref().clone();
-    cache.push_back(entry);
-    Some(previews)
+    let index = cache.entries.iter().rposition(|entry| {
+        let k = &entry.key;
+        k.scale == scale && k.representation == object.representation && k.sampling == object.sampling
+            && &k.region_style == style && k.components == object.components && k.debris_colors == object.sampled_debris_colors
+            && k.bitmaps.len() == images.len() && k.bitmaps.iter().zip(images).all(|((a, x), (b, y))| a == b && Arc::ptr_eq(x, y))
+            && &k.file == file
+    })?;
+    let entry = cache.entries.remove(index)?;
+    let previews = Arc::clone(&entry.previews);
+    cache.entries.push_back(entry);
+    drop(cache);
+    Some(previews.as_ref().clone())
 }
 fn remember_render(key: NativeRenderKey, previews: &[NativePreview]) {
-    let pixels: u64 = previews.iter().map(|tile| u64::from(tile.pixels.width) * u64::from(tile.pixels.height)).sum();
-    if pixels > NATIVE_RENDER_CACHE_MAX_PIXELS { return; }
+    use std::sync::atomic::Ordering::Relaxed;
+    let bytes = previews.iter().map(|t| t.pixels.rgba.capacity())
+        .chain(key.bitmaps.iter().map(|(_, p)| p.rgba.capacity())).fold(0usize, usize::saturating_add);
+    if bytes > CACHE_BYTES || previews.is_empty() { return; }
+    let entry = Entry { key, previews: Arc::new(previews.to_vec()), bytes };
+    let mut retired = Vec::new();
     let Ok(mut cache) = render_cache().lock() else { return; };
-    if let Some(index) = cache.iter().position(|(existing, _)| existing == &key) { cache.remove(index); }
-    cache.push_back((key, Arc::new(previews.to_vec())));
-    while cache.len() > NATIVE_RENDER_CACHE_ENTRIES { cache.pop_front(); }
+    if cache.entries.iter().any(|old| old.key == entry.key) { return; }
+    while cache.bytes + bytes > CACHE_BYTES || cache.entries.len() >= CACHE_ENTRIES {
+        let Some(old) = cache.entries.pop_front() else { break };
+        cache.bytes -= old.bytes;
+        retired.push(old);
+    }
+    cache.bytes += bytes;
+    cache.entries.push_back(entry);
+    crate::render_perf::BYTES.store(cache.bytes as u64, Relaxed);
+    crate::render_perf::ENTRIES.store(cache.entries.len() as u64, Relaxed);
+    drop(cache);
+    drop(retired);
 }
 
 /// Resolve one authored source/debris record, with transient memoization for shared inputs.
@@ -799,8 +833,44 @@ fn stitch_native_tiles(tiles: Vec<NativePreview>, rect: TilePlan) -> Result<Vec<
 /// Very long (>8192-pixel) bounds keep separate tiles to respect GPU limits.
 /// The cache holds the final display pixels, so transform-only mouse movement
 /// does not incur an extra stitching pass.
-pub(crate) fn render_previews(object: &NativeNurbsObject, file: &CurveFile, mut bitmap_lookup: impl FnMut(u64) -> Option<Arc<Pixels>>) -> Result<Vec<NativePreview>, String> {
-    if !object.visible || object.opacity == 0.0 { return Ok(Vec::new()); }
+pub(crate) fn render_previews(object: &NativeNurbsObject, file: &CurveFile, bitmap_lookup: impl FnMut(u64) -> Option<Arc<Pixels>>) -> Result<Vec<NativePreview>, String> {
+    prepare_preview(object, file, bitmap_lookup)?.finish(false)
+}
+
+// Only small, single-ROI rasters are deferred to the ordered worker batch.
+// Larger plans finish immediately, preserving their existing tile budget.
+pub(crate) struct PreviewPlan(Plan);
+enum Plan {
+    Ready(Vec<NativePreview>),
+    Small(Box<SmallRaster>),
+}
+struct SmallRaster {
+    key: NativeRenderKey,
+    prepared: Vec<(NativePrepared, f32, NativeBlend)>,
+    whole: TilePlan,
+    scale: f32,
+}
+impl PreviewPlan {
+    pub(crate) fn pending(&self) -> bool { matches!(&self.0, Plan::Small(_)) }
+    pub(crate) fn large(&self) -> bool {
+        matches!(&self.0, Plan::Ready(tiles) if tiles.iter().map(|t| t.pixels.rgba.len()).sum::<usize>() > 1024 * 1024)
+    }
+    pub(crate) fn finish(self, parallel: bool) -> Result<Vec<NativePreview>, String> {
+        match self.0 {
+            Plan::Ready(tiles) => Ok(tiles),
+            Plan::Small(work) => {
+                let _time = crate::render_perf::RASTER.start();
+                let SmallRaster { key, prepared, whole, scale } = *work;
+                let previews: Vec<_> = raster_tile(&prepared, whole, if parallel { 1 } else { 4 }, scale)?.into_iter().collect();
+                remember_render(key, &previews);
+                Ok(previews)
+            }
+        }
+    }
+}
+
+pub(crate) fn prepare_preview(object: &NativeNurbsObject, file: &CurveFile, mut bitmap_lookup: impl FnMut(u64) -> Option<Arc<Pixels>>) -> Result<PreviewPlan, String> {
+    if !object.visible || object.opacity == 0.0 { return Ok(PreviewPlan(Plan::Ready(Vec::new()))); }
     // Resolve each distinct bitmap once. Pointer identity is safe because AniCraft
     // bitmaps expose immutable, shared Arc<Pixels>; replacing an image changes its Arc.
     let representations: Vec<NativeRepresentation> = if object.components.is_empty() {
@@ -827,9 +897,12 @@ pub(crate) fn render_previews(object: &NativeNurbsObject, file: &CurveFile, mut 
         let m = object.transform.m;
         (display_scale() * m[0].hypot(m[1]).max(m[2].hypot(m[3])).max(1.0)).clamp(1.0, 8.0)
     } else { display_scale() };
-    let cache_key = Some(NativeRenderKey { file: file.clone(), debris_colors: object.sampled_debris_colors.clone(), representation: object.representation,
-        components: object.components.clone(), region_style, sampling: object.sampling, scale: requested_scale.to_bits(), bitmaps: images.clone() });
-    if let Some(previews) = cache_key.as_ref().and_then(cached_render) { return Ok(previews); }
+    use std::sync::atomic::Ordering::Relaxed;
+    if let Some(tiles) = cached_render(object, file, &region_style, requested_scale.to_bits(), &images) {
+        crate::render_perf::HITS.fetch_add(1, Relaxed);
+        return Ok(PreviewPlan(Plan::Ready(tiles)));
+    }
+    crate::render_perf::MISSES.fetch_add(1, Relaxed);
     let mut prepared = Vec::new();
     let mut component_failures = 0usize;
     // A finer tessellation is needed at high zoom, in addition to a higher-resolution
@@ -856,10 +929,10 @@ pub(crate) fn render_previews(object: &NativeNurbsObject, file: &CurveFile, mut 
     if prepared.is_empty() && component_failures > 0 {
         return Err(format!("all {component_failures} native components failed preparation (see native render diagnostics)"));
     }
-    let Some(bounds) = prepared.iter().filter_map(|(item, _, _)| item.bounds()).reduce(|a, b| a.union(b)) else { return Ok(Vec::new()); };
+    let Some(bounds) = prepared.iter().filter_map(|(item, _, _)| item.bounds()).reduce(|a, b| a.union(b)) else { return Ok(PreviewPlan(Plan::Ready(Vec::new()))); };
     let coordinates = [bounds.x0, bounds.y0, bounds.x1, bounds.y1];
     if !coordinates.iter().all(|n| n.is_finite() && n.abs() <= MAX_COORD) { return Err("native geometry bounds are not finite or exceed the coordinate budget".into()); }
-    if bounds.x1 <= bounds.x0 || bounds.y1 <= bounds.y0 { return Ok(Vec::new()); }
+    if bounds.x1 <= bounds.x0 || bounds.y1 <= bounds.y0 { return Ok(PreviewPlan(Plan::Ready(Vec::new()))); }
     // Bound additional high-DPI work by the existing object pixel budget. Native
     // artwork larger than this still gets the best affordable sampling scale.
     let area = ((bounds.x1 - bounds.x0) + 8.0).max(1.0) * ((bounds.y1 - bounds.y0) + 8.0).max(1.0);
@@ -880,6 +953,12 @@ pub(crate) fn render_previews(object: &NativeNurbsObject, file: &CurveFile, mut 
     // raster_tile additionally allocates our AA-safe 3px halo on each side.
     let safe_width = width + 2 * u64::from(TILE_HALO) + 4;
     let safe_height = height + 2 * u64::from(TILE_HALO) + 4;
+    let key = NativeRenderKey { file: file.clone(), debris_colors: object.sampled_debris_colors.clone(), representation: object.representation,
+        components: object.components.clone(), region_style, sampling: object.sampling, scale: requested_scale.to_bits(), bitmaps: images };
+    if safe_width * safe_height <= 262_144 && safe_width <= 4096 && safe_height <= 4096 {
+        return Ok(PreviewPlan(Plan::Small(Box::new(SmallRaster { key, prepared, whole, scale }))));
+    }
+    let _time = crate::render_perf::RASTER.start();
     let previews = if safe_width.saturating_mul(safe_height) <= MAX_CRAFT_ROI_PIXELS
         && safe_width <= u64::from(u16::MAX) && safe_height <= u64::from(u16::MAX) {
         raster_tile(&prepared, whole, 4, scale)?.into_iter().collect()
@@ -903,8 +982,8 @@ pub(crate) fn render_previews(object: &NativeNurbsObject, file: &CurveFile, mut 
             stitch_native_tiles(tiles, whole)?
         } else { tiles }
     };
-    if let Some(key) = cache_key { remember_render(key, &previews); }
-    Ok(previews)
+    remember_render(key, &previews);
+    Ok(PreviewPlan(Plan::Ready(previews)))
 }
 
 #[cfg(test)]

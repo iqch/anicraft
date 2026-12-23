@@ -3021,15 +3021,30 @@ fn warp_props(app: &mut App, ui: &mut egui::Ui, target: Option<anicraft_engine::
         app.s.timeline().layers.iter().find_map(|l| {
             let (_, els) = anicraft_engine::doc::evaluate_layer_elements(l, frame)?;
             els.iter().find(|e| e.id == id).and_then(|e| match &e.kind {
-                ElementKind::Shape(sh) => sh.live_warp().cloned(),
+                ElementKind::Shape(sh) => sh.live_warp().map(|w| (w.clone(), matches!(&sh.fill, Some(anicraft_engine::doc::Paint::Bitmap { repeat: false, .. })))),
                 _ => None,
             })
         })
     });
-    let (Some(id), Some(warp)) = (target, warp) else {
+    let (Some(id), Some((warp, bitmap))) = (target, warp) else {
         ui.label(text(Type::Caption, tr!("Click a shape or a bitmap with the Asset Warp tool to pin it; drag a pin to bend it around the others.")));
         return;
     };
+    if bitmap || warp.alpha.is_some() {
+        row(ui, tr!("Topology"), |ui| {
+            let mut alpha = warp.alpha.is_some();
+            egui::ComboBox::from_id_salt(("warp_topology",id.0))
+                .selected_text(if alpha { "Alpha" } else { "Grid" })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut alpha, false, "Grid");
+                    ui.selectable_value(&mut alpha, true, "Alpha");
+                });
+            let rebuild = alpha && warp.alpha.is_some() && ui.small_button(tr!("Rebuild")).clicked();
+            if rebuild || alpha != warp.alpha.is_some() {
+                app.run("warp.add",json!({"element":id.0,"topology":if alpha {"alpha"} else {"grid"}}));
+            }
+        });
+    }
     let mut res = warp.resolution;
     let (cols, rows) = warp.grid().map_or((0, 0), |g| (g.nx, g.ny));
     row(ui, tr!("Mesh"), |ui| {
@@ -3040,7 +3055,30 @@ fn warp_props(app: &mut App, ui: &mut egui::Ui, target: Option<anicraft_engine::
         if r.changed() {
             live(app, tr_noop!("Warp Mesh Resolution"), "warp.add", json!({"element": id.0, "resolution": res}));
         }
-        ui.label(text(Type::Data, format!("{cols} × {rows}")));
+        if let Some(mesh) = &warp.alpha {
+            let (verts, tris) = mesh.counts();
+            ui.label(text(Type::Data, format!("{verts} verts · {tris} tris")));
+        } else { ui.label(text(Type::Data, format!("{cols} × {rows}"))); }
+    });
+    use anicraft_engine::doc::warp::WarpAlgorithm;
+    row(ui, tr!("Algorithm"), |ui| {
+        let mut mode = warp.algorithm;
+        egui::ComboBox::from_id_salt(("warp_algorithm", id.0))
+            .selected_text(match mode { WarpAlgorithm::Classic => "Classic", WarpAlgorithm::Arap => "ARAP" })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut mode, WarpAlgorithm::Classic, "Classic");
+                ui.selectable_value(&mut mode, WarpAlgorithm::Arap, "ARAP");
+            }).response.on_hover_text(tr!("Changes how the mesh bends on all its keyframes"));
+        if mode != warp.algorithm {
+            app.run("warp.add", json!({"element": id.0, "algorithm": mode}));
+        }
+    });
+    row(ui, tr!("Binding"), |ui| {
+        let mut pins = warp.bind_pins;
+        let mut contour = warp.bind_contour;
+        let a = ui.checkbox(&mut pins, tr!("Pins")).changed();
+        let b = ui.checkbox(&mut contour, tr!("Contour points")).changed();
+        if a || b { app.run("warp.add", json!({"element": id.0, "bind_pins": pins, "bind_contour": contour})); }
     });
     let pins = warp.pins.len();
     row(ui, tr!("Pins"), |ui| {
@@ -3058,7 +3096,7 @@ fn warp_props(app: &mut App, ui: &mut egui::Ui, target: Option<anicraft_engine::
             app.warp_pin = None;
         }
     });
-    ui.label(text(Type::Caption, tr!("Drag pins with the Asset Warp tool to bend the artwork; a pin moved at another frame keys it, and pins tween.")));
+    ui.label(text(Type::Caption, tr!("Drag pins to bend the artwork; Ctrl+drag relocates a pin on the mesh. Ordinary pin moves key and tween.")));
 }
 
 /// Joint Properties are independent of Bone Properties. In particular the
